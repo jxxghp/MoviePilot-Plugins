@@ -1,6 +1,7 @@
 """qBittorrent 添加结果判定、遗留任务认领与配置容错的回归测试。"""
 
 import hashlib
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -460,8 +461,10 @@ def test_gone_seed_goes_to_permanent_cache(reseed):
 
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
 
-    # 404 不再永久拉黑，写入带 TTL 的暂态桶
-    assert reseed.plugin._permanent_error_caches.get(reseed.seed["info_hash"], 0) > 0
+    # 404 不再永久拉黑，写入带 TTL 的暂态桶并记一次重试
+    entry = reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]
+    assert entry["expire"] > time.time()
+    assert entry["tries"] == 1
     assert reseed.plugin._error_caches == {}
 
 
@@ -477,14 +480,29 @@ def test_magnet_is_not_submitted_to_downloader(reseed, content, error_msg):
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
     reseed.service.instance.add_torrent.assert_not_called()
-    assert reseed.plugin._permanent_error_caches == {reseed.seed["info_hash"]: 0.0}
+    assert reseed.plugin._permanent_error_caches == {
+        reseed.seed["info_hash"]: {"expire": 0.0, "tries": 0}
+    }
     assert reseed.plugin._error_caches == {}
+
+
+def test_success_clears_stale_gone_record(reseed):
+    """补档后辅种成功的种子，旧的 TTL 条目与重试计数一并作废。"""
+    reseed.plugin._permanent_error_caches = {
+        SEED_HASH: {"expire": time.time() - 1, "tries": 3}
+    }
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is True
+    assert SEED_HASH not in reseed.plugin._permanent_error_caches
+    assert reseed.plugin._success_caches[SEED_HASH] == {"expire": 0.0, "tries": 0}
 
 
 def test_transient_cache_is_reset_for_next_round(reseed, monkeypatch):
     """上一轮的暂态失败不应固化成永久跳过，每轮开始时重清。"""
     plugin = reseed.plugin
-    plugin._error_caches = {"last-round-hash": 0}
+    plugin._error_caches = {"last-round-hash": {"expire": 0.0, "tries": 0}}
     plugin._notify = False
     reseed.service.instance.get_completed_torrents.return_value = []
     monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)

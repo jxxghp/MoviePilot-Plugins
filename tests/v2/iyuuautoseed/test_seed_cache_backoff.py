@@ -1,8 +1,9 @@
 """IYUUAutoSeed V2 辅种缓存与站点退避测试。
 
-缓存结构为 ``hash -> 过期时间戳`` 的字典：``0`` 表示不再重试，非 0 到期后放行；
-旧版 ``list`` 结构不再兼容，读入时按空缓存处理。站点级退避按域名计数，
-连续取种失败达阈值后整体跳过，到期自动恢复且不影响其他站点。
+缓存结构为 ``hash -> {"expire": 过期时间戳, "tries": 已重试次数}``：``expire`` 为 0 表示不再
+重试，非 0 到期后放行；旧版 ``list`` 与 ``hash -> 时间戳`` 结构不再兼容，读入时丢弃条目。
+404/410 先按 TTL 唤醒重试，达到次数上限后转永久。站点级退避按域名计数，连续取种失败达阈值
+后整体跳过，到期自动恢复且不影响其他站点。
 """
 
 import hashlib
@@ -22,41 +23,107 @@ def _plugin():
     return IYUUAutoSeed()
 
 
+def _entry(expire, tries=0):
+    """按新结构构造一条缓存。"""
+    return {"expire": expire, "tries": tries}
+
+
+def _load(raw):
+    return _plugin()._IYUUAutoSeed__load_seed_cache(raw)
+
+
+def _hit(cache, value):
+    return _plugin()._IYUUAutoSeed__cache_hit(cache, value)
+
+
 def test_legacy_list_cache_is_discarded():
     """旧版 list 结构不再兼容，升级后按空缓存处理并重新尝试。"""
-    plugin = _plugin()
-    assert plugin._IYUUAutoSeed__load_seed_cache([HASH]) == {}
+    assert _load([HASH]) == {}
+
+
+def test_legacy_timestamp_cache_is_discarded():
+    """旧版 hash→时间戳 结构整批丢弃，不能退化成永久拉黑。"""
+    assert _load({HASH: time.time() + 60, "b" * 40: 0}) == {}
 
 
 def test_new_dict_cache_roundtrip():
-    """新结构回读后保留原过期时间。"""
-    plugin = _plugin()
+    """新结构回读后保留过期时间与重试次数。"""
     expire = time.time() + 60
-    cache = plugin._IYUUAutoSeed__load_seed_cache({HASH: expire})
-    assert cache[HASH] == expire
+    assert _load({HASH: {"expire": expire, "tries": 3}}) == {HASH: {"expire": expire, "tries": 3}}
+
+
+def test_unparsable_entry_is_dropped():
+    """缺 expire 或类型非法时丢弃该条目，重试次数为负时归零。"""
+    cache = _load({
+        HASH: {"tries": 1},
+        "b" * 40: {"expire": "abc", "tries": 0},
+        "c" * 40: {"expire": 0, "tries": -5},
+    })
+    assert HASH not in cache
+    assert "b" * 40 not in cache
+    assert cache["c" * 40] == _entry(0.0, 0)
 
 
 def test_expired_entry_is_released():
     """过期条目不再命中缓存，下一轮会重试。"""
-    hit = _plugin()._IYUUAutoSeed__cache_hit
-    assert hit({HASH: time.time() - 1}, HASH) is False
-    assert hit({HASH: time.time() + 60}, HASH) is True
+    assert _hit({HASH: _entry(time.time() - 1)}, HASH) is False
+    assert _hit({HASH: _entry(time.time() + 60)}, HASH) is True
 
 
 def test_permanent_entry_never_expires():
-    """0 表示不再重试，永久命中；缺失的 hash 不算命中。"""
-    hit = _plugin()._IYUUAutoSeed__cache_hit
-    assert hit({HASH: 0}, HASH) is True
-    assert hit({}, HASH) is False
+    """expire 为 0 表示不再重试，永久命中；缺失的 hash 不算命中。"""
+    assert _hit({HASH: _entry(0)}, HASH) is True
+    assert _hit({}, HASH) is False
 
 
-def test_trim_drops_expired_entries():
-    """整理缓存时清掉过期条目，永久条目保留。"""
+def test_trim_keeps_expired_entry_for_retry_count():
+    """未超上限时不清过期条目，否则 TTL 重试计数会被抹掉。"""
     plugin = _plugin()
-    cache = {HASH: time.time() - 5, "b" * 40: 0}
+    cache = {HASH: _entry(time.time() - 5, 2), "b" * 40: _entry(0)}
     plugin._IYUUAutoSeed__trim_seed_cache(cache)
-    assert HASH not in cache
+    assert cache[HASH]["tries"] == 2
     assert "b" * 40 in cache
+
+
+def test_trim_prefers_earliest_expiring():
+    """超上限时先淘汰最早过期的暂态条目，永久条目保留。"""
+    plugin = _plugin()
+    plugin._seed_cache_max_items = 2
+    cache = {"a" * 40: _entry(time.time() + 999),
+             "b" * 40: _entry(time.time() + 111),
+             "c" * 40: _entry(0)}
+    plugin._IYUUAutoSeed__trim_seed_cache(cache)
+    assert "b" * 40 not in cache
+    assert "c" * 40 in cache
+
+
+def test_gone_seed_keeps_retrying_until_limit():
+    """404/410 在未达上限前每次都给新的 TTL，并累加重试次数。"""
+    plugin = _plugin()
+    plugin._permanent_error_caches = {}
+    for attempt in range(plugin._failed_cache_max_retries):
+        plugin._IYUUAutoSeed__cache_gone_seed(HASH, "site")
+        entry = plugin._permanent_error_caches[HASH]
+        assert entry["expire"] > time.time(), f"第 {attempt + 1} 次应仍可到期重试"
+        assert entry["tries"] == attempt + 1
+
+
+def test_gone_seed_turns_permanent_after_limit():
+    """用尽重试次数后转永久，不再被 TTL 唤醒。"""
+    plugin = _plugin()
+    plugin._permanent_error_caches = {HASH: _entry(time.time() - 1, plugin._failed_cache_max_retries)}
+    plugin._IYUUAutoSeed__cache_gone_seed(HASH, "site")
+    assert plugin._permanent_error_caches[HASH] == _entry(0.0, 0)
+    assert _hit(plugin._permanent_error_caches, HASH) is True
+
+
+def test_gone_seed_counts_survive_expiry():
+    """计数跟着已过期的条目继续累加，不会每轮从头计。"""
+    plugin = _plugin()
+    plugin._permanent_error_caches = {HASH: _entry(time.time() - 1, 2)}
+    assert _hit(plugin._permanent_error_caches, HASH) is False
+    plugin._IYUUAutoSeed__cache_gone_seed(HASH, "site")
+    assert plugin._permanent_error_caches[HASH]["tries"] == 3
 
 
 def test_site_backoff_isolated_per_domain():

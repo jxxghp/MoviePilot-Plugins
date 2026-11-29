@@ -107,13 +107,15 @@ class IYUUAutoSeed(_PluginBase):
     _error_caches = {}
     # 辅种缓存，辅种成功的种子，可清除
     _success_caches = {}
-    # 辅种缓存，只回磁力或种子已不存在；404/410 带 TTL，到期后重试一次
+    # 辅种缓存，只回磁力或种子已不存在；404/410 带 TTL，到期后重试，次数用尽转永久
     _permanent_error_caches = {}
     # 辅种缓存最大保存条数，避免长期运行时配置缓存无限增长
     _seed_cache_max_items = 10000
-    # 这些状态码说明种子可能已被删除，但仍给一次重试机会
+    # 这些状态码说明种子可能已被删除，但仍给重试机会
     _permanent_seed_error_codes = (404, 410)
     _failed_cache_ttl = 7 * 24 * 3600
+    # 404/410 到期后最多重试的次数，用尽后不再唤醒，避免已删种子长期占位
+    _failed_cache_max_retries = 5
     # 同一站点连续取种失败达到阈值后整体退避，避免整站失效时逐个种子反复请求
     _site_backoff = {}
     _site_backoff_threshold = 3
@@ -755,17 +757,23 @@ class IYUUAutoSeed(_PluginBase):
 
     def __load_seed_cache(self, raw) -> dict:
         """
-        读入缓存，结构为 hash→过期时间戳，0 表示不再重试；
-        旧版 list 结构不再兼容，按空缓存处理，升级后重新尝试。
+        读入缓存，结构为 hash→{"expire": 过期时间戳, "tries": 已重试次数}，expire 为 0 表示不再重试；
+        旧版 list 与 hash→时间戳 结构不再兼容，条目直接丢弃，升级后重新尝试。
+
+        值无法解析时丢弃而不是按永久处理，宁可多重试一次也不把种子静默拉黑。
         """
         if not isinstance(raw, dict):
             return {}
         cache = {}
         for key, value in raw.items():
+            if not isinstance(value, dict) or "expire" not in value:
+                continue
             try:
-                cache[str(key)] = float(value or 0)
+                expire = float(value["expire"] or 0)
+                tries = int(value.get("tries") or 0)
             except (TypeError, ValueError):
-                cache[str(key)] = 0.0
+                continue
+            cache[str(key)] = {"expire": expire, "tries": max(tries, 0)}
         return cache
 
     def __load_site_backoff(self, raw) -> dict:
@@ -776,32 +784,38 @@ class IYUUAutoSeed(_PluginBase):
 
     def __trim_seed_cache(self, cache: dict):
         """
-        去掉已过期条目并限制缓存条数，避免长期运行把配置缓存无限撑大。
+        限制缓存条数，避免长期运行把配置缓存无限撑大。
+
+        已过期条目不在此处主动删除：404/410 的重试计数存在条目里，抹掉条目等于重置计数、
+        让上限失效；是否放行交给 __cache_hit 按时间判定，超上限时再优先淘汰最早过期的条目。
         """
         if not cache:
             return
-        now = time.time()
-        for key in [item for item, expire in cache.items() if expire and expire <= now]:
+        overflow = len(cache) - self._seed_cache_max_items
+        if overflow <= 0:
+            return
+        # 优先淘汰最早过期的暂态条目，永久条目不参与淘汰
+        expiring = sorted((entry["expire"], item) for item, entry in cache.items() if entry["expire"])
+        for _, key in expiring[:overflow]:
             cache.pop(key, None)
+        # 全是永久条目时按写入顺序淘汰最早的，保证上限始终生效
         overflow = len(cache) - self._seed_cache_max_items
         if overflow > 0:
-            # 优先淘汰最早过期的暂态条目，永久条目不参与淘汰
-            expiring = sorted((expire, item) for item, expire in cache.items() if expire)
-            for _, key in expiring[:overflow]:
+            for key in list(cache)[:overflow]:
                 cache.pop(key, None)
-            # 全是永久条目时按写入顺序淘汰最早的，保证上限始终生效
-            overflow = len(cache) - self._seed_cache_max_items
-            if overflow > 0:
-                for key in list(cache)[:overflow]:
-                    cache.pop(key, None)
 
-    def __append_seed_cache(self, cache: dict, value: str, ttl: float = 0):
+    def __append_seed_cache(self, cache: dict, value: str, ttl: float = 0, tries: int = 0):
         """
         写入辅种缓存，ttl 为 0 表示不再重试，否则到期后自动失效。
+
+        :param cache: 目标缓存
+        :param value: 种子 hash
+        :param ttl: 存活秒数，0 为永久
+        :param tries: 该种子已重试次数，仅暂态条目有意义
         """
         if not value:
             return
-        cache[value] = time.time() + ttl if ttl else 0.0
+        cache[value] = {"expire": time.time() + ttl if ttl else 0.0, "tries": int(tries or 0)}
         self.__trim_seed_cache(cache)
 
     @staticmethod
@@ -809,10 +823,28 @@ class IYUUAutoSeed(_PluginBase):
         """判断缓存是否命中，过期条目视为未命中。"""
         if not value:
             return False
-        expire = cache.get(value)
-        if expire is None:
+        entry = cache.get(value)
+        if not entry:
             return False
+        expire = entry.get("expire") or 0
         return not expire or expire > time.time()
+
+    def __cache_gone_seed(self, info_hash: str, site_name: str) -> None:
+        """
+        记录 404/410 的种子：未到重试上限时按 TTL 保留唤醒机会，用尽后转永久。
+
+        站点补档通常发生在几天内，5 次 TTL 足够覆盖；之后继续唤醒只会白占缓存位。
+
+        :param info_hash: 目标种子 hash
+        :param site_name: 站点名称，用于日志
+        """
+        cache = self._permanent_error_caches
+        tries = int((cache.get(info_hash) or {}).get("tries") or 0)
+        if tries >= self._failed_cache_max_retries:
+            logger.info(f"{site_name} 种子 {info_hash} 已重试 {tries} 次仍不存在，不再重试")
+            self.__append_seed_cache(cache, info_hash)
+            return
+        self.__append_seed_cache(cache, info_hash, self._failed_cache_ttl, tries + 1)
 
     @classmethod
     def __seed_gone_error(cls, error_msg: Optional[str]) -> bool:
@@ -1414,9 +1446,8 @@ class IYUUAutoSeed(_PluginBase):
                 # 只回磁力，没有文件清单，永远辅不了
                 self.__append_seed_cache(self._permanent_error_caches, seed.get("info_hash"))
             elif self.__seed_gone_error(error_msg):
-                # 404/410 可能是种子被删，也可能站点临时缺页，保留一次重试机会
-                self.__append_seed_cache(self._permanent_error_caches, seed.get("info_hash"),
-                                         self._failed_cache_ttl)
+                # 404/410 可能是站点补档延迟，按 TTL 重试，次数用尽后再转永久
+                self.__cache_gone_seed(seed.get("info_hash"), site_info.get("name"))
             else:
                 # 连接不通、流控、403/5xx 等不能认定种子失效，只在本轮内跳过
                 self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
@@ -1459,6 +1490,8 @@ class IYUUAutoSeed(_PluginBase):
                 self.__add_recheck_torrents(service, download_id)
             # 下载成功
             logger.info(f"成功添加辅种下载，站点：{site_info.get('name')}，种子：{seed.get('info_hash')}")
+            # 本次成功后作废早先的 404 记录与重试计数，避免残留计数压缩后续重试次数
+            self._permanent_error_caches.pop(seed.get("info_hash"), None)
             # 成功也加入缓存，有一些改了路径校验不通过的，手动删除后，下一次又会辅上
             self.__append_seed_cache(self._success_caches, seed.get("info_hash"))
             return True
