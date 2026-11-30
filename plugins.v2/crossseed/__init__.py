@@ -281,7 +281,7 @@ class CrossSeed(_PluginBase):
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
@@ -398,12 +398,35 @@ class CrossSeed(_PluginBase):
             site_name_key_map = dict()
             site_name_gap_map = dict()
             for site_key in self._token.strip().split("\n"):
-                site_key_arr = re.split(r"[\s:：]+", site_key.strip())
+                site_key = site_key.strip()
+                if not site_key:
+                    continue
+                # 站点名允许包含空格（如“Depth Studio”），所以优先按冒号切分：
+                #   站点名称:Passkey[:查询间隔]
+                # 没有冒号时才退回旧的“站点名称 Passkey”空白分隔写法。
+                site_match = re.match(
+                    r"^(?P<name>.+?)\s*[:：]\s*(?P<key>[^\s:：]+)"
+                    r"(?:\s*[:：]\s*(?P<gap>\S+))?\s*$",
+                    site_key,
+                )
+                if site_match:
+                    site_name = site_match.group("name").strip()
+                    site_name_key_map[site_name] = site_match.group("key")
+                    gap = site_match.group("gap")
+                    if gap:
+                        if gap.isdigit():
+                            site_name_gap_map[site_name] = int(gap)
+                        else:
+                            logger.warn(
+                                f"站点{site_name}配置的查询请求间隔时间不为整数，不能生效, 请修改 {gap}"
+                            )
+                    continue
+                site_key_arr = re.split(r"\s+", site_key)
                 site_name = site_key_arr[0]
                 if len(site_key_arr) > 1:
                     site_name_key_map[site_name] = site_key_arr[1]
                 if len(site_key_arr) > 2:
-                    if str.isdigit(site_key_arr[2]):
+                    if site_key_arr[2].isdigit():
                         site_name_gap_map[site_name] = int(site_key_arr[2])
                     else:
                         logger.warn(
