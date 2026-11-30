@@ -513,3 +513,19 @@ def test_candidate_hash_mismatch_is_not_added(reseed):
     reseed.service.instance.add_torrent.assert_not_called()
     assert reseed.plugin._success_caches == {}
     assert SEED_HASH not in reseed.plugin._permanent_error_caches
+
+
+def test_fallback_site_key_uses_registered_domain(reseed):
+    """兜底匹配时 domain 键为站点地址，流控只认注册域。"""
+    site = {"id": 48, "name": "示例站", "domain": "https://pt.example.cn/",
+            "url": "https://pt.example.cn/", "apikey": "test-key"}
+    reseed.plugin._sites = [48]
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.request.return_value.post_res.return_value.json.return_value = {
+        "data": "https://download.example/torrent"
+    }
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "https://pt.example.net/", nickname="示例站", site="example") is True
+    reseed.sites.check.assert_called_once_with("example.cn")

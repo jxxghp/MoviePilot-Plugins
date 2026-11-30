@@ -43,7 +43,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.30"
+    plugin_version = "2.31"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1371,7 +1371,8 @@ class IYUUAutoSeed(_PluginBase):
             # 域名对不上时按 IYUU 站点信息兜底，站点改名换域名后无需改代码
             site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
             if site_info and site_info.get('url'):
-                site_domain = site_info.get('domain')
+                # domain 键实为站点地址，按主分支同口径归一后再作键使用
+                site_domain = StringUtils.get_url_domain(site_info.get('domain') or site_info.get('url'))
                 logger.debug(f"辅种站点按IYUU站点信息匹配：{site_domain}")
             else:
                 site_info = None
