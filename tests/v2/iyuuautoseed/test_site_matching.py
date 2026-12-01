@@ -33,11 +33,11 @@ def reseed(monkeypatch):
     plugin._success_caches = {}
     plugin._api_bases = {}
     plugin._site_cooldown = {}
+    plugin._site_cooldown_waits = {}
     plugin._site_quota_until = {}
     plugin._site_down = set()
     plugin._site_ok = set()
     plugin._site_fail_streak = {}
-    plugin._site_failed_hashes = {}
     plugin._credential_sites = set()
     plugin._error_caches = {}
     plugin._permanent_error_caches = {}
@@ -162,14 +162,47 @@ def test_rate_limit_window_ends_then_seed_downloads(reseed, monkeypatch):
     assert reseed.plugin.success == 1
 
 
-def test_rate_limit_long_window_skips_seed_without_stopping_site(reseed):
-    """窗口长到不值得等时只跳过这粒种子，不把站点判为不可用。"""
+def test_rate_limit_long_window_stops_site_for_round(reseed):
+    """窗口长到不值得等时本轮停该站：不睡满、也不把 1 小时封禁拖成两分钟一次的循环。"""
     plugin = reseed.plugin
     plugin._site_cooldown = {"m-team.io": time.time() + 3600}
 
     assert plugin._IYUUAutoSeed__site_cooldown_wait("m-team.io") is False
-    assert "m-team.io" in plugin._site_cooldown
-    assert plugin._site_down == set()
+    assert "m-team.io" in plugin._site_down
+    assert "m-team.io" not in plugin._site_cooldown
+
+
+def test_rate_limit_waits_once_per_site_and_round(reseed, monkeypatch):
+    """同一站本轮只等一次：等完仍被限流就停该站，不再按候选数逐粒累计等待。"""
+    plugin = reseed.plugin
+    waits = []
+    monkeypatch.setattr(iyuuautoseed.time, "sleep", lambda seconds: waits.append(seconds))
+
+    plugin._IYUUAutoSeed__mark_rate_limited("m-team.io", "站点限流：请 5 秒后重试")
+    assert plugin._IYUUAutoSeed__site_cooldown_wait("m-team.io") is True
+    assert len(waits) == 1
+
+    plugin._IYUUAutoSeed__mark_rate_limited("m-team.io", "站点限流：请 5 秒后重试")
+    assert plugin._IYUUAutoSeed__site_cooldown_wait("m-team.io") is False
+    assert len(waits) == 1
+    assert "m-team.io" in plugin._site_down
+
+
+def test_quota_wording_beats_rate_limit_at_download(reseed):
+    """同一句「每小时下载数已达上限」按配额窗口处理，不当几十秒流控反复撞。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.torrent.download_torrent.return_value = (
+        None, None, None, None, "站点限流：本站每小时下载数已达上限")
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is False
+
+    assert reseed.plugin._site_quota_until["example.cn"] > time.time() + 3000
+    assert reseed.plugin._site_cooldown == {}
+    assert reseed.plugin._site_cooldown == {}
 
 
 def test_api_falls_back_to_iyuu_host(reseed):

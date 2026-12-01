@@ -44,7 +44,6 @@ def _plugin():
     plugin._site_quota_until = {}
     plugin._site_down = set()
     plugin._site_fail_streak = {}
-    plugin._site_failed_hashes = {}
     plugin._site_ok = set()
     plugin._credential_sites = set()
     plugin._failure_reasons = {}
@@ -464,7 +463,6 @@ def test_probe_result_does_not_override_status_code(reseed):
     ) is False
     # 登录页不是「种子不存在」的证据：不进退避、不写失效缓存，本轮停该站
     assert SEED_HASH not in reseed.plugin._permanent_error_caches
-    assert reseed.plugin._site_failed_hashes == {}
     assert "m-team.io" in reseed.plugin._site_down
 
 
@@ -498,7 +496,6 @@ def test_quota_error_is_not_written_to_dead_cache(reseed):
 
     assert reseed.plugin._permanent_error_caches == {}
     # 不参与「同站其他种子成功即判失效」的结算
-    assert reseed.plugin._site_failed_hashes == {}
     until = list(reseed.plugin._site_quota_until.values())[0]
     assert until - time.time() > 60
 
@@ -517,15 +514,13 @@ def test_quota_window_blocks_following_seeds(reseed):
     assert reseed.plugin._permanent_error_caches == {}
 
 
-def test_quota_failure_not_settled_dead_by_other_success():
-    """配额失败不进入结算集合，同站其它种子成功也不会把它判成失效。"""
+def test_quota_failure_is_never_marked_dead():
+    """配额失败不写失效缓存，同站其它种子成功也不会把它判成失效。"""
     plugin = _plugin()
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "本站每小时下载数已达上限，请稍后再试", "pt.example.cn")
-    assert plugin._site_failed_hashes == {}
 
-    plugin._IYUUAutoSeed__settle_site_failures("pt.example.cn", "示例站")
-
+    assert SEED_HASH in plugin._error_caches
     assert SEED_HASH not in plugin._permanent_error_caches
 
 
@@ -535,7 +530,6 @@ def test_status_429_is_rate_limited_not_settled():
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "下载种子出错，状态码：429", "pt.example.cn")
 
-    assert plugin._site_failed_hashes == {}
     assert plugin._site_cooldown
     assert SEED_HASH not in plugin._permanent_error_caches
     assert SEED_HASH in plugin._error_caches
@@ -548,7 +542,6 @@ def test_download_rejection_is_not_marked_dead():
         SEED_HASH, "高清杜比", "HTTP 200 text/html「Old Passkey no Support!」", "uhddolby.com")
 
     assert SEED_HASH not in plugin._permanent_error_caches
-    assert plugin._site_failed_hashes == {}
     assert "uhddolby.com" in plugin._site_down
     assert "高清杜比" in plugin._credential_sites
 
@@ -560,19 +553,16 @@ def test_browser_block_is_not_marked_dead():
         SEED_HASH, "高清杜比", "下载种子出错，状态码：405 Browser access is blocked!", "uhddolby.com")
 
     assert SEED_HASH not in plugin._permanent_error_caches
-    assert plugin._site_failed_hashes == {}
     assert "uhddolby.com" in plugin._site_down
 
 
-def test_permission_wording_is_not_settled():
-    """中文权限话术（没有权限下载）不参与结算，也不会被同站成功连坐成失效。"""
+def test_permission_wording_is_not_marked_dead():
+    """中文权限话术（没有权限下载）只停本轮该站，不写失效缓存。"""
     plugin = _plugin()
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "您没有权限下载此种子", "pt.example.cn")
-    assert plugin._site_failed_hashes == {}
 
-    plugin._IYUUAutoSeed__settle_site_failures("pt.example.cn", "示例站")
-
+    assert SEED_HASH in plugin._error_caches
     assert SEED_HASH not in plugin._permanent_error_caches
     assert "pt.example.cn" in plugin._site_down
 
