@@ -38,7 +38,16 @@ def _plugin():
     plugin._error_caches = {}
     plugin._success_caches = {}
     plugin._permanent_error_caches = {}
-    plugin._site_backoff = {}
+    plugin._site_round_counts = {}
+    plugin._site_round_limit = 100
+    plugin._site_down = set()
+    plugin._site_fail_streak = {}
+    plugin._site_failed_hashes = {}
+    plugin._site_ok = set()
+    plugin._credential_sites = set()
+    plugin._failure_reasons = {}
+    plugin._site_fail_counts = {}
+    plugin._probe_reason = False
     plugin._api_bases = {}
     plugin._skipverify = False
     plugin._auto_start = False
@@ -406,44 +415,14 @@ def test_site_deleted_accepts_string_site_id():
     assert saved["sites"] == [6]
 
 
-# ---------------------------------------------------------- 取种失败的缓存分类
-
-CLASSIFY = "_IYUUAutoSeed__seed_gone_error"
-
-
-@pytest.mark.parametrize("error_msg,permanent", [
-    ("下载种子出错，状态码：404", True),
-    ("下载种子出错，状态码：410", True),
-    ("下载种子出错，状态码：403", False),
-    ("下载种子出错，状态码：500", False),
-    ("下载种子出错，状态码：502", False),
-    ("下载种子出错，状态码：504", False),
-    ("下载种子出错，状态码:403", False),
-    ("站点限流：Request frequency limit, please try in 5 seconds.", False),
-    ("触发站点流控，请稍后重试", False),
-    ("无法打开链接", False),
-    ("未下载到种子数据", False),
-    ("种子数据有误，请确认链接是否正确", False),
-    ("种子下载重定向出现环路", False),
-    # 磁力没有文件清单，由取种分支按 content 类型判定，不在这里分类
-    ("磁力链接", False),
-    ("获取到磁力链接", False),
-    (None, False),
-    ("", False),
-])
-def test_permanent_classification(error_msg, permanent):
-    """只有确认种子不存在或磁力不可辅种才永久拉黑，其余按暂态处理。"""
-    assert getattr(_plugin(), CLASSIFY)(error_msg) is permanent
-
+# ---------------------------------------------------------- 取种失败按次数判定
 
 @pytest.mark.parametrize("error_msg", [
     "下载种子出错，状态码：403",
-    "下载种子出错，状态码：502",
-    "站点限流：Request frequency limit, please try in 5 seconds.",
-    "种子数据有误，请确认链接是否正确，如为PT站点则需手工在站点下载一次种子",
+    "种子数据有误，请确认链接是否正确",
 ])
-def test_transient_failure_goes_to_clearable_cache(reseed, error_msg):
-    """暂态失败不得进永久缓存，只记入可清除缓存。"""
+def test_first_failure_is_retried_later(reseed, error_msg):
+    """没有判失效证据的首轮失败只在本轮跳过，下一轮还会重试。"""
     reseed.torrent.download_torrent.return_value = (None, None, "", [], error_msg)
 
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
@@ -451,21 +430,68 @@ def test_transient_failure_goes_to_clearable_cache(reseed, error_msg):
     ) is False
     assert reseed.seed["info_hash"] in reseed.plugin._error_caches
     assert reseed.plugin._permanent_error_caches == {}
+    assert reseed.plugin.cached == 1
 
 
-def test_gone_seed_goes_to_permanent_cache(reseed):
-    """站点明确返回种子不存在时才进永久缓存。"""
+def test_missing_torrent_is_deferred_with_ttl(reseed):
+    """站点回 404 只记固定间隔退避，首轮不判失效。"""
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "下载种子出错，状态码：404"
     )
 
-    getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
-
-    # 404 不再永久拉黑，写入带 TTL 的暂态桶并记一次重试
-    entry = reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]
-    assert entry["expire"] > time.time()
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    entry = reseed.plugin._permanent_error_caches[SEED_HASH]
     assert entry["tries"] == 1
+    assert entry["expire"] > time.time() + 2 * 86400
+    assert reseed.plugin.dead == 0 and reseed.plugin.cached == 1
+
+
+def test_probe_result_does_not_override_status_code(reseed):
+    """探测只补充可读文案，404 的状态码仍要走退避而不是掉进结算池。"""
+    reseed.plugin._probe_reason = True
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "下载种子出错，状态码：404"
+    )
+    reseed.plugin._IYUUAutoSeed__probe_failure_reason = Mock(
+        return_value="HTTP 404 text/html「请先登录」")
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    entry = reseed.plugin._permanent_error_caches[SEED_HASH]
+    assert entry["tries"] == 1
+    assert entry["expire"] > time.time() + 2 * 86400
+    assert reseed.plugin._site_failed_hashes == {}
+
+
+def test_rate_limit_stops_site_for_round(reseed):
+    """取种接口限流与 CF 同级：本轮跳过该站剩余候选，不记种子失败。"""
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "站点限流：Request frequency limit, please try in 5 seconds."
+    )
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    assert reseed.plugin._site_down
+    assert reseed.plugin.skipped == 1
     assert reseed.plugin._error_caches == {}
+    assert reseed.plugin.fail == 0
+
+
+def test_failure_without_evidence_is_not_marked_dead(reseed):
+    """站点没成功过、种子也没明确消失时，只在本轮跳过，不会写跨轮失效缓存。"""
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "HTTP 200 text/html「你没有该权限！」"
+    )
+
+    getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
+    getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
+    assert reseed.seed["info_hash"] in reseed.plugin._error_caches
+    assert reseed.plugin._permanent_error_caches == {}
+    assert reseed.plugin.dead == 0
 
 
 @pytest.mark.parametrize("content,error_msg", [
@@ -473,17 +499,16 @@ def test_gone_seed_goes_to_permanent_cache(reseed):
     ("magnet:?xt=urn:btih:" + "b" * 40, "获取到磁力链接"),
 ])
 def test_magnet_is_not_submitted_to_downloader(reseed, content, error_msg):
-    """宿主把磁力放在 content 位置返回时不得提交下载器，并按永久失败处理。"""
+    """宿主把磁力放在 content 位置返回时不得提交下载器，直接判失效。"""
     reseed.torrent.download_torrent.return_value = (None, content, "", [], error_msg)
 
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
     reseed.service.instance.add_torrent.assert_not_called()
-    assert reseed.plugin._permanent_error_caches == {
-        reseed.seed["info_hash"]: {"expire": 0.0, "tries": 0}
-    }
+    assert reseed.seed["info_hash"] in reseed.plugin._permanent_error_caches
     assert reseed.plugin._error_caches == {}
+    assert reseed.plugin.dead == 1
 
 
 def test_success_clears_stale_gone_record(reseed):
@@ -491,11 +516,13 @@ def test_success_clears_stale_gone_record(reseed):
     reseed.plugin._permanent_error_caches = {
         SEED_HASH: {"expire": time.time() - 1, "tries": 3}
     }
+    reseed.plugin._error_caches = {SEED_HASH: {"expire": time.time() + 60, "tries": 1}}
 
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is True
     assert SEED_HASH not in reseed.plugin._permanent_error_caches
+    assert SEED_HASH not in reseed.plugin._error_caches
     assert reseed.plugin._success_caches[SEED_HASH] == {"expire": 0.0, "tries": 0}
 
 
@@ -543,3 +570,47 @@ def test_seed_url_is_not_logged(reseed, monkeypatch):
     assert "SECRET-TOKEN" not in joined
     assert "download.example" not in joined
     assert "状态码：403" in joined
+
+
+def test_missing_torrent_url_skips_only_that_seed(reseed):
+    """单粒种子拿不到取种链接只跳过它，不写失败缓存，也不停整站。"""
+    plugin = reseed.plugin
+    plugin.skipped = 0
+    plugin._enclosure_error = "key無效"
+    plugin._IYUUAutoSeed__get_download_url = Mock(return_value=(None, False))
+
+    assert getattr(plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    assert plugin._error_caches == {}
+    assert plugin.skipped == 1
+    assert plugin._site_down == set()
+
+
+def test_missing_torrent_url_with_bad_credential_stops_site(reseed):
+    """缺令牌或用错 apikey 时重试无法自愈，本轮直接停站并提示检查配置。"""
+    plugin = reseed.plugin
+    plugin.skipped = 0
+    plugin.fail = 0
+    plugin._enclosure_error = "站点的apikey未配置"
+    plugin._enclosure_credential = True
+    plugin._IYUUAutoSeed__get_download_url = Mock(return_value=(None, False))
+
+    assert getattr(plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    assert plugin._site_down
+    assert plugin._credential_sites
+    assert plugin.skipped == 1
+    assert plugin.fail == 0
+
+
+def test_downloader_rejection_records_which_downloader(reseed):
+    """下载器拒收任务时记一次失败，原因写明是哪台下载器拒绝的。"""
+    reseed.service.instance.add_torrent.return_value = (False, [])
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+    assert reseed.seed["info_hash"] in reseed.plugin._error_caches
+    assert "QB 拒绝添加任务" in reseed.plugin._failure_reasons
