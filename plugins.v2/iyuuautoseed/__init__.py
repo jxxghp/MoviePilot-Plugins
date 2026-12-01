@@ -43,7 +43,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.31"
+    plugin_version = "2.32"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -78,6 +78,17 @@ class IYUUAutoSeed(_PluginBase):
     _rss_keys = {}
     # 各站点可用的 API 端点，按域名索引；本次任务内失败的记为空，避免逐个种子重复试探
     _api_bases = {}
+    # 取种链接获取失败的具体原因，供上层打印可操作的排查指引
+    _enclosure_error = ""
+    # 该原因是否属于凭据或取种模板问题：None 表示未判定，由结构化值优先决定
+    _enclosure_credential = None
+    # 本轮按站点累计的“返回非种子内容”失败数，用于通知一次性汇总提示
+    _credential_sites = {}
+    # 只能靠文案判断的凭据/配置类失败；带 code 或状态码的一律走结构化判定
+    _credential_error_markers = ("种子数据有误", "站点存取令牌未配置", "站点的apikey未配置",
+                                 "未获取到站点的下载地址模板")
+    # 站点 API 侧表示凭据或权限不足的状态码，其余（429/5xx）按暂态处理
+    _credential_status_codes = (401, 403)
     _notify = False
     _nolabels = None
     _nopaths = None
@@ -856,6 +867,32 @@ class IYUUAutoSeed(_PluginBase):
         status = cls._torrent_status_code_pattern.search(error_msg)
         return bool(status) and int(status.group(1)) in cls._permanent_seed_error_codes
 
+    @classmethod
+    def __credential_error(cls, error_msg: Optional[str]) -> bool:
+        """
+        判断只有文案可用的失败是否属于凭据或取种模板问题：宿主把返回 HTML/JSON 的
+        非种子内容统一报成“种子数据有误”，其余配置缺失有固定文案。
+        """
+        if not error_msg:
+            return False
+        return any(marker in error_msg for marker in cls._credential_error_markers)
+
+    def __mark_credential_failure(self, domain: str, name: Optional[str],
+                                  credential: Optional[bool]) -> bool:
+        """凭据类取种失败：计入站点退避并在通知里汇总，重复请求没有意义。"""
+        if not credential:
+            return False
+        self.__mark_site_backoff(domain)
+        self.__note_credential_failure(domain, name)
+        return True
+
+    def __note_credential_failure(self, domain: str, name: Optional[str]):
+        """按站点累计本轮凭据类失败，供通知汇总一次性提示，避免逐条刷屏。"""
+        if not domain:
+            return
+        entry = self._credential_sites.setdefault(domain, {"name": name or domain, "count": 0})
+        entry["count"] = int(entry.get("count") or 0) + 1
+
     def __mark_site_backoff(self, domain: str):
         """记录站点取种失败，连续达到阈值后整体退避一段时间。"""
         if not domain:
@@ -900,6 +937,7 @@ class IYUUAutoSeed(_PluginBase):
         self._error_caches = {}
         self._iyuu_aborted = False
         self._abort_reason = None
+        self._credential_sites = {}
 
         # 计数器初始化
         self.total = 0
@@ -1020,11 +1058,16 @@ class IYUUAutoSeed(_PluginBase):
                         f"{self.cached} 条失败记录已加入缓存")
                 if self._iyuu_aborted:
                     reasons = {
-                        "no_sites": "本轮未匹配到可辅种站点，请检查站点 URL/域名是否与 IYUU 一致（修正后下一轮生效）",
+                        "empty": "本轮 IYUU 未返回可辅种数据或无权限（官方语义视为错误），下一轮重试；"
+                                 "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
                         "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
                         "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
                     }
                     text += "\n" + reasons.get(self._abort_reason, reasons["api"])
+                if self._credential_sites:
+                    detail = "、".join(f"{item.get('name')}（{item.get('count')} 条）"
+                                       for item in self._credential_sites.values())
+                    text += f"\n以下站点取种失败，请检查站点 Cookie / apikey / 取种模板：{detail}"
                 self.post_message(
                     mtype=NotificationType.SiteMessage,
                     title="【IYUU自动辅种任务中止】" if self._iyuu_aborted else "【IYUU自动辅种任务完成】",
@@ -1139,17 +1182,19 @@ class IYUUAutoSeed(_PluginBase):
         if not isinstance(seed_list, dict):
             # code 为 0 表示接口正常但没有可辅种数据；其余情况一律按失败处理，
             # 包括未知业务码，避免限流或鉴权失败被当成“没有可辅种”静默跳过
-            if code == "no_sites":
-                logger.warning(f"未匹配到可辅种站点，请检查站点 URL/域名是否与 IYUU 站点一致：{msg}")
-                self._iyuu_aborted = True
-                self._abort_reason = "no_sites"
-            elif code in (401, 403) or "缺少token" in (msg or ""):
+            if code in (401, 403) or "缺少token" in (msg or ""):
                 # 中文子串只是补充判断，401/403 本身就是鉴权问题的可靠信号
                 logger.error(f"IYUU 鉴权失败（令牌无效或无权限），本轮辅种中止，请检查插件内的 IYUU 令牌：{msg}")
                 self._iyuu_aborted = True
                 self._abort_reason = "auth"
             elif code == 0:
                 logger.warning(f"当前种子列表没有可辅种的站点：{msg}")
+            elif code == 404:
+                # IYUU 官方 SDK 只认 code==0，业务 404 同样是错误；这里保留中止语义，
+                # 只把原因说清楚，不再笼统称为“接口异常”
+                logger.error(f"IYUU 未返回可辅种数据或无权限，本轮中止（官方语义视为错误）：{msg}")
+                self._iyuu_aborted = True
+                self._abort_reason = "empty"
             else:
                 logger.error(f"IYUU 接口异常，本轮辅种中止，下一轮重试：{msg}")
                 self._iyuu_aborted = True
@@ -1357,6 +1402,7 @@ class IYUUAutoSeed(_PluginBase):
         # 获取种子站点及下载地址模板
         site_url, download_page = self.iyuu_helper.get_torrent_url(seed.get("sid"))
         if not site_url or not download_page:
+            logger.warning(f"IYUU 未返回该站点的下载模板（sid={seed.get('sid')}），跳过：{seed.get('torrent_id')}")
             # 加入缓存
             self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
             self.fail += 1
@@ -1411,6 +1457,9 @@ class IYUUAutoSeed(_PluginBase):
             self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
             self.fail += 1
             self.cached += 1
+            logger.error(f"{site_info.get('name')} 取种链接获取失败：{self._enclosure_error or '未返回原因'}")
+            # 凭据或模板问题重复请求没有意义，计入站点退避并在通知里点名
+            self.__mark_credential_failure(site_domain, site_info.get("name"), self._enclosure_credential)
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
         candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
@@ -1449,11 +1498,17 @@ class IYUUAutoSeed(_PluginBase):
             elif self.__seed_gone_error(error_msg):
                 # 404/410 可能是站点补档延迟，按 TTL 重试，次数用尽后再转永久
                 self.__cache_gone_seed(seed.get("info_hash"), site_info.get("name"))
+            elif self.__credential_error(error_msg):
+                # 站点返回 HTML/JSON 而非种子：登录态、apikey 或取种模板问题，按暂态重试并汇总提示
+                self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
+                self.__note_credential_failure(site_domain, site_info.get("name"))
             else:
                 # 连接不通、流控、403/5xx 等不能认定种子失效，只在本轮内跳过
                 self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
             # 种子链接常带 passkey/rsskey 等凭证，只记录站点与失败原因
-            logger.error(f"{site_info.get('name')} 取种失败：{error_msg or '未返回原因'}")
+            logger.error(f"{site_info.get('name')} 取种失败：{error_msg or '未返回原因'}"
+                         + ("（返回的不是种子内容，请检查站点 Cookie / apikey / 取种模板）"
+                            if self.__credential_error(error_msg) else ""))
             return False
         # 添加下载，辅种任务默认暂停
         self.__clear_site_backoff(site_domain)
@@ -1631,8 +1686,12 @@ class IYUUAutoSeed(_PluginBase):
         :return: 下载链接与下载时是否需要携带站点 Cookie
         """
         template = base_url or ""
+        self._enclosure_error = ""
+        self._enclosure_credential = None
         if not template:
             logger.warn(f"未获取到站点 {site.get('name')} 的下载地址模板")
+            self._enclosure_error = "未获取到站点的下载地址模板"
+            self._enclosure_credential = True
             return None, True
         # IYUU 声明的站点入口：API 类模板的次选端点，其子域前缀也用来拼换域名后的端点
         iyuu_base_url = (self.iyuu_helper.get_torrent_url(seed.get("sid")) or (None, None))[0]
@@ -1680,11 +1739,15 @@ class IYUUAutoSeed(_PluginBase):
             access_token = (apikey or "").strip() or (token or "").strip()
             if not access_token:
                 logger.error("站点存取令牌未配置")
+                self._enclosure_error = "站点存取令牌未配置"
+                self._enclosure_credential = True
                 return None
             site_key = site.get("domain") or site.get("url") or ""
             known_base = self._api_bases.get(site_key)
             if known_base is None and site_key in self._api_bases:
                 # 本次任务内已确认该站点的 API 端点不可用，不再逐个种子重试
+                self._enclosure_error = "本次任务内该站点 API 端点已确认不可用"
+                self._enclosure_credential = False
                 return None
             for api_base in __dedupe(([known_base] if known_base else [])
                                      + self.__api_base_candidates(site, iyuu_api_base)):
@@ -1698,15 +1761,23 @@ class IYUUAutoSeed(_PluginBase):
                 ).post_res(f"{api_base}/{path.lstrip('/').replace('{}', str(tid))}", json={})
                 if not res:
                     logger.warn(f"站点获取签名下载链接失败：{tid}（{api_base}）")
+                    self._enclosure_error = f"下载链接接口无响应：{api_base}"
+                    self._enclosure_credential = False
                     continue
                 try:
-                    data = (res.json().get("data") or {}).get("url")
+                    payload = res.json()
                 except ValueError:
                     logger.warn(f"站点获取签名下载链接失败，响应解析失败：{tid}（{api_base}）")
+                    self._enclosure_error = f"下载链接接口响应非 JSON：{api_base}（HTTP {res.status_code}）"
+                    self._enclosure_credential = res.status_code in self._credential_status_codes
                     continue
+                data = (payload.get("data") or {}).get("url")
                 if data:
                     self._api_bases[site_key] = api_base
                     return data
+                self._enclosure_error = (f"下载链接接口返回异常：code={payload.get('code')} "
+                                         f"msg={payload.get('msg')}（{api_base}）")
+                self._enclosure_credential = payload.get("code") in self._credential_status_codes
             self._api_bases[site_key] = None
             return None
 
@@ -1716,11 +1787,15 @@ class IYUUAutoSeed(_PluginBase):
             """
             if not apikey:
                 logger.error("站点的apikey未配置")
+                self._enclosure_error = "站点的apikey未配置"
+                self._enclosure_credential = True
                 return None
             site_key = site.get("domain") or site.get("url") or ""
             known_base = self._api_bases.get(site_key)
             if known_base is None and site_key in self._api_bases:
                 # 本次任务内已确认该站点的 API 端点不可用，不再逐个种子重试
+                self._enclosure_error = "本次任务内该站点 API 端点已确认不可用"
+                self._enclosure_credential = False
                 return None
             # 依次试 MP 站点地址、IYUU 主机、跟随 IYUU 前缀的站点域名与站点注册域名
             for api_base in __dedupe(([known_base] if known_base else [])
@@ -1732,15 +1807,23 @@ class IYUUAutoSeed(_PluginBase):
                                    ).post_res(f"{api_base}/{path.lstrip('/')}", params={'id': tid})
                 if not res:
                     logger.warn(f"获取种子下载链接失败：{tid}（{api_base}）")
+                    self._enclosure_error = f"下载链接接口无响应：{api_base}"
+                    self._enclosure_credential = False
                     continue
                 try:
-                    data = res.json().get("data")
+                    payload = res.json()
                 except ValueError:
                     logger.warn(f"获取种子下载链接失败，响应解析失败：{tid}（{api_base}）")
+                    self._enclosure_error = f"下载链接接口响应非 JSON：{api_base}（HTTP {res.status_code}）"
+                    self._enclosure_credential = res.status_code in self._credential_status_codes
                     continue
+                data = payload.get("data")
                 if data:
                     self._api_bases[site_key] = api_base
                     return data
+                self._enclosure_error = (f"下载链接接口返回异常：code={payload.get('code')} "
+                                         f"msg={payload.get('msg')}（{api_base}）")
+                self._enclosure_credential = payload.get("code") in self._credential_status_codes
             self._api_bases[site_key] = None
             return None
 
