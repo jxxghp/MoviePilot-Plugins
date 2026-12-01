@@ -451,7 +451,7 @@ def test_missing_torrent_is_deferred_with_ttl(reseed):
 
 
 def test_probe_result_does_not_override_status_code(reseed):
-    """探测只补充可读文案，404 的状态码仍要走退避而不是掉进结算池。"""
+    """探测只补充可读文案：404 落到登录页说明是凭据问题，不按资源缺失退避。"""
     reseed.plugin._probe_reason = True
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "下载种子出错，状态码：404"
@@ -462,10 +462,10 @@ def test_probe_result_does_not_override_status_code(reseed):
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
-    entry = reseed.plugin._permanent_error_caches[SEED_HASH]
-    assert entry["tries"] == 1
-    assert entry["expire"] > time.time() + 2 * 86400
+    # 登录页不是「种子不存在」的证据：不进退避、不写失效缓存，本轮停该站
+    assert SEED_HASH not in reseed.plugin._permanent_error_caches
     assert reseed.plugin._site_failed_hashes == {}
+    assert "m-team.io" in reseed.plugin._site_down
 
 
 def test_rate_limit_sets_cooldown_instead_of_stopping_site(reseed):
@@ -539,6 +539,42 @@ def test_status_429_is_rate_limited_not_settled():
     assert plugin._site_cooldown
     assert SEED_HASH not in plugin._permanent_error_caches
     assert SEED_HASH in plugin._error_caches
+
+
+def test_download_rejection_is_not_marked_dead():
+    """站点以 200 文本页拒绝下载（旧 passkey）时只停本轮该站，不判种子失效。"""
+    plugin = _plugin()
+    plugin._IYUUAutoSeed__register_seed_failure(
+        SEED_HASH, "高清杜比", "HTTP 200 text/html「Old Passkey no Support!」", "uhddolby.com")
+
+    assert SEED_HASH not in plugin._permanent_error_caches
+    assert plugin._site_failed_hashes == {}
+    assert "uhddolby.com" in plugin._site_down
+    assert "高清杜比" in plugin._credential_sites
+
+
+def test_browser_block_is_not_marked_dead():
+    """反爬拦截（Browser access is blocked）同样只停本轮，不写失效缓存。"""
+    plugin = _plugin()
+    plugin._IYUUAutoSeed__register_seed_failure(
+        SEED_HASH, "高清杜比", "下载种子出错，状态码：405 Browser access is blocked!", "uhddolby.com")
+
+    assert SEED_HASH not in plugin._permanent_error_caches
+    assert plugin._site_failed_hashes == {}
+    assert "uhddolby.com" in plugin._site_down
+
+
+def test_permission_wording_is_not_settled():
+    """中文权限话术（没有权限下载）不参与结算，也不会被同站成功连坐成失效。"""
+    plugin = _plugin()
+    plugin._IYUUAutoSeed__register_seed_failure(
+        SEED_HASH, "示例站", "您没有权限下载此种子", "pt.example.cn")
+    assert plugin._site_failed_hashes == {}
+
+    plugin._IYUUAutoSeed__settle_site_failures("pt.example.cn", "示例站")
+
+    assert SEED_HASH not in plugin._permanent_error_caches
+    assert "pt.example.cn" in plugin._site_down
 
 
 def test_failure_without_evidence_is_not_marked_dead(reseed):

@@ -174,6 +174,13 @@ class IYUUAutoSeed(_PluginBase):
                       "download limit", "downloads limit", "hourly limit")
     _site_quota_until = {}
     _quota_window = 3600
+    # 站点拒绝这次下载（旧 passkey、需登录、反爬拦截）：站点仍可正常浏览，不代表种子失效
+    _download_reject_markers = (
+        "old passkey", "no support", "browser access is blocked", "unauthenticated",
+        "access denied", "permission denied", "not authorized", "forbidden",
+        "没有权限", "无权限", "权限不足", "无权下载", "禁止下载", "下载被拒绝",
+        "需要登录", "请先登录", "未登录", "不能下载", "无法下载",
+    )
     # 站点把种子换成错误页或登录页，可能是该粒种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
@@ -934,6 +941,15 @@ class IYUUAutoSeed(_PluginBase):
         if self._gone_reason_pattern.search(text):
             self.__mark_seed_dead(info_hash, f"{name} 取种失败：{text}（站点确认种子已不存在）")
             return
+        if self.__download_rejected(text):
+            # 站点只是不让下载，站点本身仍可浏览：本轮停该站，绝不写种子缓存
+            self.__skip_round(info_hash, text, name, credential_hint=True)
+            if domain:
+                self._site_down.add(domain)
+                self._credential_sites.add(name)
+            logger.warning(f"{name} 拒绝下载：{text[:60]}"
+                           f"（本轮跳过该站剩余候选，请检查站点 Cookie 或 API 令牌）")
+            return
         if self._content_error_marker in text:
             # 同站即使成功过也可能是单粒种子的下载确认失败，先提示再按站点累计
             self.__skip_round(info_hash, text, name, credential_hint=True)
@@ -1083,6 +1099,11 @@ class IYUUAutoSeed(_PluginBase):
         """站点按窗口限制下载数（如每小时 N 个）时的文案。"""
         text = (reason or "").lower()
         return any(marker in text for marker in self._quota_markers)
+
+    def __download_rejected(self, reason: str) -> bool:
+        """站点只是拒绝这次下载（旧 passkey、需登录、反爬拦截），站点本身仍可浏览。"""
+        text = (reason or "").lower()
+        return any(marker in text for marker in self._download_reject_markers)
 
     def __mark_quota_exhausted(self, domain: str, message: str = "") -> None:
         """

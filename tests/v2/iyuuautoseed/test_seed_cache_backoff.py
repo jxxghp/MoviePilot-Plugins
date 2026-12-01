@@ -229,8 +229,8 @@ def test_probed_gone_wording_still_confirms_dead():
     assert plugin.dead == 1
 
 
-def test_probed_404_keeps_ttl_when_wording_is_unclear():
-    """探测只拿到登录页时，404 仍走退避，不被 HTTP 前缀冲掉状态码。"""
+def test_probed_404_login_page_is_site_rejection():
+    """探测显示是登录页时按站点拒绝处理，不把 404 当资源缺失退避。"""
     plugin = _seed_plugin()
     plugin._site_failed_hashes = {}
 
@@ -238,10 +238,9 @@ def test_probed_404_keeps_ttl_when_wording_is_unclear():
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example",
         detail="下载种子出错，状态码：404 HTTP 404 text/html「请先登录」")
 
-    entry = plugin._permanent_error_caches[HASH]
-    assert entry["tries"] == 1
-    assert entry["expire"] > time.time() + 2 * 86400
-    assert plugin.dead == 0
+    assert HASH not in plugin._permanent_error_caches
+    assert plugin._site_failed_hashes == {}
+    assert "cat.example" in plugin._site_down
 
 
 def test_probed_403_still_stops_site():

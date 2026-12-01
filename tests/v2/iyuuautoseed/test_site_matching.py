@@ -34,6 +34,15 @@ def reseed(monkeypatch):
     plugin._api_bases = {}
     plugin._site_cooldown = {}
     plugin._site_quota_until = {}
+    plugin._site_down = set()
+    plugin._site_ok = set()
+    plugin._site_fail_streak = {}
+    plugin._site_failed_hashes = {}
+    plugin._credential_sites = set()
+    plugin._error_caches = {}
+    plugin._permanent_error_caches = {}
+    plugin._failure_reasons = {}
+    plugin._site_fail_counts = {}
     seed = {"sid": 3, "torrent_id": 42, "info_hash": SEED_HASH}
     service = SimpleNamespace(name="TR", type="transmission", instance=Mock())
     service.instance.get_torrents.return_value = ([], None)
