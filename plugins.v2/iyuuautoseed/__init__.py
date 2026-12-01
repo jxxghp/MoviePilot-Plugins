@@ -904,7 +904,7 @@ class IYUUAutoSeed(_PluginBase):
     def __register_seed_failure(self, info_hash: str, site_name: Optional[str], reason: str,
                                 domain: str = "", dead: bool = False, detail: str = "") -> None:
         """
-        记录一次取种失败，按证据强弱决定是否停止请求该种子
+        记录一次取种失败，按失败类别决定本轮跳过还是进入次数退避
 
         站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
         满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一粒都没取到、
