@@ -101,6 +101,10 @@ class IYUUAutoSeed(_PluginBase):
     # 单站每轮请求上限：只限速，不判死，下一轮重新计数
     _site_round_counts = {}
     _site_round_limit = 100
+    # 站主流控按时间窗口计算，记冷却截止时间，窗口过后继续，不整轮封站
+    _site_cooldown = {}
+    _rate_limit_window = 30
+    _rate_limit_max_wait = 120
     # 本轮站点层面已确认不可用：只跳过本轮剩余候选，不落到种子上
     _site_down = set()
     # 站点级失败连续计数：个别种子失败不连坐整站，连续多次才本轮停手
@@ -165,6 +169,11 @@ class IYUUAutoSeed(_PluginBase):
                           "候选种子与目标 info_hash 不一致", "拒绝添加任务")
     # 站点限流：继续请求只会拉长冷却，本轮不再打扰该站
     _rate_limit_markers = ("触发站点流控", "站点限流：", "站点限流:")
+    # 站点按小时限制下载数：不是种子问题，记配额窗口后继续，绝不写失效缓存
+    _quota_markers = ("下载数", "下载次数", "每小时", "每小時", "配额", "quota",
+                      "download limit", "downloads limit", "hourly limit")
+    _site_quota_until = {}
+    _quota_window = 3600
     # 站点把种子换成错误页或登录页，可能是该粒种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
@@ -196,9 +205,6 @@ class IYUUAutoSeed(_PluginBase):
             self._auto_downloader = config.get("auto_downloader")
             self._sites = config.get("sites") or []
             self._notify = config.get("notify")
-            self._probe_reason = config.get("probe_reason") is not False
-            if config.get("site_round_limit") is not None:
-                self._site_round_limit = int(config.get("site_round_limit"))
             self._nolabels = config.get("nolabels")
             self._nopaths = config.get("nopaths")
             self._labelsafterseed = config.get("labelsafterseed") if config.get("labelsafterseed") else "已整理,辅种"
@@ -421,48 +427,6 @@ class IYUUAutoSeed(_PluginBase):
                                         'props': {
                                             'model': 'onlyonce',
                                             'label': '立即运行一次',
-                                        }
-                                    }
-                                ]
-                            }
-                        ]
-                    },
-                    {
-                        'component': 'VRow',
-                        'content': [
-                            {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 6
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VSwitch',
-                                        'props': {
-                                            'model': 'probe_reason',
-                                            'label': '取种失败时读取站点原话',
-                                            'hint': '失败后按同一地址再请求一次，只取正文前缀写进日志与通知，不参与失败判定',
-                                            'persistent-hint': True,
-                                        }
-                                    }
-                                ]
-                            },
-                            {
-                                'component': 'VCol',
-                                'props': {
-                                    'cols': 12,
-                                    'md': 6
-                                },
-                                'content': [
-                                    {
-                                        'component': 'VTextField',
-                                        'props': {
-                                            'model': 'site_round_limit',
-                                            'label': '单站每轮请求上限',
-                                            'type': 'number',
-                                            'hint': '超出后本轮跳过该站剩余候选，不算失败，下一轮重新计数；0 表示不限',
-                                            'persistent-hint': True,
                                         }
                                     }
                                 ]
@@ -816,9 +780,7 @@ class IYUUAutoSeed(_PluginBase):
             "nolabels": "",
             "labelsafterseed": "",
             "categoryafterseed": "",
-            "size": "",
-            "probe_reason": True,
-            "site_round_limit": 100
+            "size": ""
         }
 
     def get_page(self) -> List[dict]:
@@ -848,8 +810,6 @@ class IYUUAutoSeed(_PluginBase):
             "success_caches": self._success_caches,
             "error_caches": self._error_caches,
             "permanent_error_caches": self._permanent_error_caches,
-            "probe_reason": self._probe_reason,
-            "site_round_limit": self._site_round_limit
         })
 
     def __load_seed_cache(self, raw) -> dict:
@@ -945,6 +905,12 @@ class IYUUAutoSeed(_PluginBase):
         status = self.__torrent_status_code(reason)
         if dead:
             self.__mark_seed_dead(info_hash, f"{name} 取种失败：{text}")
+            return
+        if self.__quota_error(text):
+            # 站点下载配额用完与种子无关，记跨轮窗口后放行，绝不写失效缓存
+            self.__mark_quota_exhausted(domain, text)
+            self.__skip_round(info_hash, text, name)
+            logger.warning(f"{name} 下载配额已用完，本轮与该站后续请求一并跳过，窗口恢复后继续")
             return
         if self.__transient_error(text):
             # 5xx 说明整站异常，计入连续失败好在 20 粒后停手；传输层失败可能出在本地，不计数
@@ -1080,6 +1046,66 @@ class IYUUAutoSeed(_PluginBase):
         self._site_round_counts[domain] = count
         return count > self._site_round_limit
 
+    def __mark_rate_limited(self, domain: str, message: str = "") -> None:
+        """
+        记下站点流控的冷却截止时间
+
+        站主流控按时间窗口计，几十秒后自然恢复；整轮停站会把窗口恢复后本可取到的种子一起放弃。
+        """
+        window = self._rate_limit_window
+        matched = re.search(r"(\d+)\s*(?:秒|seconds?|s\b)", message or "", re.I)
+        if matched:
+            window = max(1, min(int(matched.group(1)), self._rate_limit_max_wait))
+        self._site_cooldown[domain] = time.time() + window
+
+    def __site_cooldown_wait(self, domain: str) -> bool:
+        """冷却窗口未结束时等到窗口过去再继续；窗口长到不值得等才跳过这粒种子。"""
+        until = self._site_cooldown.get(domain)
+        if not until:
+            return True
+        remain = until - time.time()
+        if remain <= 0:
+            self._site_cooldown.pop(domain, None)
+            return True
+        if remain > self._rate_limit_max_wait:
+            return False
+        logger.info(f"{domain} 站点流控冷却中，等待 {int(remain) + 1} 秒后继续")
+        time.sleep(remain + 1)
+        self._site_cooldown.pop(domain, None)
+        return True
+
+    def __quota_error(self, reason: str) -> bool:
+        """站点按窗口限制下载数（如每小时 N 个）时的文案。"""
+        text = (reason or "").lower()
+        return any(marker in text for marker in self._quota_markers)
+
+    def __mark_quota_exhausted(self, domain: str, message: str = "") -> None:
+        """
+        记下站点下载配额恢复的时间点，跨轮有效
+
+        配额是按窗口计的站点限制，与种子本身无关：窗口内的请求一律跳过，恢复后继续。
+        """
+        window = self._quota_window
+        matched = re.search(r"(\d+)\s*(?:小时|hours?|hour)", message or "", re.I)
+        if matched:
+            window = max(60, int(matched.group(1)) * 3600)
+        else:
+            matched = re.search(r"(\d+)\s*(?:分钟|minutes?|min)", message or "", re.I)
+            if matched:
+                window = max(60, int(matched.group(1)) * 60)
+        if domain:
+            self._site_quota_until[domain] = time.time() + window
+
+    def __site_quota_blocked(self, domain: str) -> bool:
+        """该站下载配额是否仍在窗口内；跨轮保留，恢复后自动放行。"""
+        until = self._site_quota_until.get(domain)
+        if not until:
+            return False
+        if until > time.time():
+            return True
+        self._site_quota_until.pop(domain, None)
+        return False
+
     def __note_site_failure(self, domain: str, site_wide: bool = False) -> None:
         """
         记录一次站点层面失败，连续达到上限才在本轮停手
@@ -1208,6 +1234,7 @@ class IYUUAutoSeed(_PluginBase):
         self._iyuu_aborted = False
         self._abort_reason = None
         self._site_round_counts = {}
+        self._site_cooldown = {}
         self._site_down = set()
         self._site_fail_streak = {}
         self._site_failed_hashes = {}
@@ -1690,6 +1717,8 @@ class IYUUAutoSeed(_PluginBase):
         # 站点级状态按实例隔离，类属性只作默认值
         self.__dict__.setdefault("_site_down", set())
         self.__dict__.setdefault("_site_fail_streak", {})
+        self.__dict__.setdefault("_site_cooldown", {})
+        self.__dict__.setdefault("_site_quota_until", {})
         self.__dict__.setdefault("_site_failed_hashes", {})
         self.__dict__.setdefault("_site_ok", set())
         self.__dict__.setdefault("_credential_sites", set())
@@ -1734,14 +1763,28 @@ class IYUUAutoSeed(_PluginBase):
             self.exist += 1
             self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
             return False
-        # 站点流控
+        # 站点流控：按时间窗口限速，等窗口过去继续，不整轮封站
+        if self.__site_quota_blocked(site_domain):
+            self.skipped += 1
+            logger.debug(f"{site_info.get('name')} 下载配额窗口未过，这粒种子留到下一轮")
+            return False
+        if not self.__site_cooldown_wait(site_domain):
+            self.skipped += 1
+            logger.warning(f"{site_info.get('name')} 流控冷却窗口过长，这粒种子留到下一轮")
+            return False
         check, checkmsg = sites_helper.check(site_domain)
         if check:
             logger.warn(checkmsg)
-            # 流控是宿主主动限速，不是种子问题，本轮不再打扰该站
-            self._site_down.add(site_domain)
-            self.skipped += 1
-            return False
+            self.__mark_rate_limited(site_domain, checkmsg or "")
+            if not self.__site_cooldown_wait(site_domain):
+                self.skipped += 1
+                logger.warning(f"{site_info.get('name')} 触发站点流控，窗口过长，这粒种子留到下一轮")
+                return False
+            check, checkmsg = sites_helper.check(site_domain)
+            if check:
+                self.skipped += 1
+                logger.warning(f"{site_info.get('name')} 仍在站点流控窗口内，这粒种子留到下一轮")
+                return False
         # 单站本轮请求上限：只限速，不计失败，已在下载器中的种子不占额度
         if self.__site_round_limited(site_domain):
             self.skipped += 1
@@ -1807,10 +1850,17 @@ class IYUUAutoSeed(_PluginBase):
                 logger.warning(f"{site_info.get('name')} 被人机校验拦截，本轮跳过该站剩余候选")
                 return False
             if any(marker in text for marker in self._rate_limit_markers):
-                # 站点限流与 CF 同级：继续请求只会拉长冷却，本轮不再打扰该站
+                # 站点流控是时间窗口：记冷却后这粒留到下一轮，窗口过去就继续，不封整站
                 self.skipped += 1
-                self._site_down.add(site_domain)
-                logger.warning(f"{site_info.get('name')} 触发站点流控，本轮跳过该站剩余候选")
+                self.__mark_rate_limited(site_domain, text)
+                logger.warning(f"{site_info.get('name')} 触发站点流控，"
+                               f"{self._rate_limit_window} 秒后继续该站剩余候选")
+                return False
+            if self.__quota_error(text):
+                # 下载配额用完只影响这一段窗口，不判种子失效，也不写跨轮失效缓存
+                self.skipped += 1
+                self.__mark_quota_exhausted(site_domain, text)
+                logger.warning(f"{site_info.get('name')} 下载配额已用完，窗口恢复后继续该站剩余候选")
                 return False
             self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"), reason,
                                          site_domain, dead=magnet_only, detail=text)
@@ -2220,7 +2270,8 @@ class IYUUAutoSeed(_PluginBase):
         返回换取下载链接时依次尝试的 API 基地址
 
         MP 站点地址优先，其次 IYUU 清单主机；站点地址填的就是注册域名时，再按 IYUU 主机的
-        子域前缀换到站点域名，覆盖站点已换域名、IYUU 清单尚未跟上的窗口期。
+        子域前缀换到站点域名，覆盖站点已换域名、IYUU 清单尚未跟上的窗口期。注册域名兜底之后
+        再试 ``api.`` 子域：M-Team 这类站点的取种接口只在 API 子域上，网页域名对 /api 一律 403。
 
         :param site: MoviePilot 维护的站点信息，需包含 url 与 domain
         :param iyuu_api_base: 按 IYUU 清单拼出的带协议基地址
@@ -2246,6 +2297,8 @@ class IYUUAutoSeed(_PluginBase):
             candidates.append(f"{scheme}://{prefix}.{registered}")
         if registered:
             candidates.append(f"https://{registered}")
+            # M-Team 一类站点的取种接口在独立子域，网页域名只提供页面
+            candidates.append(f"https://api.{registered}")
         return candidates
 
     @staticmethod

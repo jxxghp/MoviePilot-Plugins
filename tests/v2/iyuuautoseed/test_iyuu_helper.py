@@ -339,3 +339,29 @@ def test_enclosure_reason_when_endpoint_marked_dead_in_task():
     assert stub._enclosure_error == "本次任务内该站点 API 端点已确认不可用"
     assert stub._enclosure_credential is False
     assert "kp.m-team.cc" in stub._api_bases
+
+
+def test_api_candidates_fall_back_to_api_subdomain():
+    """M-Team 这类站点的取种接口在独立子域，网页域名对 /api 一律 403。"""
+    plugin = object.__new__(IYUUAutoSeed)
+
+    candidates = plugin._IYUUAutoSeed__api_base_candidates(
+        {"url": "https://kp.m-team.cc", "domain": "kp.m-team.cc"},
+        "https://kp.m-team.cc",
+    )
+
+    assert candidates[-1] == "https://api.m-team.cc"
+    assert candidates.index("https://m-team.cc") < candidates.index("https://api.m-team.cc")
+
+
+def test_api_candidates_keep_dedup_for_plain_domains():
+    """站点地址本来就是注册域名时，候选不重复且 api 子域仍在最后。"""
+    plugin = object.__new__(IYUUAutoSeed)
+
+    candidates = plugin._IYUUAutoSeed__api_base_candidates(
+        {"url": "https://hdchina.org", "domain": "hdchina.org"},
+        "https://hdchina.org",
+    )
+
+    assert candidates[0] == "https://hdchina.org"
+    assert candidates[-1] == "https://api.hdchina.org"

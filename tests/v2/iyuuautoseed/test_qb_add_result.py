@@ -40,6 +40,8 @@ def _plugin():
     plugin._permanent_error_caches = {}
     plugin._site_round_counts = {}
     plugin._site_round_limit = 100
+    plugin._site_cooldown = {}
+    plugin._site_quota_until = {}
     plugin._site_down = set()
     plugin._site_fail_streak = {}
     plugin._site_failed_hashes = {}
@@ -466,8 +468,8 @@ def test_probe_result_does_not_override_status_code(reseed):
     assert reseed.plugin._site_failed_hashes == {}
 
 
-def test_rate_limit_stops_site_for_round(reseed):
-    """取种接口限流与 CF 同级：本轮跳过该站剩余候选，不记种子失败。"""
+def test_rate_limit_sets_cooldown_instead_of_stopping_site(reseed):
+    """取种接口限流按时间窗口冷却，不封整站：这粒留到下一轮，不记种子失败。"""
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "站点限流：Request frequency limit, please try in 5 seconds."
     )
@@ -475,10 +477,56 @@ def test_rate_limit_stops_site_for_round(reseed):
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
-    assert reseed.plugin._site_down
+    assert reseed.plugin._site_down == set()
     assert reseed.plugin.skipped == 1
     assert reseed.plugin._error_caches == {}
     assert reseed.plugin.fail == 0
+    # 窗口秒数取自站点原话，不套固定 30 秒
+    until = list(reseed.plugin._site_cooldown.values())[0]
+    assert 3 <= until - time.time() <= 6
+
+
+def test_quota_error_is_not_written_to_dead_cache(reseed):
+    """站点回下载配额用完时只跳过本轮，绝不写跨轮失效缓存，下次辅种仍会尝试。"""
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "本站每小时下载数已达上限，请稍后再试"
+    )
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+
+    assert reseed.plugin._permanent_error_caches == {}
+    # 不参与「同站其他种子成功即判失效」的结算
+    assert reseed.plugin._site_failed_hashes == {}
+    until = list(reseed.plugin._site_quota_until.values())[0]
+    assert until - time.time() > 60
+
+
+def test_quota_window_blocks_following_seeds(reseed):
+    """配额窗口内该站后续种子直接跳过，不再反复撞站点。"""
+    reseed.plugin._site_quota_until = {"m-team.io": time.time() + 600}
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+
+    reseed.torrent.download_torrent.assert_not_called()
+    reseed.request.return_value.post_res.assert_not_called()
+    assert reseed.plugin.skipped == 1
+    assert reseed.plugin._permanent_error_caches == {}
+
+
+def test_quota_failure_not_settled_dead_by_other_success():
+    """配额失败不进入结算集合，同站其它种子成功也不会把它判成失效。"""
+    plugin = _plugin()
+    plugin._IYUUAutoSeed__register_seed_failure(
+        SEED_HASH, "示例站", "本站每小时下载数已达上限，请稍后再试", "pt.example.cn")
+    assert plugin._site_failed_hashes == {}
+
+    plugin._IYUUAutoSeed__settle_site_failures("pt.example.cn", "示例站")
+
+    assert SEED_HASH not in plugin._permanent_error_caches
 
 
 def test_failure_without_evidence_is_not_marked_dead(reseed):

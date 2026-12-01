@@ -1,6 +1,7 @@
 """IYUU 站点解析和辅种下载入口的回归测试。"""
 
 import hashlib
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,6 +32,8 @@ def reseed(monkeypatch):
     plugin._recheck_torrents = {}
     plugin._success_caches = {}
     plugin._api_bases = {}
+    plugin._site_cooldown = {}
+    plugin._site_quota_until = {}
     seed = {"sid": 3, "torrent_id": 42, "info_hash": SEED_HASH}
     service = SimpleNamespace(name="TR", type="transmission", instance=Mock())
     service.instance.get_torrents.return_value = ([], None)
@@ -112,18 +115,52 @@ def test_exact_match_takes_priority_and_respects_site_selection(reseed):
     reseed.request.assert_not_called()
 
 
-def test_matched_site_respects_rate_limit(reseed):
-    """域名主体命中后仍按本地站点域名走流控。"""
+def test_matched_site_respects_rate_limit(reseed, monkeypatch):
+    """域名主体命中后仍按本地站点域名走流控；流控只记冷却窗口，不封整站。"""
     site = {"id": 6, "name": "M-Team", "domain": "m-team.io", "url": "https://kp.m-team.io/",
             "apikey": "test-key"}
     reseed.sites.get_indexer.side_effect = {}.get
     reseed.sites.get_indexers.return_value = [site]
     reseed.sites.check.return_value = (True, "触发站点流控")
+    waits = []
+    monkeypatch.setattr(iyuuautoseed.time, "sleep", lambda seconds: waits.append(seconds))
 
     assert _download(reseed, "api.m-team.cc", nickname="馒头", site="m-team") is False
 
-    reseed.sites.check.assert_called_once_with("m-team.io")
+    reseed.sites.check.assert_called_with("m-team.io")
     reseed.request.assert_not_called()
+    # 等过窗口后重查一次，仍限流才放弃这粒；站点本身不判不可用
+    assert waits and waits[0] > 0
+    assert reseed.plugin._site_down == set()
+
+
+def test_rate_limit_window_ends_then_seed_downloads(reseed, monkeypatch):
+    """一次流控后窗口过去即恢复，该站本轮剩余种子仍能取种并添加。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1", "ua": "test-ua"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    reseed.sites.check.side_effect = [(True, "触发站点流控"), (False, "")]
+    monkeypatch.setattr(iyuuautoseed.time, "sleep", lambda seconds: None)
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is True
+
+    # 冷却等过一次后重查通过，种子照常添加，站点未被封
+    assert reseed.sites.check.call_count == 2
+    assert reseed.plugin._site_down == set()
+    assert reseed.plugin.success == 1
+
+
+def test_rate_limit_long_window_skips_seed_without_stopping_site(reseed):
+    """窗口长到不值得等时只跳过这粒种子，不把站点判为不可用。"""
+    plugin = reseed.plugin
+    plugin._site_cooldown = {"m-team.io": time.time() + 3600}
+
+    assert plugin._IYUUAutoSeed__site_cooldown_wait("m-team.io") is False
+    assert "m-team.io" in plugin._site_cooldown
+    assert plugin._site_down == set()
 
 
 def test_api_falls_back_to_iyuu_host(reseed):
@@ -313,9 +350,11 @@ def test_api_endpoint_skipped_after_all_bases_failed(reseed):
     reseed.request.return_value.post_res.side_effect = fake_post
 
     _download(reseed, "api.m-team.invalid", nickname="馒头", site="m-team")
-    assert len(attempts) == 3
+    # 候选已包含注册域名与 api 子域，共四次：站点地址、IYUU 主机、注册域名、api 子域
+    assert len(attempts) == 4
+    assert attempts[-1] == "https://api.m-team.io/api/torrent/genDlToken"
     _download(reseed, "api.m-team.invalid", nickname="馒头", site="m-team")
-    assert len(attempts) == 3
+    assert len(attempts) == 4
 
 
 def test_stale_cached_api_base_falls_through(reseed):
