@@ -495,7 +495,7 @@ def test_quota_error_is_not_written_to_dead_cache(reseed):
     ) is False
 
     assert reseed.plugin._permanent_error_caches == {}
-    # 不参与「同站其他种子成功即判失效」的结算
+    # 只记配额窗口，不写失效缓存
     until = list(reseed.plugin._site_quota_until.values())[0]
     assert until - time.time() > 60
 
@@ -525,7 +525,7 @@ def test_quota_failure_is_never_marked_dead():
 
 
 def test_status_429_is_rate_limited_not_settled():
-    """宿主只给状态码的 429 也按限流冷却，不进结算池、不写失效缓存。"""
+    """宿主只给状态码的 429 也按限流冷却，不写失效缓存。"""
     plugin = _plugin()
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "下载种子出错，状态码：429", "pt.example.cn")

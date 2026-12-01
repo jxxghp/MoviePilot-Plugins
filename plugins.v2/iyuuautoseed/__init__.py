@@ -101,8 +101,9 @@ class IYUUAutoSeed(_PluginBase):
     # 单站每轮请求上限：只限速，不判死，下一轮重新计数
     _site_round_counts = {}
     _site_round_limit = 100
-    # 站主流控按时间窗口计算，记冷却截止时间，窗口过后继续，不整轮封站
+    # 站主流控按时间窗口计算：短窗口等过去继续，超过可等待上限或本轮已等过一次就停站
     _site_cooldown = {}
+    # 本轮各站已经等过的次数，防止「等完又被限流」按候选数累加
     _site_cooldown_waits = {}
     _rate_limit_window = 30
     _rate_limit_max_wait = 120
@@ -168,7 +169,7 @@ class IYUUAutoSeed(_PluginBase):
     # 站点侧暂时异常：不代表种子失效，只在本轮跳过
     _transient_markers = ("无法打开链接", "未下载到种子数据",
                           "候选种子与目标 info_hash 不一致", "拒绝添加任务")
-    # 站点限流：继续请求只会拉长冷却，本轮不再打扰该站
+    # 站点限流：按窗口冷却，短窗口等过去继续，过长则本轮停站
     _rate_limit_markers = ("触发站点流控", "站点限流：", "站点限流:")
     # 站点按小时限制下载数：不是种子问题，记配额窗口后继续，绝不写失效缓存
     _quota_markers = ("下载数", "下载次数", "每小时", "每小時", "配额", "quota",
@@ -924,7 +925,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.warning(f"{name} 下载配额已用完，本轮与该站后续请求一并跳过，窗口恢复后继续")
             return
         if status == 429:
-            # 429 就是限流，按窗口冷却处理，不进结算池
+            # 429 就是限流，按窗口冷却处理，不写失效缓存
             self.__mark_rate_limited(domain, text)
             self.__skip_round(info_hash, text, name)
             return
@@ -957,7 +958,7 @@ class IYUUAutoSeed(_PluginBase):
                                f"（本轮跳过该站剩余候选，请检查站点 Cookie 或 API 令牌）")
             return
         if self._content_error_marker in text:
-            # 同站即使成功过也可能是单粒种子的下载确认失败，先提示再按站点累计
+            # 内容错误页可能是单粒种子问题：先提示凭据，站点本轮没成功过才按站点累计
             self.__skip_round(info_hash, text, name, credential_hint=True)
             self.__note_site_failure(domain)
             return
@@ -1121,7 +1122,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         记录一次站点层面失败，连续达到上限才在本轮停手
 
-        该站本轮已经成功取过种时，单粒失败按种子问题处理，不累计也不停站；
+        该站本轮已经成功取过种时，单粒失败不累计也不停站（只跳过该粒，不判种子失效）；
         整站级证据（如连续 5xx）不受此保护，否则站点中途故障会一直打到请求上限。
 
         :param domain: 站点域名，作为本轮计数键
@@ -1774,7 +1775,7 @@ class IYUUAutoSeed(_PluginBase):
             self.exist += 1
             self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
             return False
-        # 站点流控：按时间窗口限速，等窗口过去继续，不整轮封站
+        # 站点流控：短窗口等过去继续，过长或本轮已等过则停站
         if self.__site_quota_blocked(site_domain):
             self.skipped += 1
             logger.debug(f"{site_info.get('name')} 下载配额窗口未过，这粒种子留到下一轮")
