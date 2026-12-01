@@ -203,10 +203,10 @@ def test_info_hash_ignores_lookalike_keys():
     (502, "bad gateway", True, "api"),
     (None, "网络错误", True, "api"),
     (-1, "未知业务码", True, "api"),                # 未知码按接口失败处理，不静默跳过
-    ("no_sites", "本机没有已配置且可匹配的辅种站点", True, "no_sites"),
+    (404, "未查询到可辅种数据", True, "empty"),     # 官方 SDK 只认 code==0，业务 404 同样是错误
 ])
 def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
-    """鉴权失败、限流与 5xx 都要中止本轮，业务层“没有可辅种”不算接口故障。"""
+    """code==0 不算故障；鉴权、限流、5xx 与业务 404 都要中止本轮。"""
     plugin = _plugin()
     plugin._token = "token"
     plugin._auto_downloader = None
