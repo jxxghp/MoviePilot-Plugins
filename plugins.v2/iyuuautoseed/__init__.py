@@ -101,7 +101,7 @@ class IYUUAutoSeed(_PluginBase):
     # 单站每轮请求上限：只限速，不判死，下一轮重新计数
     _site_round_counts = {}
     _site_round_limit = 100
-    # 站主流控按时间窗口计算：短窗口等过去继续，超过可等待上限或本轮已等过一次就停站
+    # 站点流控按时间窗口计算：短窗口等过去继续，超过可等待上限或本轮已等过一次就停站
     _site_cooldown = {}
     # 本轮各站已经等过的次数，防止「等完又被限流」按候选数累加
     _site_cooldown_waits = {}
@@ -908,7 +908,7 @@ class IYUUAutoSeed(_PluginBase):
 
         站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
         满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一个都没取到、
-        却有多种子被陌生理由拒绝：更像登录页或风控拦住整站，按站点侧问题处理不累计次数。
+        却有多个种子被陌生理由拒绝：更像登录页或风控拦住整站，按站点侧问题处理不累计次数。
 
         :param info_hash: 目标种子 hash
         :param site_name: 站点名称，用于日志与通知
@@ -945,7 +945,7 @@ class IYUUAutoSeed(_PluginBase):
             self.__skip_round(info_hash, text, name)
             return
         if self.__transient_error(text):
-            # 5xx 说明整站异常，计入连续失败好在 20 个后停手；传输层失败可能出在本地，不计数
+            # 5xx 说明整站异常，计入站点连续失败（连撞 20 个停站）；传输层失败可能出在本地，不计数
             if status and 500 <= status <= 599:
                 self.__note_site_failure(domain, site_wide=True)
             self.__skip_round(info_hash, text, name)
@@ -959,7 +959,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.warning(f"{name} 取种被拒（HTTP {status}），本轮跳过该站剩余候选")
             return
         if self.__download_rejected(text):
-            # 站点只是不让下载，站点本身仍可浏览：本轮停该站，绝不写种子缓存；
+            # 站点只是拒绝这次下载，本身仍可浏览：本轮停该站，绝不写种子缓存；
             # 该站本轮已正常取过种时，宽泛话术可能只是单个受限页面，不连坐整站也不提示凭据
             site_wide = domain not in self._site_ok
             self.__skip_round(info_hash, text, name, credential_hint=site_wide)
@@ -1114,7 +1114,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         记下站点流控的冷却截止时间
 
-        站主流控按时间窗口计，几十秒后自然恢复；长窗口交给本轮停站处理，不在这里截断，
+        站点流控按时间窗口计，几十秒后自然恢复；长窗口交给本轮停站处理，不在这里截断，
         否则「1 小时后再试」会被当成两分钟窗口反复重试。
         """
         window = self._rate_limit_window
@@ -1150,7 +1150,7 @@ class IYUUAutoSeed(_PluginBase):
         return True
 
     def __quota_error(self, reason: str) -> bool:
-        """站点按窗口限制下载数（如每小时 N 个）时的文案。"""
+        """判断文案是否在说站点按窗口限制下载数（如每小时 N 个）。"""
         text = (reason or "").lower()
         return any(marker in text for marker in self._quota_markers)
 
@@ -1428,7 +1428,7 @@ class IYUUAutoSeed(_PluginBase):
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
                 completed_hashes_downloader.add(hash_str)
-                # 记录种子名称，站点API按标题换取下载凭证时使用
+                # 记录种子名称，站点 API 按标题换取下载凭证时使用
                 torrent_name = self.__get_torrent_name(torrent=torrent, dl_type=service.type)
                 if hash_str and torrent_name:
                     self._hash_names[hash_str] = torrent_name
@@ -1481,7 +1481,7 @@ class IYUUAutoSeed(_PluginBase):
                 })
             if hash_strs:
                 logger.info(f"总共需要辅种的种子数：{len(hash_strs)}")
-                # 分组处理，减少IYUU Api请求次数
+                # 分组处理，减少 IYUU API 请求次数
                 chunk_size = 200
                 for i in range(0, len(hash_strs), chunk_size):
                     if self._iyuu_aborted:
@@ -1672,7 +1672,7 @@ class IYUUAutoSeed(_PluginBase):
                 self._abort_reason = "api"
             return
         else:
-            logger.info(f"IYUU返回可辅种数：{len(seed_list)}")
+            logger.info(f"IYUU 返回可辅种数：{len(seed_list)}")
         # 遍历
         for current_hash, seed_info in seed_list.items():
             if not seed_info:
@@ -1897,7 +1897,7 @@ class IYUUAutoSeed(_PluginBase):
             if site_info and site_info.get('url'):
                 # domain 键实为站点地址，按主分支同口径归一后再作键使用
                 site_domain = StringUtils.get_url_domain(site_info.get('domain') or site_info.get('url'))
-                logger.debug(f"辅种站点按IYUU站点信息匹配：{site_domain}")
+                logger.debug(f"辅种站点按 IYUU 站点信息匹配：{site_domain}")
             else:
                 site_info = None
         if not site_info or not site_info.get('url'):
@@ -1906,7 +1906,7 @@ class IYUUAutoSeed(_PluginBase):
         if self._sites and site_info.get('id') not in self._sites:
             logger.info("当前站点不在选择的辅种站点范围，跳过 ...")
             return False
-        # 跨轮熔断窗口内不再请求，窗口结束后只放行一轮探测
+        # 跨轮熔断区间内不再请求，区间结束当轮放行一次探测
         if self.__site_held(site_domain):
             self.skipped += 1
             logger.debug(f"{site_info.get('name')} 仍在熔断窗口内，跳过剩余候选 ...")
@@ -2111,7 +2111,7 @@ class IYUUAutoSeed(_PluginBase):
         try:
             return torrent.get("hash") if dl_type == "qbittorrent" else torrent.hashString
         except Exception as e:
-            logger.warning(f"获取种子Hash失败：{e}")
+            logger.warning(f"获取种子 hash 失败：{e}")
             return ""
 
     @staticmethod
@@ -2318,7 +2318,7 @@ class IYUUAutoSeed(_PluginBase):
                 self._enclosure_error = "本次任务内该站点 API 端点已确认不可用"
                 self._enclosure_credential = False
                 return None
-            # 依次试 MP 站点地址、IYUU 主机、跟随 IYUU 前缀的站点域名与站点注册域名
+            # 依次试 MP 站点地址、IYUU 主机、跟随 IYUU 前缀的站点域名、注册域名与 api. 子域
             for api_base in __dedupe(([known_base] if known_base else [])
                                      + self.__api_base_candidates(site, iyuu_api_base)):
                 # UA 走请求库参数，写进 headers 会被部分站点判为浏览器访问
@@ -2365,7 +2365,7 @@ class IYUUAutoSeed(_PluginBase):
                 # 用站点 RSS 的 rsskey 拼装下载链接，RSS 空白时从站点页面提取
                 rsskey = self.__get_rss_key(site)
                 if not rsskey:
-                    logger.info(f"{site.get('name')} 取不到rsskey，回退详情页取种：{seed.get('torrent_id')}")
+                    logger.info(f"{site.get('name')} 取不到 rsskey，回退详情页取种：{seed.get('torrent_id')}")
                     return __page_torrent_url()
                 download_url, rest = __fill({"id": seed.get("torrent_id"), "rsskey": rsskey})
                 if rest:
@@ -2375,7 +2375,7 @@ class IYUUAutoSeed(_PluginBase):
                 # 没有 id 的模板，hash 只能从详情页取，本地无法构造
                 if "id" not in placeholders:
                     return __page_torrent_url()
-                # 模板要求站点下载凭证，先用站点API换取，换到即免 Cookie 取种
+                # 模板要求站点下载凭证，先用站点 API 换取，换到即免 Cookie 取种
                 api_url = self.__get_downhash_torrent_url(seed=seed, site=site, base_url=template)
                 if api_url:
                     return api_url, False
@@ -2401,13 +2401,14 @@ class IYUUAutoSeed(_PluginBase):
                 "passkey": site.get("passkey"),
             })
             if rest:
-                logger.warn(f"当前不支持该站点的辅助任务，Url转换失败：{seed}")
+                logger.warn(f"当前站点的下载模板不支持，URL 转换失败：{seed}")
                 return None
             download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
         except Exception as e:
             logger.warn(
-                f"{site.get('name')} Url转换失败，{str(e)}：site_url={site.get('url')}，base_url={base_url}, seed={seed}")
+                f"{site.get('name')} URL 转换失败（{str(e)}）：site_url={site.get('url')}，"
+                f"base_url={base_url}，seed={seed}")
             return self.__get_torrent_urls_from_page(seed=seed, site=site), True
 
     def __api_base(self, host: Any, sid: Any = None) -> str:
@@ -2498,7 +2499,7 @@ class IYUUAutoSeed(_PluginBase):
     @staticmethod
     def __site_ua(site: Optional[dict]) -> str:
         """
-        按 站点配置 > 通用站点配置 > 全局默认值 解析请求 User-Agent
+        按「站点配置 > 通用站点配置 > 全局默认值」解析请求 User-Agent
 
         :param site: 站点配置
         :return: 实际使用的 User-Agent
@@ -2626,7 +2627,7 @@ class IYUUAutoSeed(_PluginBase):
 
     def __get_downhash_torrent_url(self, seed: dict, site: dict, base_url: str) -> Optional[str]:
         """
-        用站点API按种子标题换取下载凭证（downhash），换到即可免 Cookie 取种
+        用站点 API 按种子标题换取下载凭证（downhash），换到即可免 Cookie 取种
 
         详情页被站点两步验证拦截时，这条链路仍可用。
 
@@ -2736,7 +2737,7 @@ class IYUUAutoSeed(_PluginBase):
             if not res.text:
                 logger.warn(f"获取种子下载链接失败，页面内容为空：{page_url}")
                 return []
-            # 使用xpath从页面中收集候选下载链接
+            # 用 xpath 从页面里收集候选下载链接
             html = etree.HTML(res.text)
             candidates = []
             for xpath in self._torrent_xpaths:

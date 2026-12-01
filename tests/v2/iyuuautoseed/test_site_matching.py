@@ -224,7 +224,7 @@ def test_api_falls_back_to_iyuu_host(reseed):
 
 
 def test_api_base_without_guessed_api_prefix(reseed):
-    """兜底不再猜 api. 子域，多级域名不会被拼成 api.test.test-m-team.test 这类主机。"""
+    """站点地址是多级域名时 api. 前缀只加在注册域名上，不会拼成 api.test.test-m-team.test 这类主机。"""
     site = {"id": 6, "name": "馒头", "domain": "test.test-m-team.test",
             "url": "https://test.test-m-team.test/", "apikey": "test-key"}
     reseed.sites.get_indexer.side_effect = {}.get

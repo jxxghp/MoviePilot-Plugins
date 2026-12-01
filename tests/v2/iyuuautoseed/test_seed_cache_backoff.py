@@ -4,8 +4,8 @@
 重试，非 0 到期后放行；旧版 ``list`` 与 ``hash -> 时间戳`` 结构不再兼容，读入时丢弃条目。
 判定顺序：不解读站点文案，404/410 与其它未知原因统一按 3 天一次退避、满 5 次判失效；
 5xx、超时、限流与下载器问题只在本轮跳过，不写跨轮失效缓存。
-站点层只剩每轮请求上限，超限只跳过本轮，不计失败。失败原因取站点响应原话，仅用于展示。
-同站其它种子成功不作为判失效的证据。
+站点层另有每轮请求上限、连续失败上限、跨轮熔断与流控/配额窗口，都不写种子缓存。
+失败原因取站点响应原话，仅用于展示；同站其它种子成功不作为判失效的证据。
 """
 
 import hashlib
@@ -305,7 +305,7 @@ def test_probed_403_still_stops_site():
 
 
 def test_server_error_counts_toward_site_failure():
-    """5xx 计入站点连续失败，便于 20 个后停手，但仍不判种子死。"""
+    """5xx 计入站点连续失败，连撞 20 个停站，但仍不判种子死。"""
     plugin = _seed_plugin()
     plugin._site_down = set()
     plugin._site_fail_streak = {}
@@ -751,7 +751,7 @@ def test_failure_after_site_success_stays_retryable():
 
 
 def test_healthy_site_failure_does_not_count_against_it():
-    """该站本轮已成功取种时，单个拿不到链接不累计、也不停站。"""
+    """该站本轮已成功取种时，个别种子拿不到链接不累计、也不停站。"""
     plugin = _seed_plugin()
     plugin._site_ok = {"cat.example"}
     plugin._site_down = set()
@@ -765,7 +765,7 @@ def test_healthy_site_failure_does_not_count_against_it():
 
 
 def test_site_wide_evidence_bypasses_healthy_site_protection():
-    """站点先成功一格后整站 5xx，仍要在 20 次内停手，而不是打满请求上限。"""
+    """站点先成功一个后整站 5xx，仍要在 20 次内停手，而不是打满请求上限。"""
     plugin = _seed_plugin()
     plugin._site_ok = {"cat.example"}
     plugin._site_down = set()
@@ -795,7 +795,7 @@ def test_site_side_login_page_keeps_every_seed_retryable():
     assert plugin.dead == 0 and plugin.cached == 5
     assert plugin._site_side_domains == {"cat.example"}
     assert plugin._credential_sites == {"猫站"}
-    # 只按站点记一次连续失败，避免一个一条把熔断计数灌满
+    # 只按站点记一次连续失败，避免按种子逐条累计把熔断计数灌满
     assert plugin._site_fail_streak["cat.example"] == 1
     assert set(plugin._error_caches) == set(hashes)
 
