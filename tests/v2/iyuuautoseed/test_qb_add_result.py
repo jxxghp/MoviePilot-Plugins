@@ -529,6 +529,18 @@ def test_quota_failure_not_settled_dead_by_other_success():
     assert SEED_HASH not in plugin._permanent_error_caches
 
 
+def test_status_429_is_rate_limited_not_settled():
+    """宿主只给状态码的 429 也按限流冷却，不进结算池、不写失效缓存。"""
+    plugin = _plugin()
+    plugin._IYUUAutoSeed__register_seed_failure(
+        SEED_HASH, "示例站", "下载种子出错，状态码：429", "pt.example.cn")
+
+    assert plugin._site_failed_hashes == {}
+    assert plugin._site_cooldown
+    assert SEED_HASH not in plugin._permanent_error_caches
+    assert SEED_HASH in plugin._error_caches
+
+
 def test_failure_without_evidence_is_not_marked_dead(reseed):
     """站点没成功过、种子也没明确消失时，只在本轮跳过，不会写跨轮失效缓存。"""
     reseed.torrent.download_torrent.return_value = (

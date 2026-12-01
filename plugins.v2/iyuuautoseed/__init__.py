@@ -912,6 +912,11 @@ class IYUUAutoSeed(_PluginBase):
             self.__skip_round(info_hash, text, name)
             logger.warning(f"{name} 下载配额已用完，本轮与该站后续请求一并跳过，窗口恢复后继续")
             return
+        if status == 429:
+            # 429 就是限流，按窗口冷却处理，不进结算池
+            self.__mark_rate_limited(domain, text)
+            self.__skip_round(info_hash, text, name)
+            return
         if self.__transient_error(text):
             # 5xx 说明整站异常，计入连续失败好在 20 粒后停手；传输层失败可能出在本地，不计数
             if status and 500 <= status <= 599:
