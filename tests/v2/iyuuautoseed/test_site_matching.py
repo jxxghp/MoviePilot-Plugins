@@ -610,3 +610,123 @@ def test_fallback_site_key_uses_registered_domain(reseed):
 
     assert _download(reseed, "https://pt.example.net/", nickname="示例站", site="example") is True
     reseed.sites.check.assert_called_once_with("example.cn")
+
+
+def test_site_failure_holds_site_after_three_rounds(reseed):
+    """站点连续三轮整站失败后进入熔断：熔断区间内不再请求，同一段失败只提醒一次。"""
+    plugin = reseed.plugin
+    plugin._round_seq = 3
+
+    for _ in range(2):
+        plugin._site_down = {"pt.example.cn"}
+        plugin._site_down_reason = {"pt.example.cn": "credential"}
+        plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_hold_until == {}
+
+    plugin._site_down = {"pt.example.cn"}
+    plugin._site_down_reason = {"pt.example.cn": "credential"}
+    plugin._hold_notices = []
+    plugin._IYUUAutoSeed__escalate_site_failures()
+
+    # 第三轮失败后跳过后续 1 轮：本轮序号 3，第 4 轮跳过、第 5 轮放行
+    assert plugin._site_hold_until["pt.example.cn"] == 5
+    assert plugin._hold_notices and "连续 3 轮" in plugin._hold_notices[0]
+
+    # 第四轮不再重复提醒，跳过轮数翻倍
+    plugin._round_seq = 4
+    plugin._site_down = {"pt.example.cn"}
+    plugin._site_down_reason = {"pt.example.cn": "credential"}
+    plugin._hold_notices = []
+    plugin._IYUUAutoSeed__escalate_site_failures()
+    assert plugin._hold_notices == []
+    assert plugin._site_fail_rounds["pt.example.cn"] == 4
+    assert plugin._site_hold_until["pt.example.cn"] == 7
+
+
+def test_site_hold_skips_requests_and_success_clears(reseed):
+    """熔断区间内不请求站点；取种成功后区间与计数一起清零。"""
+    site = {"id": 6, "name": "示例站", "domain": "pt.example.cn", "url": "https://pt.example.cn/",
+            "cookie": "uid=1"}
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [site]
+    plugin = reseed.plugin
+    plugin._round_seq = 1
+    plugin._site_hold_until = {"example.cn": 99}
+
+    assert _download(reseed, "https://pt.example.cn/", "download.php?id={}",
+                     nickname="示例站", site="example") is False
+    reseed.torrent.download_torrent.assert_not_called()
+
+    plugin._site_fail_rounds = {"example.cn": 4}
+    plugin._site_alerted = {"example.cn"}
+    plugin._IYUUAutoSeed__clear_site_failure("example.cn")
+
+    assert "example.cn" not in plugin._site_hold_until
+    assert "example.cn" not in plugin._site_fail_rounds
+    assert plugin._site_alerted == set()
+
+
+def test_rate_limit_category_does_not_hold_site(reseed):
+    """流控与配额自带窗口，不参与跨轮熔断，避免一次短限流变成整轮停站。"""
+    plugin = reseed.plugin
+    plugin._site_down = {"m-team.io"}
+    plugin._site_down_reason = {"m-team.io": "rate"}
+
+    plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_fail_rounds == {}
+    assert plugin._site_hold_until == {}
+
+
+def test_expired_hold_allows_probe_next_round(reseed):
+    """熔断区间结束的当轮放行，失败再按更长区间重新熔断。"""
+    plugin = reseed.plugin
+    plugin._round_seq = 6
+    plugin._site_hold_until = {"pt.example.cn": 5}
+
+    assert plugin._IYUUAutoSeed__site_held("pt.example.cn") is False
+    assert plugin._site_hold_until == {}
+
+
+def test_hold_skips_rounds_regardless_of_schedule_gap(reseed):
+    """任务间隔再长熔断也按轮生效：第 4 轮跳过、第 5 轮放行、第 6/7 轮再跳过。"""
+    plugin = reseed.plugin
+    domain = "pt.example.cn"
+
+    def fail_round(seq):
+        plugin._round_seq = seq
+        plugin._site_down = {domain}
+        plugin._site_down_reason = {domain: "credential"}
+        plugin._IYUUAutoSeed__escalate_site_failures()
+
+    for seq in (1, 2, 3):
+        fail_round(seq)
+
+    plugin._round_seq = 4
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 5
+    assert plugin._IYUUAutoSeed__site_held(domain) is False
+    fail_round(5)
+
+    plugin._round_seq = 6
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 7
+    assert plugin._IYUUAutoSeed__site_held(domain) is True
+
+    plugin._round_seq = 8
+    assert plugin._IYUUAutoSeed__site_held(domain) is False
+
+
+def test_dead_samples_keep_first_three(reseed):
+    """通知里的判定失效示例最多三条，避免消息被刷屏。"""
+    plugin = reseed.plugin
+    plugin._dead_samples = []
+
+    for index in range(5):
+        plugin._IYUUAutoSeed__mark_seed_dead(f"hash-{index}", f"示例站 取种失败：原因 {index}")
+
+    assert len(plugin._dead_samples) == 3
+    assert plugin._dead_samples[0].endswith("原因 0")

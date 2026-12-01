@@ -110,9 +110,19 @@ class IYUUAutoSeed(_PluginBase):
     _rate_limit_max_waits = 1
     # 本轮站点层面已确认不可用：只跳过本轮剩余候选，不落到种子上
     _site_down = set()
+    # 本轮停该站的原因类别：只有凭据、整站故障与人机校验参与跨轮熔断
+    _site_down_reason = {}
     # 站点级失败连续计数：个别种子失败不连坐整站，连续多次才本轮停手
     _site_fail_streak = {}
     _site_fail_streak_limit = 20
+    # 跨轮站点熔断：连续多轮整站失败后跳过后续若干轮，成功一次即清零
+    _site_fail_rounds = {}
+    _site_hold_until = {}
+    _site_alerted = set()
+    _site_hold_after_rounds = 3
+    _site_hold_skip_max = 8
+    # 任务轮序号：熔断按轮计数，任务间隔大于冷却时长时也不会空转
+    _round_seq = 0
 
     # 本轮已正常取种成功的站点：其单粒失败不累计停站，但也不据此判种子失效
     _site_ok = set()
@@ -903,7 +913,10 @@ class IYUUAutoSeed(_PluginBase):
         """
         self.fail += 1
         reason = (reason or "未返回原因").strip() or "未返回原因"
-        text = (detail or reason).strip() or reason
+        # 判定串始终带上原始原因：调用方若只传探测页文案，内容错误页与状态码护栏不能丢
+        text = (detail or "").strip()
+        if reason not in text:
+            text = f"{reason} {text}".strip()
         name = site_name or "未知站点"
         self._failure_reasons.setdefault(text, name)
         self._site_fail_counts[name] = int(self._site_fail_counts.get(name) or 0) + 1
@@ -935,7 +948,7 @@ class IYUUAutoSeed(_PluginBase):
             # 401/403 多来自 Cookie 失效、UA 或 Referer 限制，会连续命中整站，不判种子死
             self.__skip_round(info_hash, text, name)
             if domain:
-                self._site_down.add(domain)
+                self.__mark_site_down(domain, "credential")
                 self._credential_sites.add(name)
             logger.warning(f"{name} 取种被拒（HTTP {status}），本轮跳过该站剩余候选")
             return
@@ -945,7 +958,7 @@ class IYUUAutoSeed(_PluginBase):
             site_wide = domain not in self._site_ok
             self.__skip_round(info_hash, text, name, credential_hint=site_wide)
             if domain and site_wide:
-                self._site_down.add(domain)
+                self.__mark_site_down(domain, "credential")
                 self._credential_sites.add(name)
                 logger.warning(f"{name} 拒绝下载：{text[:60]}"
                                f"（本轮跳过该站剩余候选，请检查站点 Cookie 或 API 令牌）")
@@ -1029,6 +1042,9 @@ class IYUUAutoSeed(_PluginBase):
         self._error_caches.pop(info_hash, None)
         self.__append_seed_cache(self._permanent_error_caches, info_hash)
         self.dead += 1
+        samples = self.__dict__.setdefault("_dead_samples", [])
+        if len(samples) < 3:
+            samples.append(detail)
         logger.error(f"{detail}，不再重试")
 
     def __site_round_limited(self, domain: str) -> bool:
@@ -1069,7 +1085,7 @@ class IYUUAutoSeed(_PluginBase):
         waited = int(self._site_cooldown_waits.get(domain) or 0)
         if remain > self._rate_limit_max_wait or waited >= self._rate_limit_max_waits:
             self._site_cooldown.pop(domain, None)
-            self._site_down.add(domain)
+            self.__mark_site_down(domain, "rate")
             logger.warning(f"{domain} 站点流控窗口 {int(remain)} 秒，本轮跳过该站剩余候选")
             return False
         self._site_cooldown_waits[domain] = waited + 1
@@ -1132,13 +1148,71 @@ class IYUUAutoSeed(_PluginBase):
         if count < self._site_fail_streak_limit:
             logger.debug(f"{domain} 站点级失败累计 {count} 次，本轮继续尝试")
             return
-        self._site_down.add(domain)
+        self.__mark_site_down(domain, "server")
         logger.warning(f"{domain} 站点级失败连续 {count} 次，本轮跳过该站剩余候选")
 
+    def __mark_site_down(self, domain: str, category: str) -> None:
+        """
+        本轮停用该站并记下原因类别
+
+        流控与配额自带窗口，只有凭据、整站故障与人机校验属于站点级证据；
+        分开记类别才能让一次短限流不升级成跨轮熔断。
+
+        :param domain: 站点域名
+        :param category: credential、server、block 或 rate
+        """
+        if not domain:
+            return
+        reasons = self.__dict__.setdefault("_site_down_reason", {})
+        self._site_down.add(domain)
+        reasons.setdefault(domain, category)
+
+    def __site_held(self, domain: str) -> bool:
+        """该站是否仍在跨轮熔断区间内；区间结束当轮自动放行。"""
+        hold_until = self.__dict__.setdefault("_site_hold_until", {})
+        until = hold_until.get(domain)
+        if not until:
+            return False
+        if until > int(getattr(self, "_round_seq", 0)):
+            return True
+        hold_until.pop(domain, None)
+        return False
+
+    def __escalate_site_failures(self) -> None:
+        """
+        按连续失败轮数给站点加熔断，别让坏站点每轮都撞一次
+
+        连续 3 轮整站失败后跳过后续 1 轮，此后每多一轮翻倍、最多 8 轮；
+        区间结束当轮放行，成功即清零，失败继续加倍。同一段连续失败只提醒一次。
+        按轮而非按时长，任务间隔再长也不会让熔断在间隙里过期。
+        """
+        fail_rounds = self.__dict__.setdefault("_site_fail_rounds", {})
+        hold_until = self.__dict__.setdefault("_site_hold_until", {})
+        alerted = self.__dict__.setdefault("_site_alerted", set())
+        notices = self.__dict__.setdefault("_hold_notices", [])
+        for domain in sorted(self._site_down):
+            if self._site_down_reason.get(domain) not in ("credential", "server", "block"):
+                continue
+            rounds = int(fail_rounds.get(domain) or 0) + 1
+            fail_rounds[domain] = rounds
+            if rounds < self._site_hold_after_rounds:
+                continue
+            hold = min(1 << (rounds - self._site_hold_after_rounds), self._site_hold_skip_max)
+            hold_until[domain] = int(getattr(self, "_round_seq", 0)) + hold + 1
+            if domain in alerted:
+                continue
+            alerted.add(domain)
+            notices.append(f"{domain}（连续 {rounds} 轮，跳过后续 {hold} 轮）")
+        if notices:
+            logger.warning("站点连续失败已暂停请求：" + "、".join(notices))
+
     def __clear_site_failure(self, domain: str) -> None:
-        """该站成功取种后清零连续失败计数。"""
+        """该站成功取种后清零连续失败计数与熔断区间。"""
         if domain:
             self._site_fail_streak.pop(domain, None)
+            self.__dict__.setdefault("_site_fail_rounds", {}).pop(domain, None)
+            self.__dict__.setdefault("_site_hold_until", {}).pop(domain, None)
+            self.__dict__.setdefault("_site_alerted", set()).discard(domain)
 
     def __probe_failure_reason(self, url: Optional[str], site: dict,
                                use_cookie: bool, fallback: str = "") -> str:
@@ -1246,6 +1320,13 @@ class IYUUAutoSeed(_PluginBase):
         self._site_cooldown = {}
         self._site_cooldown_waits = {}
         self._site_down = set()
+        self._site_down_reason = {}
+        self._dead_samples = []
+        self._hold_notices = []
+        self.__dict__.setdefault("_site_fail_rounds", {})
+        self.__dict__.setdefault("_site_hold_until", {})
+        self.__dict__.setdefault("_site_alerted", set())
+        self._round_seq = int(getattr(self, "_round_seq", 0)) + 1
         self._site_fail_streak = {}
         self._site_ok = set()
         self._credential_sites = set()
@@ -1360,6 +1441,8 @@ class IYUUAutoSeed(_PluginBase):
             else:
                 logger.info(f"没有需要辅种的种子")
 
+        # 轮末结算站点级失败，给出跨轮熔断
+        self.__escalate_site_failures()
         # 保存缓存
         self.__update_config()
         # 发送消息
@@ -1391,6 +1474,10 @@ class IYUUAutoSeed(_PluginBase):
                     samples = list(self._failure_reasons.items())[:3]
                     text += "\n失败原因示例：" + "、".join(f"{reason}（{name}）"
                                                     for reason, name in samples)
+                if getattr(self, "_dead_samples", None):
+                    text += "\n判定失效示例：" + "；".join(self._dead_samples)
+                if getattr(self, "_hold_notices", None):
+                    text += "\n站点连续失败已暂停请求：" + "、".join(self._hold_notices)
                 self.post_message(
                     mtype=NotificationType.SiteMessage,
                     title="【IYUU自动辅种任务中止】" if self._iyuu_aborted else "【IYUU自动辅种任务完成】",
@@ -1758,6 +1845,11 @@ class IYUUAutoSeed(_PluginBase):
         if self._sites and site_info.get('id') not in self._sites:
             logger.info("当前站点不在选择的辅种站点范围，跳过 ...")
             return False
+        # 跨轮熔断窗口内不再请求，窗口结束后只放行一轮探测
+        if self.__site_held(site_domain):
+            self.skipped += 1
+            logger.debug(f"{site_info.get('name')} 仍在熔断窗口内，跳过剩余候选 ...")
+            return False
         # 站点层面本轮已确认不可用：跳过剩余候选，不判种子失效
         if site_domain in self._site_down:
             self.skipped += 1
@@ -1808,7 +1900,7 @@ class IYUUAutoSeed(_PluginBase):
             self.skipped += 1
             if self._enclosure_credential or self.__credential_error(self._enclosure_error or ""):
                 # 缺模板、缺令牌、缺 apikey、401/403 这类错误重试无法自愈，本轮不再请求该站
-                self._site_down.add(site_domain)
+                self.__mark_site_down(site_domain, "credential")
                 self._credential_sites.add(site_info.get("name") or site_domain)
                 logger.error(f"{site_info.get('name')} 取种链接获取失败："
                              f"{self._enclosure_error or '未返回原因'}（本轮跳过该站剩余候选）")
@@ -1856,7 +1948,7 @@ class IYUUAutoSeed(_PluginBase):
             if self._cf_challenge_reason in text:
                 # 人机校验挡的是整个站，不代表种子失效，本轮不再打扰该站
                 self.skipped += 1
-                self._site_down.add(site_domain)
+                self.__mark_site_down(site_domain, "block")
                 logger.warning(f"{site_info.get('name')} 被人机校验拦截，本轮跳过该站剩余候选")
                 return False
             if status not in self._permanent_seed_error_codes and self.__quota_error(text):

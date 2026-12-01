@@ -700,3 +700,15 @@ def test_downloader_rejection_records_which_downloader(reseed):
     ) is False
     assert reseed.seed["info_hash"] in reseed.plugin._error_caches
     assert "QB 拒绝添加任务" in reseed.plugin._failure_reasons
+
+
+def test_detail_only_text_keeps_original_reason():
+    """探测页文案单独传入时，原始原因仍参与判定，内容错误页不会被误判失效。"""
+    plugin = _plugin()
+    for _ in range(6):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            SEED_HASH, "示例站", "种子数据有误，请确认链接是否正确", "pt.example.cn",
+            detail="HTTP 200 text/html「您还没有登录，请重新登录」")
+
+    assert plugin.dead == 0
+    assert plugin._permanent_error_caches == {}
