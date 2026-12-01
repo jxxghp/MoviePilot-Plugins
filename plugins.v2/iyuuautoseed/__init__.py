@@ -1038,7 +1038,8 @@ class IYUUAutoSeed(_PluginBase):
         拦住了整站；照常累计次数会让整站种子在十几天内集体判死。
         """
         absorbed = self.__dict__.setdefault("_round_defers", {}).pop(domain, [])
-        for seed_hash, prev in absorbed:
+        # 同一粒本轮被记多次时倒序还原，最终落在最早的那次次数上
+        for seed_hash, prev in reversed(absorbed):
             entry = self._permanent_error_caches.get(seed_hash)
             if prev <= 0:
                 self._permanent_error_caches.pop(seed_hash, None)
@@ -1244,8 +1245,11 @@ class IYUUAutoSeed(_PluginBase):
         hold_until = self.__dict__.setdefault("_site_hold_until", {})
         alerted = self.__dict__.setdefault("_site_alerted", set())
         notices = self.__dict__.setdefault("_hold_notices", [])
-        for domain in sorted(self._site_down):
-            if self._site_down_reason.get(domain) not in ("credential", "server", "block"):
+        # 整站陌生失败不写 _site_down（怕头部几粒死种误停整站），但同样要进熔断，
+        # 否则该站每轮都会把候选全撞一遍
+        site_side = self.__dict__.setdefault("_site_side_domains", set()) - self._site_ok
+        for domain in sorted(self._site_down | site_side):
+            if self._site_down_reason.get(domain, "credential") not in ("credential", "server", "block"):
                 continue
             rounds = int(fail_rounds.get(domain) or 0) + 1
             fail_rounds[domain] = rounds

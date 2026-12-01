@@ -852,3 +852,56 @@ def test_site_side_judgement_rescues_seed_settled_in_same_round():
     assert len(plugin._permanent_error_caches) == 1
     assert plugin._permanent_error_caches[dying]["tries"] == 4
     assert plugin._permanent_error_caches[dying]["expire"] > time.time()
+
+
+def test_site_side_unknown_failures_enter_round_hold():
+    """整站陌生失败不写 _site_down，但同样要进跨轮熔断，否则每轮撞满该站候选。"""
+    plugin = _seed_plugin()
+    plugin._site_down = set()
+    plugin._site_down_reason = {}
+
+    for round_seq in range(1, 5):
+        plugin._round_seq = round_seq
+        plugin._site_ok = set()
+        plugin._site_side_domains = {"cat.example"}
+        plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_fail_rounds["cat.example"] == 4
+    assert plugin._site_hold_until["cat.example"] == 7
+    plugin._round_seq = 5
+    assert plugin._IYUUAutoSeed__site_held("cat.example") is True
+    plugin._round_seq = 7
+    assert plugin._IYUUAutoSeed__site_held("cat.example") is False
+
+
+def test_site_side_domain_with_round_success_is_not_counted():
+    """该站本轮有成功取种时不进熔断，正常站点不被陌生话术连坐。"""
+    plugin = _seed_plugin()
+    plugin._site_down = set()
+    plugin._site_down_reason = {}
+    plugin._round_seq = 1
+    plugin._site_side_domains = {"cat.example"}
+    plugin._site_ok = {"cat.example"}
+
+    plugin._IYUUAutoSeed__escalate_site_failures()
+
+    assert plugin._site_fail_rounds == {}
+    assert plugin._site_hold_until == {}
+
+
+def test_absorb_restores_earliest_tries_for_repeated_seed():
+    """同一粒本轮被记多次时，撤回要落在最早的那次次数上。"""
+    plugin = _seed_plugin()
+    repeated = "e" * 40
+    plugin._permanent_error_caches = {repeated: _entry(time.time() + 86400, 2)}
+
+    for _ in range(2):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            repeated, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+    assert plugin._permanent_error_caches[repeated]["tries"] == 4
+
+    for index in range(2):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            f"{index:040x}", "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+
+    assert plugin._permanent_error_caches[repeated]["tries"] == 2
