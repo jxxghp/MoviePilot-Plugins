@@ -914,7 +914,10 @@ class IYUUAutoSeed(_PluginBase):
         if dead:
             self.__mark_seed_dead(info_hash, f"{name} 取种失败：{text}")
             return
-        if self.__quota_error(text):
+        # 探测页里出现「下载数」不能压过 404/410：那是资源缺失，别白停一小时配额窗口
+        quota_hit = self.__quota_error(reason) or (
+            status not in self._permanent_seed_error_codes and self.__quota_error(text))
+        if quota_hit:
             # 站点下载配额用完与种子无关，记跨轮窗口后放行，绝不写失效缓存
             self.__mark_quota_exhausted(domain, text)
             self.__skip_round(info_hash, text, name)
@@ -944,9 +947,10 @@ class IYUUAutoSeed(_PluginBase):
             return
         if self.__download_rejected(text):
             # 站点只是不让下载，站点本身仍可浏览：本轮停该站，绝不写种子缓存；
-            # 该站本轮已正常取过种时，宽泛话术可能只是单粒受限页面，不连坐整站
-            self.__skip_round(info_hash, text, name, credential_hint=True)
-            if domain and domain not in self._site_ok:
+            # 该站本轮已正常取过种时，宽泛话术可能只是单粒受限页面，不连坐整站也不提示凭据
+            site_wide = domain not in self._site_ok
+            self.__skip_round(info_hash, text, name, credential_hint=site_wide)
+            if domain and site_wide:
                 self._site_down.add(domain)
                 self._credential_sites.add(name)
                 logger.warning(f"{name} 拒绝下载：{text[:60]}"

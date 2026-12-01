@@ -114,6 +114,9 @@ def _seed_plugin():
     plugin._failure_reasons = {}
     plugin._site_fail_counts = {}
     plugin._site_round_counts = {}
+    plugin._site_cooldown = {}
+    plugin._site_cooldown_waits = {}
+    plugin._site_quota_until = {}
     plugin._site_down = set()
     plugin._site_ok = set()
     plugin._site_fail_streak = {}
@@ -166,7 +169,7 @@ def test_transient_failure_never_marks_seed_dead(reason):
 
 
 def test_content_error_hints_credentials_without_settling():
-    """种子被换成错误页时提示检查凭据，但只在本轮跳过、不参与结算。"""
+    """种子被换成错误页时提示检查凭据，但只在本轮跳过、不判失效。"""
     plugin = _seed_plugin()
     plugin._site_down = set()
     plugin._site_fail_streak = {}
@@ -177,6 +180,31 @@ def test_content_error_hints_credentials_without_settling():
     assert HASH in plugin._error_caches
     assert plugin._site_fail_streak["cat.example"] == 1
     assert plugin.dead == 0 and plugin.cached == 1
+
+
+def test_probed_quota_wording_does_not_override_404():
+    """探测页里出现「下载数」不能把 404 变成配额窗口，仍按资源缺失进入退避。"""
+    plugin = _seed_plugin()
+
+    plugin._IYUUAutoSeed__register_seed_failure(
+        HASH, "猫站", "下载种子出错，状态码：404", "cat.example",
+        detail="下载种子出错，状态码：404 HTTP 200 text/html「本站下载数已达上限」")
+
+    assert plugin._site_quota_until == {}
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
+    assert plugin.dead == 0
+
+
+def test_quota_wording_in_host_reason_still_wins():
+    """宿主原话就是配额时照旧记窗口，护栏只约束探测页文案。"""
+    plugin = _seed_plugin()
+
+    plugin._IYUUAutoSeed__register_seed_failure(
+        HASH, "猫站", "本站每小时下载数已达上限", "cat.example")
+
+    assert plugin._site_quota_until["cat.example"] > time.time()
+    assert plugin._permanent_error_caches == {}
+    assert plugin.dead == 0
 
 
 def test_missing_seed_backs_off_until_limit_then_dead():
