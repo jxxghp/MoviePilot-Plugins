@@ -150,19 +150,15 @@ class IYUUAutoSeed(_PluginBase):
     _error_caches = {}
     # 辅种缓存，辅种成功的种子，可清除
     _success_caches = {}
-    # 辅种缓存：跨轮保留的失效种子，判失效后不再请求站点
+    # 辅种缓存：跨轮保留的退避种子，到期自动重试；expire 为 0 才不再请求站点
     _permanent_error_caches = {}
     # 辅种缓存最大保存条数，避免长期运行时配置缓存无限增长
     _seed_cache_max_items = 10000
-    # 站点明确否认种子存在的原话，命中即不再重试；只用于提前判失效，漏判只会多重试
-    _gone_reason_pattern = re.compile(
-        r"没有该ID的种子|种子未找到|種子未找到|种子不存在|種子不存在|种子已被删除|"
-        r"torrent\s+not\s+found|no\s+such\s+torrent|torrent\s+does\s+not\s+exist", re.I)
     # 宿主取种失败文案里的 HTTP 状态码，用于区分资源缺失与站点暂时异常
     _torrent_status_code_pattern = re.compile(r"状态码[：:]\s*(\d{3})")
-    # 站点明确表示资源不存在的状态码：按次数退避，不立即判失效
+    # 站点明确表示资源不存在的状态码
     _permanent_seed_error_codes = (404, 410)
-    # 资源缺失的重试间隔与上限，第 N 次不再请求站点
+    # 重试间隔与次数上限：到期自动重试，满上限仍失败才判失效
     _failed_cache_ttl = 3 * 24 * 3600
     _failed_cache_max_retries = 5
 
@@ -895,8 +891,8 @@ class IYUUAutoSeed(_PluginBase):
         """
         记录一次取种失败，按证据强弱决定是否停止请求该种子
 
-        站点侧暂时异常、限流与鉴权失败只在本轮跳过；资源缺失按固定间隔退避，达上限才判失效；
-        只有站点明确表示种子已不存在才算失效证据，其余情况一律留待下一轮重试。
+        站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
+        满重试次数才判失效——判定只看尝试次数，不解读站点文案。
 
         :param info_hash: 目标种子 hash
         :param site_name: 站点名称，用于日志与通知
@@ -943,9 +939,6 @@ class IYUUAutoSeed(_PluginBase):
                 self._credential_sites.add(name)
             logger.warning(f"{name} 取种被拒（HTTP {status}），本轮跳过该站剩余候选")
             return
-        if self._gone_reason_pattern.search(text):
-            self.__mark_seed_dead(info_hash, f"{name} 取种失败：{text}（站点确认种子已不存在）")
-            return
         if self.__download_rejected(text):
             # 站点只是不让下载，站点本身仍可浏览：本轮停该站，绝不写种子缓存；
             # 该站本轮已正常取过种时，宽泛话术可能只是单粒受限页面，不连坐整站也不提示凭据
@@ -962,10 +955,8 @@ class IYUUAutoSeed(_PluginBase):
             self.__skip_round(info_hash, text, name, credential_hint=True)
             self.__note_site_failure(domain)
             return
-        if status in self._permanent_seed_error_codes:
-            self.__defer_seed(info_hash, text, name)
-            return
-        self.__skip_round(info_hash, text, name)
+        # 站点文案不可靠：不解读话术，一律进固定间隔退避，满重试次数才判失效
+        self.__defer_seed(info_hash, text, name)
 
     def __skip_round(self, info_hash: str, reason: str, name: str,
                      credential_hint: bool = False) -> None:
@@ -987,12 +978,15 @@ class IYUUAutoSeed(_PluginBase):
 
     def __defer_seed(self, info_hash: str, reason: str, name: str) -> None:
         """
-        资源缺失：按固定间隔退避重试，达上限后判失效
+        资源缺失或未知原因：按固定间隔退避重试，满重试次数后判失效
 
         :param info_hash: 目标种子 hash
         :param reason: 站点返回的具体原因
         :param name: 站点名称
         """
+        if (self._permanent_error_caches.get(info_hash) or {}).get("expire") == 0:
+            # 已永久失效的不再被后续失败改写成退避条目
+            return
         tries = int((self._permanent_error_caches.get(info_hash) or {}).get("tries") or 0) + 1
         if tries >= self._failed_cache_max_retries:
             self.__mark_seed_dead(info_hash, f"{name} 取种失败：{reason}（第 {tries} 次）")
@@ -1027,7 +1021,10 @@ class IYUUAutoSeed(_PluginBase):
         :param info_hash: 目标种子 hash
         :param detail: 日志内容
         """
-        if not info_hash or self.__cache_hit(self._permanent_error_caches, info_hash):
+        if not info_hash:
+            return
+        # 只跳过已永久失效的条目：退避中的条目仍要能被升级为永久
+        if (self._permanent_error_caches.get(info_hash) or {}).get("expire") == 0:
             return
         self._error_caches.pop(info_hash, None)
         self.__append_seed_cache(self._permanent_error_caches, info_hash)

@@ -567,16 +567,16 @@ def test_permission_wording_is_not_marked_dead():
     assert "pt.example.cn" in plugin._site_down
 
 
-def test_failure_without_evidence_is_not_marked_dead(reseed):
-    """站点没成功过、种子也没明确消失时，只在本轮跳过，不会写跨轮失效缓存。"""
+def test_failure_without_evidence_backs_off_before_dead(reseed):
+    """站点没成功过、种子也没明确消失时按次数退避，未达上限不判失效。"""
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "HTTP 200 text/html「你没有该权限！」"
     )
 
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
-    assert reseed.seed["info_hash"] in reseed.plugin._error_caches
-    assert reseed.plugin._permanent_error_caches == {}
+    assert reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]["tries"] == 2
+    assert reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]["expire"] > time.time()
     assert reseed.plugin.dead == 0
 
 
