@@ -171,6 +171,11 @@ class IYUUAutoSeed(_PluginBase):
     # 重试间隔与次数上限：到期自动重试，满上限仍失败才判失效
     _failed_cache_ttl = 3 * 24 * 3600
     _failed_cache_max_retries = 5
+    # 本轮该站多粒种子被陌生理由拒绝、且一粒都没取到时，按站点侧问题处理
+    _unknown_fail_min = 3
+    _unknown_fail_seeds = {}
+    _round_defers = {}
+    _site_side_domains = set()
 
     # 站点侧暂时异常：不代表种子失效，只在本轮跳过
     _transient_markers = ("无法打开链接", "未下载到种子数据",
@@ -902,7 +907,8 @@ class IYUUAutoSeed(_PluginBase):
         记录一次取种失败，按证据强弱决定是否停止请求该种子
 
         站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
-        满重试次数才判失效——判定只看尝试次数，不解读站点文案。
+        满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一粒都没取到、
+        却有多种子被陌生理由拒绝：更像登录页或风控拦住整站，按站点侧问题处理不累计次数。
 
         :param info_hash: 目标种子 hash
         :param site_name: 站点名称，用于日志与通知
@@ -969,7 +975,15 @@ class IYUUAutoSeed(_PluginBase):
             self.__note_site_failure(domain)
             return
         # 站点文案不可靠：不解读话术，一律进固定间隔退避，满重试次数才判失效
-        self.__defer_seed(info_hash, text, name)
+        # 例外：该站本轮一粒未取到、却有多粒被陌生理由拒绝，按站点侧问题处理
+        if domain and domain not in self._site_ok:
+            seeds = self.__dict__.setdefault("_unknown_fail_seeds", {}).setdefault(domain, set())
+            seeds.add(info_hash)
+            if domain in self._site_side_domains or len(seeds) >= self._unknown_fail_min:
+                # 该站本轮一粒都没取到，却有多粒被陌生理由拒绝：按站点侧问题处理
+                self.__absorb_site_side_unknown(domain, info_hash, name)
+                return
+        self.__defer_seed(info_hash, text, name, domain)
 
     def __skip_round(self, info_hash: str, reason: str, name: str,
                      credential_hint: bool = False) -> None:
@@ -989,18 +1003,24 @@ class IYUUAutoSeed(_PluginBase):
         hint = "，请检查站点 Cookie 与下载链接配置" if credential_hint else ""
         logger.error(f"{name} 取种失败：{reason}（本轮跳过，下一轮重试{hint}）")
 
-    def __defer_seed(self, info_hash: str, reason: str, name: str) -> None:
+    def __defer_seed(self, info_hash: str, reason: str, name: str, domain: str = "") -> None:
         """
         资源缺失或未知原因：按固定间隔退避重试，满重试次数后判失效
 
         :param info_hash: 目标种子 hash
         :param reason: 站点返回的具体原因
         :param name: 站点名称
+        :param domain: 站点域名，用于本轮整站裁决时撤回次数
         """
-        if (self._permanent_error_caches.get(info_hash) or {}).get("expire") == 0:
+        entry = self._permanent_error_caches.get(info_hash) or {}
+        if entry.get("expire") == 0:
             # 已永久失效的不再被后续失败改写成退避条目
             return
-        tries = int((self._permanent_error_caches.get(info_hash) or {}).get("tries") or 0) + 1
+        prev = int(entry.get("tries") or 0)
+        if domain:
+            # 记下改前的次数，整站判定为站点侧问题时据此撤回
+            self.__dict__.setdefault("_round_defers", {}).setdefault(domain, []).append((info_hash, prev))
+        tries = prev + 1
         if tries >= self._failed_cache_max_retries:
             self.__mark_seed_dead(info_hash, f"{name} 取种失败：{reason}（第 {tries} 次）")
             return
@@ -1009,6 +1029,40 @@ class IYUUAutoSeed(_PluginBase):
         self.cached += 1
         days = self._failed_cache_ttl // 86400
         logger.error(f"{name} 取种失败：{reason}（第 {tries} 次，{days} 天后重试）")
+
+    def __absorb_site_side_unknown(self, domain: str, info_hash: str, name: str) -> None:
+        """
+        整站陌生失败按站点侧问题处理：撤回本轮已记的重试次数，只在本轮跳过
+
+        站点本轮一粒都没取到、却有多粒被陌生理由拒绝时，更像登录页、风控或凭据失效
+        拦住了整站；照常累计次数会让整站种子在十几天内集体判死。
+        """
+        absorbed = self.__dict__.setdefault("_round_defers", {}).pop(domain, [])
+        for seed_hash, prev in absorbed:
+            entry = self._permanent_error_caches.get(seed_hash)
+            if prev <= 0:
+                self._permanent_error_caches.pop(seed_hash, None)
+            elif entry and entry.get("expire") == 0:
+                # 本轮刚判死的也撤回，恢复成退避条目
+                self.dead = max(self.dead - 1, 0)
+                self.cached += 1
+                self.__append_seed_cache(self._permanent_error_caches, seed_hash,
+                                         self._failed_cache_ttl, prev)
+            elif entry:
+                entry["tries"] = prev
+            self.__append_seed_cache(self._error_caches, seed_hash)
+        self.__append_seed_cache(self._error_caches, info_hash)
+        self.cached += 1
+        site_side = self.__dict__.setdefault("_site_side_domains", set())
+        if domain in site_side:
+            return
+        site_side.add(domain)
+        self._credential_sites.add(name)
+        self.__note_site_failure(domain, site_wide=True)
+        count = len(self._unknown_fail_seeds.get(domain) or ())
+        logger.warning(f"{name} 本轮 {count} 粒种子被陌生理由拒绝且一粒未取到，"
+                       f"按站点侧问题处理：本轮跳过，不累计重试次数"
+                       f"（请检查站点 Cookie 与登录状态）")
 
     def __transient_error(self, reason: str) -> bool:
         """判断是否为站点侧暂时异常：5xx、传输层失败与限流不代表种子失效。"""
@@ -1332,6 +1386,9 @@ class IYUUAutoSeed(_PluginBase):
         self._credential_sites = set()
         self._failure_reasons = {}
         self._site_fail_counts = {}
+        self._unknown_fail_seeds = {}
+        self._round_defers = {}
+        self._site_side_domains = set()
 
         # 计数器初始化
         self.total = 0

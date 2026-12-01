@@ -780,3 +780,75 @@ def test_site_wide_evidence_bypasses_healthy_site_protection():
     assert plugin._site_fail_streak["cat.example"] == plugin._site_fail_streak_limit
     assert plugin._permanent_error_caches == {}
     assert plugin.dead == 0
+
+
+def test_site_side_login_page_keeps_every_seed_retryable():
+    """整站被登录页拦住时，多粒种子都不累计重试次数，不会十几天后集体判死。"""
+    plugin = _seed_plugin()
+    hashes = [f"{index:040x}" for index in range(5)]
+
+    for seed_hash in hashes:
+        plugin._IYUUAutoSeed__register_seed_failure(
+            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+
+    assert plugin._permanent_error_caches == {}
+    assert plugin.dead == 0 and plugin.cached == 5
+    assert plugin._site_side_domains == {"cat.example"}
+    assert plugin._credential_sites == {"猫站"}
+    # 只按站点记一次连续失败，避免一粒一条把熔断计数灌满
+    assert plugin._site_fail_streak["cat.example"] == 1
+    assert set(plugin._error_caches) == set(hashes)
+
+
+def test_site_side_judgement_withdraws_earlier_backoff_entries():
+    """判定为站点侧问题后，本轮先前记下的退避次数要撤回，旧条目不能留下。"""
+    plugin = _seed_plugin()
+    first, second, third = (f"{index:040x}" for index in range(3))
+
+    for seed_hash in (first, second):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+    assert plugin._permanent_error_caches[first]["tries"] == 1
+
+    plugin._IYUUAutoSeed__register_seed_failure(
+        third, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+
+    assert plugin._permanent_error_caches == {}
+    assert plugin.cached == 3 and plugin.dead == 0
+    assert all(seed_hash in plugin._error_caches for seed_hash in (first, second, third))
+
+
+def test_healthy_site_keeps_counting_unknown_failures():
+    """该站本轮已正常取种过时，陌生失败仍按次数累计，单粒死种照常判失效。"""
+    plugin = _seed_plugin()
+    plugin._site_ok = {"cat.example"}
+
+    for seed_hash in (f"{index:040x}" for index in range(5)):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+
+    assert plugin._permanent_error_caches
+    assert all(entry["tries"] == 1 for entry in plugin._permanent_error_caches.values())
+    assert plugin._site_side_domains == set()
+
+
+def test_site_side_judgement_rescues_seed_settled_in_same_round():
+    """同一轮内刚被判死的种子也要撤回，恢复成退避条目并把失效计数减回去。"""
+    plugin = _seed_plugin()
+    dying = "d" * 40
+    # 该粒已累计 4 次，本轮第 5 次会直接判死
+    plugin._permanent_error_caches = {dying: _entry(time.time() - 1, 4)}
+    plugin._IYUUAutoSeed__register_seed_failure(
+        dying, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+    assert plugin.dead == 1
+    assert plugin._permanent_error_caches[dying]["expire"] == 0
+
+    for index in range(2):
+        plugin._IYUUAutoSeed__register_seed_failure(
+            f"{index:040x}", "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+
+    assert plugin.dead == 0
+    assert plugin.cached == 3
+    assert len(plugin._permanent_error_caches) == 1
+    assert plugin._permanent_error_caches[dying]["tries"] == 4
+    assert plugin._permanent_error_caches[dying]["expire"] > time.time()

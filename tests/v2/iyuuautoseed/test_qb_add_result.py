@@ -712,3 +712,19 @@ def test_detail_only_text_keeps_original_reason():
 
     assert plugin.dead == 0
     assert plugin._permanent_error_caches == {}
+
+
+def test_site_side_login_page_keeps_real_chain_retryable(reseed):
+    """真实取种链路上整站被登录页拦住时，这批种子也不累计成永久失效。"""
+    reseed.torrent.download_torrent.return_value = (
+        None, None, None, None, "HTTP 200 text/html「您还没有登录，请重新登录」"
+    )
+
+    for index in range(5):
+        reseed.seed["info_hash"] = f"{index:040x}"
+        assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+            reseed.seed, reseed.service, "/data", "tv"
+        ) is False
+
+    assert reseed.plugin._permanent_error_caches == {}
+    assert reseed.plugin.dead == 0 and reseed.plugin.cached == 5
