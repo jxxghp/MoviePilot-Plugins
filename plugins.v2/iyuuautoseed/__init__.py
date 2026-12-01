@@ -124,7 +124,7 @@ class IYUUAutoSeed(_PluginBase):
     # 任务轮序号：熔断按轮计数，任务间隔大于冷却时长时也不会空转
     _round_seq = 0
 
-    # 本轮已正常取种成功的站点：其单粒失败不累计停站，但也不据此判种子失效
+    # 本轮已正常取种成功的站点：其单个失败不累计停站，但也不据此判种子失效
     _site_ok = set()
     # 本轮因凭据或配置错误停手的站点，用于通知里提示检查站点配置
     _credential_sites = set()
@@ -171,7 +171,7 @@ class IYUUAutoSeed(_PluginBase):
     # 重试间隔与次数上限：到期自动重试，满上限仍失败才判失效
     _failed_cache_ttl = 3 * 24 * 3600
     _failed_cache_max_retries = 5
-    # 本轮该站多粒种子被陌生理由拒绝、且一粒都没取到时，按站点侧问题处理
+    # 本轮该站多个种子被陌生理由拒绝、且一个都没取到时，按站点侧问题处理
     _unknown_fail_min = 3
     _unknown_fail_seeds = {}
     _round_defers = {}
@@ -194,7 +194,7 @@ class IYUUAutoSeed(_PluginBase):
         "没有权限", "无权限", "权限不足", "无权下载", "禁止下载", "下载被拒绝",
         "需要登录", "请先登录", "未登录", "不能下载", "无法下载",
     )
-    # 站点把种子换成错误页或登录页，可能是该粒种子也可能是整站凭据
+    # 站点把种子换成错误页或登录页，可能是这个种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
     _credential_error_markers = ("未获取到站点的下载地址模板", "站点存取令牌未配置",
@@ -907,7 +907,7 @@ class IYUUAutoSeed(_PluginBase):
         记录一次取种失败，按失败类别决定本轮跳过还是进入次数退避
 
         站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
-        满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一粒都没取到、
+        满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一个都没取到、
         却有多种子被陌生理由拒绝：更像登录页或风控拦住整站，按站点侧问题处理不累计次数。
 
         :param info_hash: 目标种子 hash
@@ -945,7 +945,7 @@ class IYUUAutoSeed(_PluginBase):
             self.__skip_round(info_hash, text, name)
             return
         if self.__transient_error(text):
-            # 5xx 说明整站异常，计入连续失败好在 20 粒后停手；传输层失败可能出在本地，不计数
+            # 5xx 说明整站异常，计入连续失败好在 20 个后停手；传输层失败可能出在本地，不计数
             if status and 500 <= status <= 599:
                 self.__note_site_failure(domain, site_wide=True)
             self.__skip_round(info_hash, text, name)
@@ -960,7 +960,7 @@ class IYUUAutoSeed(_PluginBase):
             return
         if self.__download_rejected(text):
             # 站点只是不让下载，站点本身仍可浏览：本轮停该站，绝不写种子缓存；
-            # 该站本轮已正常取过种时，宽泛话术可能只是单粒受限页面，不连坐整站也不提示凭据
+            # 该站本轮已正常取过种时，宽泛话术可能只是单个受限页面，不连坐整站也不提示凭据
             site_wide = domain not in self._site_ok
             self.__skip_round(info_hash, text, name, credential_hint=site_wide)
             if domain and site_wide:
@@ -970,17 +970,17 @@ class IYUUAutoSeed(_PluginBase):
                                f"（本轮跳过该站剩余候选，请检查站点 Cookie 或 API 令牌）")
             return
         if self._content_error_marker in text:
-            # 内容错误页可能是单粒种子问题：先提示凭据，站点本轮没成功过才按站点累计
+            # 内容错误页可能是单个种子问题：先提示凭据，站点本轮没成功过才按站点累计
             self.__skip_round(info_hash, text, name, credential_hint=True)
             self.__note_site_failure(domain)
             return
         # 站点文案不可靠：不解读话术，一律进固定间隔退避，满重试次数才判失效
-        # 例外：该站本轮一粒未取到、却有多粒被陌生理由拒绝，按站点侧问题处理
+        # 例外：该站本轮一个未取到、却有多个被陌生理由拒绝，按站点侧问题处理
         if domain and domain not in self._site_ok:
             seeds = self.__dict__.setdefault("_unknown_fail_seeds", {}).setdefault(domain, set())
             seeds.add(info_hash)
             if domain in self._site_side_domains or len(seeds) >= self._unknown_fail_min:
-                # 该站本轮一粒都没取到，却有多粒被陌生理由拒绝：按站点侧问题处理
+                # 该站本轮一个都没取到，却有多个被陌生理由拒绝：按站点侧问题处理
                 self.__absorb_site_side_unknown(domain, info_hash, name)
                 return
         self.__defer_seed(info_hash, text, name, domain)
@@ -991,7 +991,7 @@ class IYUUAutoSeed(_PluginBase):
         只在本轮跳过该种子，下一轮重新请求站点
 
         没有明确失效证据时一律不写跨轮缓存：站点拒绝下载、配额与流控都会自行恢复，
-        同站能取到别的种子也不说明这粒种子有问题。
+        同站能取到别的种子也不说明这个种子有问题。
 
         :param info_hash: 目标种子 hash
         :param reason: 站点返回的具体原因
@@ -1034,11 +1034,11 @@ class IYUUAutoSeed(_PluginBase):
         """
         整站陌生失败按站点侧问题处理：撤回本轮已记的重试次数，只在本轮跳过
 
-        站点本轮一粒都没取到、却有多粒被陌生理由拒绝时，更像登录页、风控或凭据失效
+        站点本轮一个都没取到、却有多个被陌生理由拒绝时，更像登录页、风控或凭据失效
         拦住了整站；照常累计次数会让整站种子在十几天内集体判死。
         """
         absorbed = self.__dict__.setdefault("_round_defers", {}).pop(domain, [])
-        # 同一粒本轮被记多次时倒序还原，最终落在最早的那次次数上
+        # 同一个种子本轮被记多次时倒序还原，最终落在最早的那次次数上
         for seed_hash, prev in reversed(absorbed):
             entry = self._permanent_error_caches.get(seed_hash)
             if prev <= 0:
@@ -1061,7 +1061,7 @@ class IYUUAutoSeed(_PluginBase):
         self._credential_sites.add(name)
         self.__note_site_failure(domain, site_wide=True)
         count = len(self._unknown_fail_seeds.get(domain) or ())
-        logger.warning(f"{name} 本轮 {count} 粒种子被陌生理由拒绝且一粒未取到，"
+        logger.warning(f"{name} 本轮 {count} 个种子被陌生理由拒绝且一个未取到，"
                        f"按站点侧问题处理：本轮跳过，不累计重试次数"
                        f"（请检查站点 Cookie 与登录状态）")
 
@@ -1190,7 +1190,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         记录一次站点层面失败，连续达到上限才在本轮停手
 
-        该站本轮已经成功取过种时，单粒失败不累计也不停站（只跳过该粒，不判种子失效）；
+        该站本轮已经成功取过种时，单个失败不累计也不停站（只跳过它，不判种子失效）；
         整站级证据（如连续 5xx）不受此保护，否则站点中途故障会一直打到请求上限。
 
         :param domain: 站点域名，作为本轮计数键
@@ -1245,7 +1245,7 @@ class IYUUAutoSeed(_PluginBase):
         hold_until = self.__dict__.setdefault("_site_hold_until", {})
         alerted = self.__dict__.setdefault("_site_alerted", set())
         notices = self.__dict__.setdefault("_hold_notices", [])
-        # 整站陌生失败不写 _site_down（怕头部几粒死种误停整站），但同样要进熔断，
+        # 整站陌生失败不写 _site_down（怕头部几个死种误停整站），但同样要进熔断，
         # 否则该站每轮都会把候选全撞一遍
         site_side = self.__dict__.setdefault("_site_side_domains", set()) - self._site_ok
         for domain in sorted(self._site_down | site_side):
@@ -1928,11 +1928,11 @@ class IYUUAutoSeed(_PluginBase):
         # 站点流控：短窗口等过去继续，过长或本轮已等过则停站
         if self.__site_quota_blocked(site_domain):
             self.skipped += 1
-            logger.debug(f"{site_info.get('name')} 下载配额窗口未过，这粒种子留到下一轮")
+            logger.debug(f"{site_info.get('name')} 下载配额窗口未过，这个种子留到下一轮")
             return False
         if not self.__site_cooldown_wait(site_domain):
             self.skipped += 1
-            logger.warning(f"{site_info.get('name')} 流控冷却窗口过长，这粒种子留到下一轮")
+            logger.warning(f"{site_info.get('name')} 流控冷却窗口过长，这个种子留到下一轮")
             return False
         check, checkmsg = sites_helper.check(site_domain)
         if check:
@@ -1940,12 +1940,12 @@ class IYUUAutoSeed(_PluginBase):
             self.__mark_rate_limited(site_domain, checkmsg or "")
             if not self.__site_cooldown_wait(site_domain):
                 self.skipped += 1
-                logger.warning(f"{site_info.get('name')} 触发站点流控，窗口过长，这粒种子留到下一轮")
+                logger.warning(f"{site_info.get('name')} 触发站点流控，窗口过长，这个种子留到下一轮")
                 return False
             check, checkmsg = sites_helper.check(site_domain)
             if check:
                 self.skipped += 1
-                logger.warning(f"{site_info.get('name')} 仍在站点流控窗口内，这粒种子留到下一轮")
+                logger.warning(f"{site_info.get('name')} 仍在站点流控窗口内，这个种子留到下一轮")
                 return False
         # 单站本轮请求上限：只限速，不计失败，已在下载器中的种子不占额度
         if self.__site_round_limited(site_domain):
@@ -2020,7 +2020,7 @@ class IYUUAutoSeed(_PluginBase):
                 logger.warning(f"{site_info.get('name')} 下载配额已用完，窗口恢复后继续该站剩余候选")
                 return False
             if any(marker in text for marker in self._rate_limit_markers):
-                # 站点流控是时间窗口：记冷却后这粒留到下一轮，窗口过去就继续，不封整站
+                # 站点流控是时间窗口：记冷却后这个留到下一轮，窗口过去就继续，不封整站
                 self.skipped += 1
                 self.__mark_rate_limited(site_domain, text)
                 logger.warning(f"{site_info.get('name')} 触发站点流控，"

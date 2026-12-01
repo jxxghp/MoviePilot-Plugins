@@ -138,7 +138,7 @@ def test_matched_site_respects_rate_limit(reseed, monkeypatch):
 
     reseed.sites.check.assert_called_with("m-team.io")
     reseed.request.assert_not_called()
-    # 等过窗口后重查一次，仍限流才放弃这粒；站点本身不判不可用
+    # 等过窗口后重查一次，仍限流才放弃这个；站点本身不判不可用
     assert waits and waits[0] > 0
     assert reseed.plugin._site_down == set()
 
@@ -173,7 +173,7 @@ def test_rate_limit_long_window_stops_site_for_round(reseed):
 
 
 def test_rate_limit_waits_once_per_site_and_round(reseed, monkeypatch):
-    """同一站本轮只等一次：等完仍被限流就停该站，不再按候选数逐粒累计等待。"""
+    """同一站本轮只等一次：等完仍被限流就停该站，不再按候选数逐个累计等待。"""
     plugin = reseed.plugin
     waits = []
     monkeypatch.setattr(iyuuautoseed.time, "sleep", lambda seconds: waits.append(seconds))

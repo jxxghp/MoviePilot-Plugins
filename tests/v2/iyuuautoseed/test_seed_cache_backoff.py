@@ -305,7 +305,7 @@ def test_probed_403_still_stops_site():
 
 
 def test_server_error_counts_toward_site_failure():
-    """5xx 计入站点连续失败，便于 20 粒后停手，但仍不判种子死。"""
+    """5xx 计入站点连续失败，便于 20 个后停手，但仍不判种子死。"""
     plugin = _seed_plugin()
     plugin._site_down = set()
     plugin._site_fail_streak = {}
@@ -334,7 +334,7 @@ def test_network_failure_does_not_count_toward_site_failure():
 
 
 def test_repeated_unknown_wording_reaches_limit_then_dead():
-    """同一粒种子反复因未知文案失败，满重试次数后才判失效。"""
+    """同一个种子反复因未知文案失败，满重试次数后才判失效。"""
     plugin = _seed_plugin()
 
     for attempt in range(1, 5):
@@ -394,7 +394,7 @@ def test_content_error_does_not_die_after_site_success():
 
     assert HASH in plugin._error_caches
     assert plugin._permanent_error_caches == {}
-    # 健康站上的单粒错误页不连坐整站，整站都错时交给每轮请求上限兜底
+    # 健康站上的单个错误页不连坐整站，整站都错时交给每轮请求上限兜底
     assert plugin._site_fail_streak == {}
     assert plugin.dead == 0 and plugin.cached == 1
 
@@ -655,7 +655,7 @@ def test_auth_reason_does_not_depend_on_chinese_message():
 
 
 def test_single_site_failure_does_not_stop_site():
-    """单粒种子拿不到取种链接只跳过它，不停整站。"""
+    """单个种子拿不到取种链接只跳过它，不停整站。"""
     plugin = _seed_plugin()
     plugin.__dict__.setdefault("_site_down", set())
     plugin.__dict__.setdefault("_site_fail_streak", {})
@@ -682,7 +682,7 @@ def test_repeated_site_failure_stops_site_for_round():
 
 
 def test_site_failure_streak_resets_after_success():
-    """该站取种成功后连续计数清零，之前几次不计入下一粒。"""
+    """该站取种成功后连续计数清零，之前几次不计入下一个。"""
     plugin = _seed_plugin()
     plugin.__dict__.setdefault("_site_down", set())
     plugin.__dict__.setdefault("_site_fail_streak", {})
@@ -710,7 +710,7 @@ def test_report_sids_keeps_only_configured_sites(monkeypatch):
 
 
 def test_site_success_keeps_earlier_failure_retryable():
-    """同站随后取种成功不改变此前失败那粒的退避计数。"""
+    """同站随后取种成功不改变此前失败那个的退避计数。"""
     plugin = _seed_plugin()
 
     plugin._IYUUAutoSeed__register_seed_failure(
@@ -725,7 +725,7 @@ def test_site_success_keeps_earlier_failure_retryable():
 
 
 def test_unknown_failure_backs_off_when_site_never_succeeds():
-    """同站一粒都没取到也不立即判失效，按次数退避后到期重试。"""
+    """同站一个都没取到也不立即判失效，按次数退避后到期重试。"""
     plugin = _seed_plugin()
 
     plugin._IYUUAutoSeed__register_seed_failure(
@@ -751,7 +751,7 @@ def test_failure_after_site_success_stays_retryable():
 
 
 def test_healthy_site_failure_does_not_count_against_it():
-    """该站本轮已成功取种时，单粒拿不到链接不累计、也不停站。"""
+    """该站本轮已成功取种时，单个拿不到链接不累计、也不停站。"""
     plugin = _seed_plugin()
     plugin._site_ok = {"cat.example"}
     plugin._site_down = set()
@@ -783,7 +783,7 @@ def test_site_wide_evidence_bypasses_healthy_site_protection():
 
 
 def test_site_side_login_page_keeps_every_seed_retryable():
-    """整站被登录页拦住时，多粒种子都不累计重试次数，不会十几天后集体判死。"""
+    """整站被登录页拦住时，多个种子都不累计重试次数，不会十几天后集体判死。"""
     plugin = _seed_plugin()
     hashes = [f"{index:040x}" for index in range(5)]
 
@@ -795,7 +795,7 @@ def test_site_side_login_page_keeps_every_seed_retryable():
     assert plugin.dead == 0 and plugin.cached == 5
     assert plugin._site_side_domains == {"cat.example"}
     assert plugin._credential_sites == {"猫站"}
-    # 只按站点记一次连续失败，避免一粒一条把熔断计数灌满
+    # 只按站点记一次连续失败，避免一个一条把熔断计数灌满
     assert plugin._site_fail_streak["cat.example"] == 1
     assert set(plugin._error_caches) == set(hashes)
 
@@ -819,7 +819,7 @@ def test_site_side_judgement_withdraws_earlier_backoff_entries():
 
 
 def test_healthy_site_keeps_counting_unknown_failures():
-    """该站本轮已正常取种过时，陌生失败仍按次数累计，单粒死种照常判失效。"""
+    """该站本轮已正常取种过时，陌生失败仍按次数累计，单个死种照常判失效。"""
     plugin = _seed_plugin()
     plugin._site_ok = {"cat.example"}
 
@@ -836,7 +836,7 @@ def test_site_side_judgement_rescues_seed_settled_in_same_round():
     """同一轮内刚被判死的种子也要撤回，恢复成退避条目并把失效计数减回去。"""
     plugin = _seed_plugin()
     dying = "d" * 40
-    # 该粒已累计 4 次，本轮第 5 次会直接判死
+    # 这个已累计 4 次，本轮第 5 次会直接判死
     plugin._permanent_error_caches = {dying: _entry(time.time() - 1, 4)}
     plugin._IYUUAutoSeed__register_seed_failure(
         dying, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
@@ -890,7 +890,7 @@ def test_site_side_domain_with_round_success_is_not_counted():
 
 
 def test_absorb_restores_earliest_tries_for_repeated_seed():
-    """同一粒本轮被记多次时，撤回要落在最早的那次次数上。"""
+    """同一个种子本轮被记多次时，撤回要落在最早的那次次数上。"""
     plugin = _seed_plugin()
     repeated = "e" * 40
     plugin._permanent_error_caches = {repeated: _entry(time.time() + 86400, 2)}

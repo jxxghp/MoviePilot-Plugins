@@ -467,7 +467,7 @@ def test_probe_result_does_not_override_status_code(reseed):
 
 
 def test_rate_limit_sets_cooldown_instead_of_stopping_site(reseed):
-    """取种接口限流按时间窗口冷却，不封整站：这粒留到下一轮，不记种子失败。"""
+    """取种接口限流按时间窗口冷却，不封整站：这个留到下一轮，不记种子失败。"""
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "站点限流：Request frequency limit, please try in 5 seconds."
     )
@@ -659,7 +659,7 @@ def test_seed_url_is_not_logged(reseed, monkeypatch):
 
 
 def test_missing_torrent_url_skips_only_that_seed(reseed):
-    """单粒种子拿不到取种链接只跳过它，不写失败缓存，也不停整站。"""
+    """单个种子拿不到取种链接只跳过它，不写失败缓存，也不停整站。"""
     plugin = reseed.plugin
     plugin.skipped = 0
     plugin._enclosure_error = "key無效"
