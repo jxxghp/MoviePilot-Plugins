@@ -177,8 +177,8 @@ def test_random_tag_is_removed_when_resolved_by_tag(reseed):
     assert [call.kwargs["ids"] for call in calls] == ["tag-hash", None]
 
 
-def test_random_tag_is_kept_when_id_unknown(reseed):
-    """取不到标识时无法定位任务，随机标签保留且不发起删除。"""
+def test_random_tag_definition_is_dropped_when_id_unknown(reseed):
+    """取不到标识时也要删全局定义：qB 删定义会连带把标签从任务上摘掉。"""
     reseed.service.instance.add_torrent.return_value = (True, [])
     reseed.service.instance.get_torrent_id_by_tag.return_value = None
 
@@ -186,7 +186,8 @@ def test_random_tag_is_kept_when_id_unknown(reseed):
         service=reseed.service, content=b"torrent", save_path="/data",
         save_category=None, site_name="M-Team"
     ) == (None, True)
-    reseed.service.instance.delete_torrents_tag.assert_not_called()
+    calls = reseed.service.instance.delete_torrents_tag.call_args_list
+    assert [call.kwargs["ids"] for call in calls] == [None]
     reseed.service.instance.remove_torrents_tag.assert_not_called()
 
 
