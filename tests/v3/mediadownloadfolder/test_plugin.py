@@ -285,9 +285,63 @@ def test_form_defaults_metadata_and_readable_status(plugin, directory):
     assert any("已变化" in row["props"]["text"] for row in plugin.get_page())
     root = Path(__file__).resolve().parents[3]
     index = json.loads((root / "package.v3.json").read_text())
-    assert index["MediaDownloadFolder"]["version"] == plugin.plugin_version == "1.0.0"
+    assert index["MediaDownloadFolder"]["version"] == plugin.plugin_version == "1.0.1"
     assert index["MediaDownloadFolder"]["system_version"] == ">=3.2.3"
-    assert next(iter(index["MediaDownloadFolder"]["history"])) == "v1.0.0"
+    assert next(iter(index["MediaDownloadFolder"]["history"])) == "v1.0.1"
+
+
+@pytest.mark.parametrize("storage", ["smb-account-one", "storage-second", "custom-drive"])
+def test_registered_instances_and_dynamic_types_are_supported(plugin, host_configuration, storage):
+    """使用真实宿主解析器接受已配置实例与动态类型，输出完整精确 URI。"""
+    host_configuration.get = lambda key: [
+        {"id": "smb-account-one", "type": "smb", "name": "家庭 NAS"},
+        {"id": "storage-second", "type": "smb", "name": "备份 NAS"},
+        {"id": "custom-instance", "type": "custom-drive", "name": "动态网盘"},
+    ] if key == SystemConfigKey.Storages else None
+    root = TransferDirectoryConf(name="同路径根", storage=storage, download_path="/downloads")
+    plugin.systemconfig.get.return_value = [root.model_dump()]
+    plugin.init_plugin({"enabled": True, "movie_root": directory_reference(root)})
+    item = event()
+    plugin.on_resource_download(item)
+    assert item.event_data.cancel is False
+    assert item.event_data.options["save_path"] == f"{storage}:/downloads/示例 (2026)"
+    form, _ = plugin.get_form()
+    assert any(label in str(form) for label in ("家庭 NAS", "备份 NAS", "动态网盘"))
+
+
+@pytest.mark.parametrize("requested,expected", [
+    ("smb:/downloads", "smb-account-one:/downloads/示例 (2026)"),
+    ("smb-account-one:/downloads", "smb-account-one:/downloads/示例 (2026)"),
+    ("storage-second:/downloads", "storage-second:/downloads"),
+])
+def test_old_reference_matches_only_current_first_instance(plugin, host_configuration, requested, expected):
+    """旧配置在目录改存 ID 后仍匹配首账号，第二账号的显式请求保持原样。"""
+    host_configuration.get = lambda key: [
+        {"id": "smb-account-one", "type": "smb"},
+        {"id": "storage-second", "type": "smb"},
+    ] if key == SystemConfigKey.Storages else None
+    root = TransferDirectoryConf(name="旧根", storage="smb", download_path="/downloads")
+    plugin.init_plugin({"enabled": True, "movie_root": directory_reference(root)})
+    plugin.systemconfig.get.return_value = [root.model_copy(update={"storage": "smb-account-one"}).model_dump()]
+    item = event(save_path=requested)
+    plugin.on_resource_download(item)
+    assert item.event_data.cancel is False
+    assert item.event_data.options["save_path"] == expected
+
+
+def test_same_path_on_second_instance_cannot_replace_old_root(plugin, host_configuration):
+    """旧类型所指首账号目录被删后，不接受同名同路径的第二账号目录替代。"""
+    host_configuration.get = lambda key: [
+        {"id": "smb-account-one", "type": "smb"},
+        {"id": "storage-second", "type": "smb"},
+    ] if key == SystemConfigKey.Storages else None
+    root = TransferDirectoryConf(name="旧根", storage="smb", download_path="/downloads")
+    plugin.init_plugin({"enabled": True, "movie_root": directory_reference(root)})
+    plugin.systemconfig.get.return_value = [root.model_copy(update={"storage": "storage-second"}).model_dump()]
+    item = event()
+    plugin.on_resource_download(item)
+    assert item.event_data.cancel is True
+    assert item.event_data.options["save_path"] is None
 
 
 def test_stale_selection_has_readable_label_instead_of_raw_reference(plugin, directory):

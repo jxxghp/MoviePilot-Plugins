@@ -9,6 +9,7 @@
   音乐链和存量数据迁移。
 - [插件 API 专题](./V3_API_Response_Adaptation.md)：后端 API、Python 调用、Vue
   远程组件和原生响应。
+- [存储多实例开发](./storage-instances.md)：实例身份、首项兼容、缓存隔离、文件广播和前端选择器。
 - [仓库与发布指南](./Repository_Guide.md)：索引文件、版本选择、CI 和 Release。
 - [常见问题](./FAQ.md)：按消息、服务、工作流、缓存、Agent、存储等场景查阅。
 - [V2 历史开发指南](./V2_Plugin_Development.md)：只维护仍支持 V2 的旧插件时使用，
@@ -862,6 +863,14 @@ media_source + media_id
 识别、搜索、推荐、刮削和来源能力已经按职责拆分。尤其不要重新创建已经删除的
 `MusicChain` 兼容包装。涉及媒体身份、音乐链、历史数据或旧导入迁移时，必须继续
 阅读 [V2 插件迁移到 V3](./V3_Plugin_Adaptation.md)。
+
+### 10.3 存储实例身份
+
+存储的稳定 `id`、驱动 `type` 和展示 `name` 分别使用。`FileItem.storage` 可以是精确实例 ID，
+不能强制转换成内置类型枚举。旧插件按类型调用时只匹配配置中的首实例；完成会话、缓存、
+文件身份和事件处理的实例隔离后，才在插件类声明 `supports_storage_instances = True`。
+
+具体合同与迁移步骤见 [存储多实例开发](./storage-instances.md)。
 
 ## 11. 调试和测试
 

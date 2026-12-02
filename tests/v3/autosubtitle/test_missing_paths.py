@@ -85,6 +85,93 @@ def test_transfer_keeps_existing_video_processing(plugin, tmp_path, monkeypatch)
     check.assert_awaited_once_with(str(video))
 
 
+@pytest.mark.parametrize("storage", ["u115", "smb", "storage-smb-second", "动态网盘"])
+def test_remote_target_never_probes_same_named_local_path(plugin, tmp_path, monkeypatch, storage):
+    """即使本机存在同名视频，远端事件也不能触发本机读写或字幕搜索。"""
+    video = tmp_path / "movie.mkv"
+    video.touch()
+    item = transfer_event(video)
+    item.event_data["transferinfo"].target_item.storage = storage
+    filesystem = Mock(side_effect=AssertionError("remote path reached local filesystem"))
+    check = AsyncMock()
+    monkeypatch.setattr(autosubtitle, "AsyncPath", filesystem)
+    monkeypatch.setattr(plugin, "_AutoSubtitle__check_missing_subtitles", check)
+
+    asyncio.run(plugin.on_transfer_complete(item))
+
+    filesystem.assert_not_called()
+    check.assert_not_awaited()
+
+
+def test_remote_source_strategy_never_uses_local_namesake(plugin, tmp_path, monkeypatch):
+    """目标本地但字幕指定保存到远端源目录时，在文件系统探测前明确跳过。"""
+    plugin._save_path_strategy = "source"
+    item = transfer_event(tmp_path / "movie.mkv")
+    item.event_data["transferinfo"].fileitem = SimpleNamespace(storage="storage-second", path="/downloads/movie.mkv")
+    filesystem = Mock(side_effect=AssertionError("remote source reached local filesystem"))
+    monkeypatch.setattr(autosubtitle, "AsyncPath", filesystem)
+
+    asyncio.run(plugin.on_transfer_complete(item))
+
+    filesystem.assert_not_called()
+
+
+def test_local_target_same_strategy_accepts_remote_source(plugin, tmp_path, monkeypatch):
+    """保存在本地目标旁的策略仍可处理跨存储整理，不依赖远端源目录。"""
+    plugin._save_path_strategy = "same"
+    video = tmp_path / "movie.mkv"
+    video.touch()
+    item = transfer_event(video)
+    item.event_data["transferinfo"].fileitem = SimpleNamespace(storage="storage-second", path="/downloads/movie.mkv")
+    check = AsyncMock(return_value=[])
+    monkeypatch.setattr(plugin, "_AutoSubtitle__check_missing_subtitles", check)
+
+    asyncio.run(plugin.on_transfer_complete(item))
+
+    check.assert_awaited_once_with(str(video))
+
+
+@pytest.mark.parametrize("source_storage", ["storage-first", "storage-second"])
+@pytest.mark.parametrize("target_storage", ["local", "storage-second"])
+def test_host_instance_event_keeps_local_target_and_remote_guard(
+    plugin, tmp_path, monkeypatch, source_storage, target_storage,
+):
+    """真实宿主事件视图保留第二账号，并在插件内区分本机目标和远端同名文件。"""
+    from app.application.plugin.storage import storage_event_scope
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+    from app.schemas.transfer import TransferInfo
+    from app.schemas.types import EventType
+    from app.sdk.services import StorageHelper
+
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: [
+        StorageConf(id="storage-first", type="smb", name="甲"),
+        StorageConf(id="storage-second", type="smb", name="乙"),
+    ]))
+    plugin._save_path_strategy = "same"
+    video = tmp_path / "movie.mkv"
+    video.touch()
+    event = transfer_event(video)
+    event.event_type = EventType.TransferComplete
+    event.event_data["transferinfo"] = TransferInfo(
+        fileitem=FileItem(storage=source_storage, path="/downloads/movie.mkv", type="file"),
+        target_item=FileItem(storage=target_storage, path=str(video), name=video.name, type="file"),
+    )
+    check = AsyncMock(return_value=[])
+    monkeypatch.setattr(plugin, "_AutoSubtitle__check_missing_subtitles", check)
+
+    with storage_event_scope(plugin, event) as visible:
+        assert visible is not None
+        assert visible.event_data["transferinfo"].fileitem.storage == source_storage
+        asyncio.run(plugin.on_transfer_complete(visible))
+
+    if target_storage == "local":
+        check.assert_awaited_once_with(str(video))
+    else:
+        check.assert_not_awaited()
+    assert event.event_data["transferinfo"].fileitem.storage == source_storage
+
+
 @pytest.mark.parametrize("target_kind", ["missing", "not_directory"])
 def test_scan_unavailable_directory_returns_no_subtitles(plugin, tmp_path, target_kind):
     """真实缺失目录或被同名文件替换的目录都按无外挂字幕回退。"""

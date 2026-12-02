@@ -2,7 +2,12 @@
 
 返回 [README](../../README.md) | [FAQ 索引](../FAQ.md)
 
-**（仅支持 `v2.4.4+` 版本）**
+> 以下保留 `v2.4.4+` 的旧单客户端示例。在多实例 V3 宿主中，它只服务该类型的首实例；
+> 共享 `self.api` 不支持第二账号。新实现先阅读 [存储多实例开发](../storage-instances.md)，
+> 按精确 ID 读取配置、隔离客户端并声明能力。示例中的类型判断属于旧兼容视图，不能据此
+> 把新的 `FileItem.storage` 当作类型枚举。
+
+**旧单实例扩展示例（`v2.4.4+`）**
 - 1. 用户在系统设定存储中新增自定义存储，并设定一个自定义类型和名称，该类型与插件绑定，用于插件判断使用。或者在插件启动时直接注册自定义存储。
 ```python
 # 检查是否有xxx网盘选项，如没有则自动添加
@@ -15,6 +20,7 @@ if not any(s.type == "xxx" for s in storages):
 - 2. 在插件的存储操作类中，实现以下对应的文件操作（具体可参考：`app/modules/filemanager/storages/__init__.py`），不支持的可跳过
 ```python
 class XxxApi:
+    """旧版首实例存储操作示例；多实例实现需要按账号独立创建。"""
 
     def list(self, fileitem: schemas.FileItem) -> List[schemas.FileItem]:
         """

@@ -16,6 +16,7 @@
 - [10. 如何扩展推荐功能的媒体数据源？](./faq/10-extend-recommend-source.md)
 - [11. 如何通过插件重载实现系统模块功能？](./faq/11-override-system-module.md)
 - [12. 如何通过插件扩展支持的存储类型？](./faq/12-extend-storage-type.md)
+- [存储多实例、首项兼容与插件适配](./storage-instances.md)
 - [13. 如何将插件功能集成到工作流？](./faq/13-integrate-workflow.md)
 - [14. 如何在插件中通过消息持续与用户交互？](./faq/14-message-interaction.md)
 - [15. 如何在插件中使用系统级统一缓存？](./faq/15-use-system-cache.md)
