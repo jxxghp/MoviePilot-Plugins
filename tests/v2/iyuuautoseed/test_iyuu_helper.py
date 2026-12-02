@@ -244,44 +244,14 @@ def test_full_only_report_is_sticky():
     assert reported == [[1, 2, 3]]
 
 
-def test_credential_error_classification():
-    """只有文案可用的失败里，非种子内容与配置缺失归为凭据类，种子不存在的 404 不能混进来。"""
-    classify = IYUUAutoSeed._IYUUAutoSeed__credential_error
+def test_failure_text_never_carries_the_seed_url():
+    """取种链接带 passkey，失败原因里出现链接时必须先脱敏再进日志。"""
+    clean = IYUUAutoSeed._IYUUAutoSeed__clean_reason
 
-    assert classify("种子数据有误，请确认链接是否正确，如为PT站点则需手工在站点下载一次种子")
-    assert classify("站点存取令牌未配置")
-    assert classify("站点的apikey未配置")
-    assert not classify("请求种子文件失败，状态码：404")
-    assert not classify("请求种子文件失败：连接超时")
-    assert not classify("")
+    text = clean("下载出错 https://kp.m-team.cc/download.php?id=1&passkey=SECRET-TOKEN")
 
-
-def test_credential_failure_marks_backoff_only_when_flagged():
-    """结构化判定为凭据问题才退避并汇总，5xx、超时与未判定都只当暂态。"""
-    mark = IYUUAutoSeed._IYUUAutoSeed__mark_credential_failure
-    calls = []
-    stub = type("Stub", (), {
-        "_IYUUAutoSeed__mark_site_backoff": lambda self, domain: calls.append(("backoff", domain)),
-        "_IYUUAutoSeed__note_credential_failure": lambda self, domain, name: calls.append(("note", domain)),
-    })()
-
-    assert mark(stub, "kp.m-team.cc", "馒头", True) is True
-    assert mark(stub, "kp.m-team.cc", "馒头", False) is False
-    assert mark(stub, "kp.m-team.cc", "馒头", None) is False
-    assert calls == [("backoff", "kp.m-team.cc"), ("note", "kp.m-team.cc")]
-
-
-def test_credential_failures_are_aggregated_per_site():
-    """同一站点的凭据失败按站点累计，通知里一句话点名而不是逐条刷屏。"""
-    note = IYUUAutoSeed._IYUUAutoSeed__note_credential_failure
-    stub = type("Stub", (), {"_credential_sites": {}})()
-
-    note(stub, "kp.m-team.cc", "馒头")
-    note(stub, "kp.m-team.cc", "馒头")
-    note(stub, "hd.example.cn", "高清视界")
-
-    assert stub._credential_sites["kp.m-team.cc"]["count"] == 2
-    assert stub._credential_sites["hd.example.cn"]["name"] == "高清视界"
+    assert "SECRET-TOKEN" not in text
+    assert "passkey=<redacted>" in text
 
 
 class _DownloadUrlStub:
@@ -369,3 +339,29 @@ def test_enclosure_reason_when_endpoint_marked_dead_in_task():
     assert stub._enclosure_error == "本次任务内该站点 API 端点已确认不可用"
     assert stub._enclosure_credential is False
     assert "kp.m-team.cc" in stub._api_bases
+
+
+def test_api_candidates_fall_back_to_api_subdomain():
+    """M-Team 这类站点的取种接口在独立子域，网页域名对 /api 一律 403。"""
+    plugin = object.__new__(IYUUAutoSeed)
+
+    candidates = plugin._IYUUAutoSeed__api_base_candidates(
+        {"url": "https://kp.m-team.cc", "domain": "kp.m-team.cc"},
+        "https://kp.m-team.cc",
+    )
+
+    assert candidates[-1] == "https://api.m-team.cc"
+    assert candidates.index("https://m-team.cc") < candidates.index("https://api.m-team.cc")
+
+
+def test_api_candidates_keep_dedup_for_plain_domains():
+    """站点地址本来就是注册域名时，候选不重复且 api 子域仍在最后。"""
+    plugin = object.__new__(IYUUAutoSeed)
+
+    candidates = plugin._IYUUAutoSeed__api_base_candidates(
+        {"url": "https://hdchina.org", "domain": "hdchina.org"},
+        "https://hdchina.org",
+    )
+
+    assert candidates[0] == "https://hdchina.org"
+    assert candidates[-1] == "https://api.hdchina.org"
