@@ -36,6 +36,8 @@ class MediaDownloadFolder(_PluginBase):
     plugin_config_prefix = "mediadownloadfolder_"
     plugin_order = 50
     auth_level = 1
+    # 路径根引用完整保留实例 ID；不依赖首类型广播视图。
+    supports_storage_instances = True
 
     def __init__(self) -> None:
         """建立实例独立的配置状态，不启动后台任务。"""

@@ -47,6 +47,8 @@ class AutoSubtitle(_PluginBase):
     plugin_order = 2
     # 可使用的用户级别
     auth_level = 1
+    # 接收精确账号身份，再明确限制本机文件操作的边界。
+    supports_storage_instances = True
 
     def __init__(self) -> None:
         """初始化字幕标记、限流锁与当前插件的下载去重状态。"""
