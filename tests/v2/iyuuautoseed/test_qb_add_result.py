@@ -41,9 +41,14 @@ def _plugin():
     plugin._site_round_counts = {}
     plugin._site_round_limit = 100
     plugin._site_cooldown = {}
-    plugin._site_quota_until = {}
+    # 站点连接测试结果按域名记录；判定链读不到 True 就按站点不可用整站停手
+    plugin._site_healthy = {}
+    plugin._site_probe_note = {}
     plugin._site_down = set()
+    plugin._site_down_reason = {}
     plugin._site_fail_streak = {}
+    plugin._site_fail_rounds = {}
+    plugin._site_hold_until = {}
     plugin._site_ok = set()
     plugin._credential_sites = set()
     plugin._failure_reasons = {}
@@ -447,7 +452,8 @@ def test_first_failure_is_retried_later(reseed, error_msg):
 
 
 def test_missing_torrent_is_deferred_with_ttl(reseed):
-    """站点回 404 只记固定间隔退避，首轮不判失效。"""
+    """站点回 404 只记一次退避，首轮不判失效。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "下载种子出错，状态码：404"
     )
@@ -457,13 +463,13 @@ def test_missing_torrent_is_deferred_with_ttl(reseed):
     ) is False
     entry = reseed.plugin._permanent_error_caches[SEED_HASH]
     assert entry["tries"] == 1
-    assert entry["expire"] > time.time() + 2 * 86400
+    assert entry["max"] == 3 and entry["expire"] == 0.0
     assert reseed.plugin.dead == 0 and reseed.plugin.cached == 1
 
 
 def test_probe_result_does_not_override_status_code(reseed):
-    """探测只补充可读文案：404 落到登录页说明是凭据问题，不按资源缺失退避。"""
-    reseed.plugin._probe_reason = True
+    """探测只补充日志文案：404 的退避判定不被登录页文案改写。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "下载种子出错，状态码：404"
     )
@@ -473,13 +479,13 @@ def test_probe_result_does_not_override_status_code(reseed):
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
-    # 登录页不是「种子不存在」的证据：不进退避、不写失效缓存，本轮停该站
-    assert SEED_HASH not in reseed.plugin._permanent_error_caches
-    assert "m-team.io" in reseed.plugin._site_down
+    assert reseed.plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert reseed.plugin._site_down == set()
 
 
 def test_rate_limit_sets_cooldown_instead_of_stopping_site(reseed):
-    """取种接口限流按时间窗口冷却，不封整站：这个留到下一轮，不记种子失败。"""
+    """取种接口限流只本轮跳过，不封整站，也不写跨轮失效缓存。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "站点限流：Request frequency limit, please try in 5 seconds."
     )
@@ -488,18 +494,18 @@ def test_rate_limit_sets_cooldown_instead_of_stopping_site(reseed):
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
     assert reseed.plugin._site_down == set()
-    assert reseed.plugin.skipped == 1
-    assert reseed.plugin._error_caches == {}
-    assert reseed.plugin.fail == 0
-    # 窗口秒数取自站点原话，不套固定 30 秒
-    until = list(reseed.plugin._site_cooldown.values())[0]
-    assert 3 <= until - time.time() <= 6
+    assert reseed.plugin.cached == 1
+    assert SEED_HASH in reseed.plugin._error_caches
+    assert reseed.plugin._permanent_error_caches == {}
+    # 限流文案不带状态码，按宿主统一错误串走本轮跳过，不额外记冷却窗口
+    assert reseed.plugin._site_cooldown == {}
 
 
-def test_quota_error_is_not_written_to_dead_cache(reseed):
-    """站点回下载配额用完时只跳过本轮，绝不写跨轮失效缓存，下次辅种仍会尝试。"""
+def test_unhealthy_site_does_not_count_seed_failure(reseed):
+    """站点连接测试明确失败时整站本轮停手，失败不记到种子上。"""
+    reseed.plugin._site_healthy["m-team.io"] = False
     reseed.torrent.download_torrent.return_value = (
-        None, None, "", [], "本站每小时下载数已达上限，请稍后再试"
+        None, None, "", [], "下载种子出错，状态码：404"
     )
 
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
@@ -507,80 +513,120 @@ def test_quota_error_is_not_written_to_dead_cache(reseed):
     ) is False
 
     assert reseed.plugin._permanent_error_caches == {}
-    # 只记配额窗口，不写失效缓存
-    until = list(reseed.plugin._site_quota_until.values())[0]
-    assert until - time.time() > 60
+    # 本轮跳过会留单轮缓存，但没有跨轮次数
+    assert SEED_HASH in reseed.plugin._error_caches
+    assert "m-team.io" in reseed.plugin._site_down
+    assert reseed.plugin.cached == 1 and reseed.plugin.dead == 0
 
 
-def test_quota_window_blocks_following_seeds(reseed):
-    """配额窗口内该站后续种子直接跳过，不再反复撞站点。"""
-    reseed.plugin._site_quota_until = {"m-team.io": time.time() + 600}
+def test_unknown_site_health_does_not_count_seed_failure(reseed):
+    """站点连接测试拿不到结果时同样按不可用处理，不写次数。"""
+    reseed.plugin._site_healthy["m-team.io"] = None
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "种子数据有误，请确认链接是否正确"
+    )
 
     assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
 
-    reseed.torrent.download_torrent.assert_not_called()
-    reseed.request.return_value.post_res.assert_not_called()
-    assert reseed.plugin.skipped == 1
+    assert reseed.plugin._permanent_error_caches == {}
+    assert SEED_HASH in reseed.plugin._error_caches
+    assert "m-team.io" in reseed.plugin._site_down
+    assert reseed.plugin.cached == 1 and reseed.plugin.dead == 0
+
+
+def test_quota_wording_with_rate_limit_prefix_skips_round(reseed):
+    """宿主识别为限流的配额文案只本轮跳过，不计数也不判失效。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "站点限流：本站每小时下载数已达上限"
+    )
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+
+    assert reseed.plugin._permanent_error_caches == {}
+    assert SEED_HASH in reseed.plugin._error_caches
+    assert reseed.plugin.dead == 0
+
+
+def test_quota_wording_does_not_stop_whole_site(reseed):
+    """配额文案只影响该种子，同一站其它种子不受连带停站。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "站点限流：本站每小时下载数已达上限"
+    )
+
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv"
+    ) is False
+
+    assert reseed.plugin._site_down == set()
     assert reseed.plugin._permanent_error_caches == {}
 
 
-def test_quota_failure_is_never_marked_dead():
-    """配额失败不写失效缓存，同站其它种子成功也不会把它判成失效。"""
+def test_content_error_counts_toward_retry_limit():
+    """内容错误页按次数计，未达上限前不判失效。"""
     plugin = _plugin()
+    plugin._site_healthy["pt.example.cn"] = True
     plugin._IYUUAutoSeed__register_seed_failure(
-        SEED_HASH, "示例站", "本站每小时下载数已达上限，请稍后再试", "pt.example.cn")
+        SEED_HASH, "示例站", "种子数据有误，请确认链接是否正确", "pt.example.cn")
 
-    assert SEED_HASH in plugin._error_caches
-    assert SEED_HASH not in plugin._permanent_error_caches
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
 
 
 def test_status_429_is_rate_limited_not_settled():
-    """宿主只给状态码的 429 也按限流冷却，不写失效缓存。"""
+    """宿主只给状态码的 429 只本轮跳过，不写失效缓存。"""
     plugin = _plugin()
+    plugin._site_healthy["pt.example.cn"] = True
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "下载种子出错，状态码：429", "pt.example.cn")
 
-    assert plugin._site_cooldown
     assert SEED_HASH not in plugin._permanent_error_caches
     assert SEED_HASH in plugin._error_caches
+    assert plugin._site_down == set()
 
 
-def test_download_rejection_is_not_marked_dead():
-    """站点以 200 文本页拒绝下载（旧 passkey）时只停本轮该站，不判种子失效。"""
+def test_download_rejection_backs_off_without_dead():
+    """站点以 200 文本页拒绝下载时不解读文案，按未知原因退避而非判死。"""
     plugin = _plugin()
+    plugin._site_healthy["uhddolby.com"] = True
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "高清杜比", "HTTP 200 text/html「Old Passkey no Support!」", "uhddolby.com")
 
-    assert SEED_HASH not in plugin._permanent_error_caches
-    assert "uhddolby.com" in plugin._site_down
-    assert "高清杜比" in plugin._credential_sites
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
+    assert plugin._site_down == set()
 
 
 def test_browser_block_is_not_marked_dead():
     """反爬拦截（Browser access is blocked）同样只停本轮，不写失效缓存。"""
     plugin = _plugin()
+    plugin._site_healthy["uhddolby.com"] = True
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "高清杜比", "下载种子出错，状态码：405 Browser access is blocked!", "uhddolby.com")
 
-    assert SEED_HASH not in plugin._permanent_error_caches
-    assert "uhddolby.com" in plugin._site_down
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
 
 
 def test_permission_wording_is_not_marked_dead():
-    """中文权限话术（没有权限下载）只停本轮该站，不写失效缓存。"""
+    """中文权限话术（没有权限下载）按未知原因退避，不直接判失效。"""
     plugin = _plugin()
+    plugin._site_healthy["pt.example.cn"] = True
     plugin._IYUUAutoSeed__register_seed_failure(
         SEED_HASH, "示例站", "您没有权限下载此种子", "pt.example.cn")
 
-    assert SEED_HASH in plugin._error_caches
-    assert SEED_HASH not in plugin._permanent_error_caches
-    assert "pt.example.cn" in plugin._site_down
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
 
 
 def test_failure_without_evidence_backs_off_before_dead(reseed):
     """站点没成功过、种子也没明确消失时按次数退避，未达上限不判失效。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
     reseed.torrent.download_torrent.return_value = (
         None, None, "", [], "HTTP 200 text/html「你没有该权限！」"
     )
@@ -588,7 +634,7 @@ def test_failure_without_evidence_backs_off_before_dead(reseed):
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
     assert reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]["tries"] == 2
-    assert reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]["expire"] > time.time()
+    assert reseed.plugin._permanent_error_caches[reseed.seed["info_hash"]]["max"] == 3
     assert reseed.plugin.dead == 0
 
 
@@ -671,17 +717,18 @@ def test_seed_url_is_not_logged(reseed, monkeypatch):
 
 
 def test_missing_torrent_url_skips_only_that_seed(reseed):
-    """单个种子拿不到取种链接只跳过它，不写失败缓存，也不停整站。"""
+    """单个种子拿不到取种链接只按它自己记一次退避，不停整站。"""
     plugin = reseed.plugin
     plugin.skipped = 0
+    plugin._site_healthy["m-team.io"] = True
     plugin._enclosure_error = "key無效"
     plugin._IYUUAutoSeed__get_download_url = Mock(return_value=(None, False))
 
     assert getattr(plugin, DOWNLOAD_TORRENT)(
         reseed.seed, reseed.service, "/data", "tv"
     ) is False
-    assert plugin._error_caches == {}
-    assert plugin.skipped == 1
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
     assert plugin._site_down == set()
 
 
@@ -727,7 +774,8 @@ def test_detail_only_text_keeps_original_reason():
 
 
 def test_site_side_login_page_keeps_real_chain_retryable(reseed):
-    """真实取种链路上整站被登录页拦住时，这批种子也不累计成永久失效。"""
+    """真实取种链路上整站被登录页拦住时，这批种子各自只记一次，不直接判失效。"""
+    reseed.plugin._site_healthy["m-team.io"] = True
     reseed.torrent.download_torrent.return_value = (
         None, None, None, None, "HTTP 200 text/html「您还没有登录，请重新登录」"
     )
@@ -738,5 +786,6 @@ def test_site_side_login_page_keeps_real_chain_retryable(reseed):
             reseed.seed, reseed.service, "/data", "tv"
         ) is False
 
-    assert reseed.plugin._permanent_error_caches == {}
+    assert len(reseed.plugin._permanent_error_caches) == 5
+    assert all(entry["tries"] == 1 for entry in reseed.plugin._permanent_error_caches.values())
     assert reseed.plugin.dead == 0 and reseed.plugin.cached == 5

@@ -1,3 +1,5 @@
+import bz2
+import gzip
 import hashlib
 import os
 import re
@@ -43,7 +45,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.34"
+    plugin_version = "2.35"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -86,7 +88,7 @@ class IYUUAutoSeed(_PluginBase):
     _credential_status_codes = (401, 403)
     # 仅失败时读取响应前缀作为原因，供日志与通知展示，不参与判定
     _probe_reason = True
-    _probe_timeout = 8
+    _probe_timeout = 15
     _probe_bytes = 4096
     _probe_max_chars = 80
     # 展示用的错误关键词，只决定截取正文哪一段
@@ -101,20 +103,16 @@ class IYUUAutoSeed(_PluginBase):
     # 单站每轮请求上限：只限速，不判死，下一轮重新计数
     _site_round_counts = {}
     _site_round_limit = 100
-    # 站点流控按时间窗口计算：短窗口等过去继续，超过可等待上限或本轮已等过一次就停站
+    # 站点流控按时间窗口计算：冷却中的站点本轮跳过，不原地等待，避免拖住整轮
     _site_cooldown = {}
-    # 本轮各站已经等过的次数，防止「等完又被限流」按候选数累加
-    _site_cooldown_waits = {}
     _rate_limit_window = 30
-    _rate_limit_max_wait = 120
-    _rate_limit_max_waits = 1
     # 本轮站点层面已确认不可用：只跳过本轮剩余候选，不落到种子上
     _site_down = set()
     # 本轮停该站的原因类别：只有凭据、整站故障与人机校验参与跨轮熔断
     _site_down_reason = {}
     # 站点级失败连续计数：个别种子失败不连坐整站，连续多次才本轮停手
     _site_fail_streak = {}
-    _site_fail_streak_limit = 20
+    _site_fail_streak_limit = 10
     # 跨轮站点熔断：连续多轮整站失败后跳过后续若干轮，成功一次即清零
     _site_fail_rounds = {}
     _site_hold_until = {}
@@ -168,32 +166,19 @@ class IYUUAutoSeed(_PluginBase):
     _torrent_status_code_pattern = re.compile(r"状态码[：:]\s*(\d{3})")
     # 站点明确表示资源不存在的状态码
     _permanent_seed_error_codes = (404, 410)
-    # 重试间隔与次数上限：到期自动重试，满上限仍失败才判失效
-    _failed_cache_ttl = 3 * 24 * 3600
-    _failed_cache_max_retries = 5
-    # 本轮该站多个种子被陌生理由拒绝、且一个都没取到时，按站点侧问题处理
-    _unknown_fail_min = 3
-    _unknown_fail_seeds = {}
-    _round_defers = {}
-    _site_side_domains = set()
-
-    # 站点侧暂时异常：不代表种子失效，只在本轮跳过
+    # 失败重试只按次数判定：两次尝试之间至少间隔 6 小时，覆盖站点 4 小时流控窗口
+    _retry_min_gap = 6 * 3600
+    # 缓存变更落盘节流：运行被中断时最多丢最近几十秒的计数
+    _cache_save_interval = 30.0
+    _last_cache_save = 0.0
+    # 站点可访问却取不到种子：判删后复验，满次数仍失败即判失效
+    _site_missing_max_retries = 3
+    # 复核取种时读取的最大字节数
+    _refetch_max_bytes = 8 * 1024 * 1024
+    # 站点侧暂时异常：不代表种子失效，只在本轮跳过（宿主统一错误串，限流文案不带状态码）
     _transient_markers = ("无法打开链接", "未下载到种子数据",
-                          "候选种子与目标 info_hash 不一致", "拒绝添加任务")
-    # 站点限流：按窗口冷却，短窗口等过去继续，过长则本轮停站
-    _rate_limit_markers = ("触发站点流控", "站点限流：", "站点限流:")
-    # 站点按小时限制下载数：不是种子问题，记配额窗口后继续，绝不写失效缓存
-    _quota_markers = ("下载数", "下载次数", "每小时", "每小時", "配额", "quota",
-                      "download limit", "downloads limit", "hourly limit")
-    _site_quota_until = {}
-    _quota_window = 3600
-    # 站点拒绝这次下载（旧 passkey、需登录、反爬拦截）：站点仍可正常浏览，不代表种子失效
-    _download_reject_markers = (
-        "old passkey", "no support", "browser access is blocked", "unauthenticated",
-        "access denied", "permission denied", "not authorized", "forbidden",
-        "没有权限", "无权限", "权限不足", "无权下载", "禁止下载", "下载被拒绝",
-        "需要登录", "请先登录", "未登录", "不能下载", "无法下载",
-    )
+                          "候选种子与目标 info_hash 不一致", "拒绝添加任务",
+                          "站点限流", "触发站点流控")
     # 站点把种子换成错误页或登录页，可能是这个种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
@@ -213,6 +198,9 @@ class IYUUAutoSeed(_PluginBase):
         self._error_caches = {}
         self._success_caches = {}
         self._permanent_error_caches = {}
+        self._last_cache_save = 0.0
+        # 只有走完配置读取的实例才允许落盘，避免初始化顺序调整后静默失效
+        self._config_loaded = False
 
         # 读取配置
         if config:
@@ -252,6 +240,7 @@ class IYUUAutoSeed(_PluginBase):
             all_sites = [site.id for site in SiteOper().list_order_by_pri()] + [site.get("id") for site in
                                                                                 self.__custom_sites()]
             self._sites = [site_id for site_id in all_sites if site_id in self._sites]
+            self._config_loaded = True
             self.__update_config()
 
         # 停止现有任务
@@ -832,12 +821,24 @@ class IYUUAutoSeed(_PluginBase):
             "permanent_error_caches": self._permanent_error_caches,
         })
 
+    def __persist_cache(self, force: bool = False) -> None:
+        """缓存变更按节流即时落盘，运行中途被打断也不会把已记次数全部丢掉。"""
+        if not getattr(self, "_config_loaded", False):
+            # 未走 init_plugin 的实例（初始化前或单测里的裸实例）没有完整配置，跳过落盘
+            return
+        now = time.time()
+        if not force and now - self._last_cache_save < self._cache_save_interval:
+            return
+        self._last_cache_save = now
+        self.__update_config()
+
     def __load_seed_cache(self, raw) -> dict:
         """
-        读入缓存，结构为 hash→{"expire": 过期时间戳, "tries": 已重试次数}，expire 为 0 表示不再重试；
-        旧版 list 与 hash→时间戳 结构不再兼容，条目直接丢弃，升级后重新尝试。
+        读入缓存，结构为 hash→{"expire": 到期时间, "tries": 已重试次数, "max": 次数上限, "last": 上次尝试时间}；
+        expire 与 max 同为 0 表示永久不再请求，次数退避写入的条目 expire 恒为 0；
+        __append_seed_cache 写出的简条目只有 expire 与 tries，同样按 expire 判断命中。
 
-        值无法解析时丢弃而不是按永久处理，宁可多重试一次也不把种子静默拉黑。
+        旧版的 3 天退避条目按新规则从零计数，避免升级瞬间把退避中的种子直接判失效。
         """
         if not isinstance(raw, dict):
             return {}
@@ -847,48 +848,61 @@ class IYUUAutoSeed(_PluginBase):
                 continue
             try:
                 expire = float(value["expire"] or 0)
-                tries = int(value.get("tries") or 0)
+                tries = max(int(value.get("tries") or 0), 0)
+                last = float(value.get("last") or 0)
             except (TypeError, ValueError):
                 continue
-            tries = max(tries, 0)
-            cache[str(key)] = {"expire": expire, "tries": tries}
+            if "max" in value:
+                try:
+                    maxr = int(value["max"] or 0)
+                except (TypeError, ValueError):
+                    maxr = self._site_missing_max_retries
+            elif expire == 0:
+                # 旧格式的永久条目保持永久
+                maxr, tries, last = 0, 0, 0.0
+            else:
+                maxr, tries, last = self._site_missing_max_retries, 0, 0.0
+            cache[str(key)] = {"expire": expire, "tries": tries, "max": maxr, "last": last}
         return cache
 
     def __trim_seed_cache(self, cache: dict):
         """
         限制缓存条数，避免长期运行把配置缓存无限撑大。
 
-        已过期条目不在此处主动删除：失败重试计数存在条目里，抹掉条目等于重置计数、
-        让上限失效；是否放行交给 __cache_hit 按时间判定，超上限时再优先淘汰最早过期的条目。
+        计数存在条目里，删除条目等于重置次数，所以只在超出上限时淘汰：
+        先淘汰最早尝试过的退避条目，永久条目不参与，最后才按写入顺序淘汰。
         """
         if not cache:
             return
         overflow = len(cache) - self._seed_cache_max_items
         if overflow <= 0:
             return
-        # 优先淘汰最早过期的暂态条目，永久条目不参与淘汰
-        expiring = sorted((entry["expire"], item) for item, entry in cache.items() if entry["expire"])
+        # 优先淘汰最早尝试过的退避条目，永久条目与旧格式条目不参与
+        expiring = sorted(
+            (float(entry.get("last") or 0), item)
+            for item, entry in cache.items()
+            if float(entry.get("last") or 0) > 0 and int(entry.get("max") or 1) > 0
+        )
         for _, key in expiring[:overflow]:
             cache.pop(key, None)
-        # 全是永久条目时按写入顺序淘汰最早的，保证上限始终生效
+        # 仍然超限时按写入顺序淘汰最早的，保证上限始终生效
         overflow = len(cache) - self._seed_cache_max_items
         if overflow > 0:
             for key in list(cache)[:overflow]:
                 cache.pop(key, None)
 
-    def __append_seed_cache(self, cache: dict, value: str, ttl: float = 0, tries: int = 0):
+    def __append_seed_cache(self, cache: dict, value: str):
         """
-        写入辅种缓存，ttl 为 0 表示不再重试，否则到期后自动失效。
+        写入本轮缓存，命中后本轮不再重复处理，跨轮清理由任务开始时的重置负责。
 
         :param cache: 目标缓存
         :param value: 种子 hash
-        :param ttl: 存活秒数，0 为永久
-        :param tries: 该种子已重试次数，仅暂态条目有意义
         """
         if not value:
             return
-        cache[value] = {"expire": time.time() + ttl if ttl else 0.0, "tries": int(tries or 0)}
+        cache[value] = {"expire": 0.0, "tries": 0}
         self.__trim_seed_cache(cache)
+        self.__persist_cache()
 
     @staticmethod
     def __cache_hit(cache: dict, value: str) -> bool:
@@ -901,209 +915,221 @@ class IYUUAutoSeed(_PluginBase):
         expire = entry.get("expire") or 0
         return not expire or expire > time.time()
 
-    def __register_seed_failure(self, info_hash: str, site_name: Optional[str], reason: str,
-                                domain: str = "", dead: bool = False, detail: str = "") -> None:
-        """
-        记录一次取种失败，按失败类别决定本轮跳过还是进入次数退避
+    def __retry_blocked(self, info_hash: str) -> bool:
+        """失败种子本轮是否跳过：已满次数、旧退避窗口未到，或距上次尝试不足最短间隔。"""
+        entry = self._permanent_error_caches.get(info_hash)
+        if not entry:
+            return False
+        try:
+            maxr = int(entry.get("max") or 0)
+            tries = int(entry.get("tries") or 0)
+            last = float(entry.get("last") or 0)
+            expire = float(entry.get("expire") or 0)
+        except (TypeError, ValueError):
+            return True
+        if maxr <= 0:
+            return True
+        if expire and expire > time.time():
+            # 旧版写入的绝对过期时间仍生效，过期后才按新规则重新计数
+            return True
+        if tries >= maxr:
+            return True
+        return bool(last) and time.time() - last < self._retry_min_gap
 
-        站点侧暂时异常、限流与鉴权失败只在本轮跳过；其余失败一律按固定间隔退避重试，
-        满重试次数才判失效——判定只看尝试次数，不解读站点文案。例外是整站一个都没取到、
-        却有多个种子被陌生理由拒绝：更像登录页或风控拦住整站，按站点侧问题处理不累计次数。
+    def __write_retry(self, info_hash: str, tries: int, maxr: int) -> None:
+        """写入失败重试条目：只记次数与上次尝试时间，不按绝对时间过期。"""
+        if not info_hash:
+            return
+        self._permanent_error_caches[info_hash] = {
+            "expire": 0.0, "tries": int(tries), "max": int(maxr), "last": time.time(),
+        }
+        self.__trim_seed_cache(self._permanent_error_caches)
+        self.__persist_cache()
+
+    def __register_seed_failure(self, info_hash: str, site_name: Optional[str], reason: str,
+                                domain: str = "", dead: bool = False, detail: str = "",
+                                context: str = "", site_based: bool = True) -> None:
+        """
+        记录一次取种失败，只看状态码、站点连接测试结果与尝试次数
+
+        站点连接测试未通过或拿不到结果时整站不判，种子不进次数统计；站点确认可访问却取不到
+        种子（含 404、返回网页、解析失败）按次数退避，满次数才判失效；5xx、429 与传输层失败
+        只跳过本轮。判定不解读站点文案。
 
         :param info_hash: 目标种子 hash
         :param site_name: 站点名称，用于日志与通知
         :param reason: 宿主返回的失败原因，状态码从这里取，不被探测结果覆盖
-        :param domain: 站点域名，用于限流冷却与整站停手
+        :param domain: 站点域名，用于站点可达性与整站停手
         :param dead: 调用方已确认该种子永远用不上（例如只回磁力链接）
-        :param detail: 补充了站点原话的可读文案，用于日志与文案类判定
+        :param detail: 补充了站点原话的可读文案，只进日志
+        :param context: 定位用的目标 hash、站点种子 id 与脱敏链接，只进日志
+        :param site_based: 失败是否来自站点取种；下载器自身原因不走站点判定
         """
         self.fail += 1
         reason = (reason or "未返回原因").strip() or "未返回原因"
-        # 判定串始终带上原始原因：调用方若只传探测页文案，内容错误页与状态码护栏不能丢
+        # 判定串始终带上原始原因：调用方若只传探测页文案，状态码护栏不能丢
         text = (detail or "").strip()
         if reason not in text:
             text = f"{reason} {text}".strip()
         name = site_name or "未知站点"
-        self._failure_reasons.setdefault(text, name)
+        # 通知只放短标签，站点整页文案留在日志里
+        brief = self.__reason_brief(text)
+        self._failure_reasons.setdefault(brief, name)
         self._site_fail_counts[name] = int(self._site_fail_counts.get(name) or 0) + 1
         status = self.__torrent_status_code(reason)
         if dead:
-            self.__mark_seed_dead(info_hash, f"{name} 取种失败：{text}")
+            self.__mark_seed_dead(info_hash, f"{name} {brief}", context=context)
             return
-        # 探测页里出现「下载数」不能压过 404/410：那是资源缺失，别白停一小时配额窗口
-        quota_hit = self.__quota_error(reason) or (
-            status not in self._permanent_seed_error_codes and self.__quota_error(text))
-        if quota_hit:
-            # 站点下载配额用完与种子无关，记跨轮窗口后放行，绝不写失效缓存
-            self.__mark_quota_exhausted(domain, text)
-            self.__skip_round(info_hash, text, name)
-            logger.warning(f"{name} 下载配额已用完，本轮与该站后续请求一并跳过，窗口恢复后继续")
+        # 站点自身连不上就不判种子：连不上的站点说明不了任何种子的存亡
+        if site_based and domain:
+            healthy = self.__dict__.get("_site_healthy", {}).get(domain)
+            if healthy is not True:
+                # 未通过或拿不到结果都按站点不可用处理，整站本轮停手
+                note = self.__dict__.get("_site_probe_note", {}).get(domain) or "无返回说明"
+                self.__mark_site_down(domain, "server")
+                self.__skip_round(info_hash, reason, name, context=context)
+                logger.warning(f"{name} 站点连接测试未通过（{note}），"
+                               f"本轮跳过该站剩余候选，不判失效 [{context}]")
+                return
+        if status in self._permanent_seed_error_codes:
+            # 站点有应答说明站点活着；取不到即该种子在站点已不可用，复验后仍失败才永久
+            self.__defer_seed(info_hash, reason, name, domain, context=context,
+                              max_retries=self._site_missing_max_retries)
             return
-        if status == 429:
-            # 429 就是限流，按窗口冷却处理，不写失效缓存
-            self.__mark_rate_limited(domain, text)
-            self.__skip_round(info_hash, text, name)
-            return
-        if self.__transient_error(text):
-            # 5xx 说明整站异常，计入站点连续失败（连撞 20 个停站）；传输层失败可能出在本地，不计数
+        if status == 429 or (status and 500 <= status <= 599):
+            # 限流与整站故障都会自行恢复，只跳过本轮，不计次数
             if status and 500 <= status <= 599:
                 self.__note_site_failure(domain, site_wide=True)
-            self.__skip_round(info_hash, text, name)
+            self.__skip_round(info_hash, reason, name, context=context)
             return
         if status in self._credential_status_codes:
             # 401/403 多来自 Cookie 失效、UA 或 Referer 限制，会连续命中整站，不判种子死
-            self.__skip_round(info_hash, text, name)
+            self.__skip_round(info_hash, reason, name, credential_hint=True, context=context)
             if domain:
                 self.__mark_site_down(domain, "credential")
                 self._credential_sites.add(name)
             logger.warning(f"{name} 取种被拒（HTTP {status}），本轮跳过该站剩余候选")
             return
-        if self.__download_rejected(text):
-            # 站点只是拒绝这次下载，本身仍可浏览：本轮停该站，绝不写种子缓存；
-            # 该站本轮已正常取过种时，宽泛话术可能只是单个受限页面，不连坐整站也不提示凭据
-            site_wide = domain not in self._site_ok
-            self.__skip_round(info_hash, text, name, credential_hint=site_wide)
-            if domain and site_wide:
-                self.__mark_site_down(domain, "credential")
-                self._credential_sites.add(name)
-                logger.warning(f"{name} 拒绝下载：{text[:60]}"
-                               f"（本轮跳过该站剩余候选，请检查站点 Cookie 或 API 令牌）")
+        if self.__transient_error(text):
+            # 传输层失败可能出在本地，不计数
+            self.__skip_round(info_hash, reason, name, context=context)
             return
-        if self._content_error_marker in text:
-            # 内容错误页可能是单个种子问题：先提示凭据，站点本轮没成功过才按站点累计
-            self.__skip_round(info_hash, text, name, credential_hint=True)
-            self.__note_site_failure(domain)
-            return
-        # 站点文案不可靠：不解读话术，一律进固定间隔退避，满重试次数才判失效
-        # 例外：该站本轮一个未取到、却有多个被陌生理由拒绝，按站点侧问题处理
-        if domain and domain not in self._site_ok:
-            seeds = self.__dict__.setdefault("_unknown_fail_seeds", {}).setdefault(domain, set())
-            seeds.add(info_hash)
-            if domain in self._site_side_domains or len(seeds) >= self._unknown_fail_min:
-                # 该站本轮一个都没取到，却有多个被陌生理由拒绝：按站点侧问题处理
-                self.__absorb_site_side_unknown(domain, info_hash, name)
-                return
-        self.__defer_seed(info_hash, text, name, domain)
+        # 站点可访问却拿不到种子：首次判删，按次数复验，满次数判失效
+        self.__defer_seed(info_hash, reason, name, domain, context=context,
+                          max_retries=self._site_missing_max_retries)
 
     def __skip_round(self, info_hash: str, reason: str, name: str,
-                     credential_hint: bool = False) -> None:
+                     credential_hint: bool = False, context: str = "") -> None:
         """
         只在本轮跳过该种子，下一轮重新请求站点
 
-        没有明确失效证据时一律不写跨轮缓存：站点拒绝下载、配额与流控都会自行恢复，
+        没有明确失效证据时一律不写跨轮缓存：站点拒绝下载、限额与流控都会自行恢复，
         同站能取到别的种子也不说明这个种子有问题。
 
         :param info_hash: 目标种子 hash
         :param reason: 站点返回的具体原因
         :param name: 站点名称
         :param credential_hint: 是否提示检查站点 Cookie 或下载链接配置
+        :param context: 定位用的目标 hash、站点种子 id 与脱敏链接
         """
         self.__append_seed_cache(self._error_caches, info_hash)
         self.cached += 1
         hint = "，请检查站点 Cookie 与下载链接配置" if credential_hint else ""
-        logger.error(f"{name} 取种失败：{reason}（本轮跳过，下一轮重试{hint}）")
+        suffix = f" [{context}]" if context else ""
+        logger.error(f"{name} 取种失败：{reason}（本轮跳过，下一轮重试{hint}）{suffix}")
 
-    def __defer_seed(self, info_hash: str, reason: str, name: str, domain: str = "") -> None:
+    def __defer_seed(self, info_hash: str, reason: str, name: str, domain: str = "",
+                     context: str = "", max_retries: Optional[int] = None) -> None:
         """
-        资源缺失或未知原因：按固定间隔退避重试，满重试次数后判失效
+        站点可访问却拿不到种子：按次数退避，满次数判失效
+
+        两次尝试之间至少间隔 _retry_min_gap，只挡窗口内的重复请求，不做固定时长等待。
 
         :param info_hash: 目标种子 hash
         :param reason: 站点返回的具体原因
         :param name: 站点名称
-        :param domain: 站点域名，用于本轮整站裁决时撤回次数
+        :param domain: 站点域名
+        :param context: 定位用的目标 hash、站点种子 id 与脱敏链接
+        :param max_retries: 次数上限，默认 3
         """
         entry = self._permanent_error_caches.get(info_hash) or {}
-        if entry.get("expire") == 0:
+        if "max" in entry and int(entry.get("max") or 0) <= 0:
             # 已永久失效的不再被后续失败改写成退避条目
             return
         prev = int(entry.get("tries") or 0)
-        if domain:
-            # 记下改前的次数，整站判定为站点侧问题时据此撤回
-            self.__dict__.setdefault("_round_defers", {}).setdefault(domain, []).append((info_hash, prev))
+        limit = int(max_retries or self._site_missing_max_retries)
         tries = prev + 1
-        if tries >= self._failed_cache_max_retries:
-            self.__mark_seed_dead(info_hash, f"{name} 取种失败：{reason}（第 {tries} 次）")
+        if tries >= limit:
+            self.__mark_seed_dead(info_hash, f"{name} 取种失败：{reason}（第 {tries}/{limit} 次）",
+                                  context=context)
             return
-        self.__append_seed_cache(self._permanent_error_caches, info_hash,
-                                 self._failed_cache_ttl, tries)
+        self.__write_retry(info_hash, tries, limit)
         self.cached += 1
-        days = self._failed_cache_ttl // 86400
-        logger.error(f"{name} 取种失败：{reason}（第 {tries} 次，{days} 天后重试）")
+        suffix = f" [{context}]" if context else ""
+        logger.error(f"{name} 取种失败：{reason}（第 {tries}/{limit} 次，待复验）{suffix}")
 
-    def __absorb_site_side_unknown(self, domain: str, info_hash: str, name: str) -> None:
-        """
-        整站陌生失败按站点侧问题处理：撤回本轮已记的重试次数，只在本轮跳过
 
-        站点本轮一个都没取到、却有多个被陌生理由拒绝时，更像登录页、风控或凭据失效
-        拦住了整站；照常累计次数会让整站种子在十几天内集体判死。
-        """
-        absorbed = self.__dict__.setdefault("_round_defers", {}).pop(domain, [])
-        # 同一个种子本轮被记多次时倒序还原，最终落在最早的那次次数上
-        for seed_hash, prev in reversed(absorbed):
-            entry = self._permanent_error_caches.get(seed_hash)
-            if prev <= 0:
-                self._permanent_error_caches.pop(seed_hash, None)
-            elif entry and entry.get("expire") == 0:
-                # 本轮刚判死的也撤回，恢复成退避条目
-                self.dead = max(self.dead - 1, 0)
-                self.cached += 1
-                self.__append_seed_cache(self._permanent_error_caches, seed_hash,
-                                         self._failed_cache_ttl, prev)
-            elif entry:
-                entry["tries"] = prev
-            self.__append_seed_cache(self._error_caches, seed_hash)
-        self.__append_seed_cache(self._error_caches, info_hash)
-        self.cached += 1
-        site_side = self.__dict__.setdefault("_site_side_domains", set())
-        if domain in site_side:
-            return
-        site_side.add(domain)
-        self._credential_sites.add(name)
-        self.__note_site_failure(domain, site_wide=True)
-        count = len(self._unknown_fail_seeds.get(domain) or ())
-        logger.warning(f"{name} 本轮 {count} 个种子被陌生理由拒绝且一个未取到，"
-                       f"按站点侧问题处理：本轮跳过，不累计重试次数"
-                       f"（请检查站点 Cookie 与登录状态）")
 
     def __transient_error(self, reason: str) -> bool:
-        """判断是否为站点侧暂时异常：5xx、传输层失败与限流不代表种子失效。"""
+        """判断是否为站点侧暂时异常：5xx 与传输层失败不代表种子失效。"""
         status = self.__torrent_status_code(reason)
         if status and 500 <= status <= 599:
             return True
-        markers = self._transient_markers + self._rate_limit_markers
-        return any(marker in reason for marker in markers)
+        return any(marker in reason for marker in self._transient_markers)
 
     def __torrent_status_code(self, reason: str) -> Optional[int]:
         """取出宿主文案里的 HTTP 状态码，没有则返回 None。"""
         match = self._torrent_status_code_pattern.search(reason or "")
         return int(match.group(1)) if match else None
 
+    @classmethod
+    def __reason_brief(cls, text: str) -> str:
+        """通知与样本用的短标签：优先只留状态码，其余压成一行短摘要。"""
+        text = text or ""
+        match = cls._torrent_status_code_pattern.search(text)
+        if not match:
+            # 探测文案里是 HTTP 200 这种写法，同样只留状态码，避免被长度截断成 HTTP 20
+            match = re.search(r"HTTP\s*(\d{3})", text)
+        if match:
+            return f"HTTP {match.group(1)}"
+        short = re.sub(r"「[^」]*」", "", text)
+        short = re.sub(r"\b(?:text|application)/[a-z0-9.+-]+", "", short, flags=re.I)
+        short = re.sub(r"\s+", " ", short).strip()
+        return short[:24] or "取种失败"
+
     def __credential_error(self, reason: str) -> bool:
         """判断是否为确定性的凭据或配置错误，重试前无法自行恢复。"""
         return any(marker in (reason or "") for marker in self._credential_error_markers)
 
-    def __mark_seed_dead(self, info_hash: str, detail: str) -> None:
+    def __mark_seed_dead(self, info_hash: str, detail: str, context: str = "") -> None:
         """
         写入跨轮失效缓存，之后不再请求站点，只有勾选清空缓存才会重新尝试
 
         :param info_hash: 目标种子 hash
         :param detail: 日志内容
+        :param context: 定位用的目标 hash、站点种子 id 与脱敏链接
         """
         if not info_hash:
             return
         # 只跳过已永久失效的条目：退避中的条目仍要能被升级为永久
-        if (self._permanent_error_caches.get(info_hash) or {}).get("expire") == 0:
+        existing = self._permanent_error_caches.get(info_hash) or {}
+        if "max" in existing and int(existing.get("max") or 0) <= 0:
             return
         self._error_caches.pop(info_hash, None)
-        self.__append_seed_cache(self._permanent_error_caches, info_hash)
+        self._permanent_error_caches[info_hash] = {
+            "expire": 0.0, "tries": 0, "max": 0, "last": 0.0,
+        }
+        self.__trim_seed_cache(self._permanent_error_caches)
+        self.__persist_cache()
         self.dead += 1
         samples = self.__dict__.setdefault("_dead_samples", [])
         if len(samples) < 3:
-            samples.append(detail)
-        logger.error(f"{detail}，不再重试")
+            samples.append(detail[:40])
+        suffix = f" [{context}]" if context else ""
+        logger.error(f"{detail}，不再重试{suffix}")
 
-    def __site_round_limited(self, domain: str) -> bool:
-        """本轮该站请求数是否已超上限；超限只跳过本轮剩余候选，不跨轮、不判死。"""
+    def __touch_site_round_limit(self, domain: str) -> bool:
+        """累加该站本轮请求数并判断是否超上限；超限只跳过本轮剩余候选，不跨轮、不判死。"""
         if not domain or not self._site_round_limit:
             return False
         count = int(self._site_round_counts.get(domain) or 0) + 1
@@ -1123,68 +1149,17 @@ class IYUUAutoSeed(_PluginBase):
             window = max(1, int(matched.group(1)))
         self._site_cooldown[domain] = time.time() + window
 
-    def __site_cooldown_wait(self, domain: str) -> bool:
-        """
-        冷却窗口未结束时等到窗口过去再继续
-
-        每站每轮只等一次：等完仍被限流说明窗口没松，继续等会把整轮拖成小时级；
-        窗口本身超过可等待上限时也不睡，本轮直接停该站。
-        """
+    def __site_cooldown_ready(self, domain: str) -> bool:
+        """该站流控窗口是否已过；未过只跳过本轮，不原地等待，避免拖住整轮。"""
         until = self._site_cooldown.get(domain)
         if not until:
             return True
-        remain = until - time.time()
-        if remain <= 0:
+        if until <= time.time():
             self._site_cooldown.pop(domain, None)
             return True
-        waited = int(self._site_cooldown_waits.get(domain) or 0)
-        if remain > self._rate_limit_max_wait or waited >= self._rate_limit_max_waits:
-            self._site_cooldown.pop(domain, None)
-            self.__mark_site_down(domain, "rate")
-            logger.warning(f"{domain} 站点流控窗口 {int(remain)} 秒，本轮跳过该站剩余候选")
-            return False
-        self._site_cooldown_waits[domain] = waited + 1
-        logger.info(f"{domain} 站点流控冷却中，等待 {int(remain) + 1} 秒后继续")
-        time.sleep(remain + 1)
-        self._site_cooldown.pop(domain, None)
-        return True
-
-    def __quota_error(self, reason: str) -> bool:
-        """判断文案是否在说站点按窗口限制下载数（如每小时 N 个）。"""
-        text = (reason or "").lower()
-        return any(marker in text for marker in self._quota_markers)
-
-    def __download_rejected(self, reason: str) -> bool:
-        """站点只是拒绝这次下载（旧 passkey、需登录、反爬拦截），站点本身仍可浏览。"""
-        text = (reason or "").lower()
-        return any(marker in text for marker in self._download_reject_markers)
-
-    def __mark_quota_exhausted(self, domain: str, message: str = "") -> None:
-        """
-        记下站点下载配额恢复的时间点，跨轮有效
-
-        配额是按窗口计的站点限制，与种子本身无关：窗口内的请求一律跳过，恢复后继续。
-        """
-        window = self._quota_window
-        matched = re.search(r"(\d+)\s*(?:小时|hours?|hour)", message or "", re.I)
-        if matched:
-            window = max(60, int(matched.group(1)) * 3600)
-        else:
-            matched = re.search(r"(\d+)\s*(?:分钟|minutes?|min)", message or "", re.I)
-            if matched:
-                window = max(60, int(matched.group(1)) * 60)
-        if domain:
-            self._site_quota_until[domain] = time.time() + window
-
-    def __site_quota_blocked(self, domain: str) -> bool:
-        """该站下载配额是否仍在窗口内；跨轮保留，恢复后自动放行。"""
-        until = self._site_quota_until.get(domain)
-        if not until:
-            return False
-        if until > time.time():
-            return True
-        self._site_quota_until.pop(domain, None)
         return False
+
+
 
     def __note_site_failure(self, domain: str, site_wide: bool = False) -> None:
         """
@@ -1210,7 +1185,7 @@ class IYUUAutoSeed(_PluginBase):
         """
         本轮停用该站并记下原因类别
 
-        流控与配额自带窗口，只有凭据、整站故障与人机校验属于站点级证据；
+        流控与限额自带窗口，只有凭据、整站故障与人机校验属于站点级证据；
         分开记类别才能让一次短限流不升级成跨轮熔断。
 
         :param domain: 站点域名
@@ -1245,10 +1220,7 @@ class IYUUAutoSeed(_PluginBase):
         hold_until = self.__dict__.setdefault("_site_hold_until", {})
         alerted = self.__dict__.setdefault("_site_alerted", set())
         notices = self.__dict__.setdefault("_hold_notices", [])
-        # 整站陌生失败不写 _site_down（怕头部几个死种误停整站），但同样要进熔断，
-        # 否则该站每轮都会把候选全撞一遍
-        site_side = self.__dict__.setdefault("_site_side_domains", set()) - self._site_ok
-        for domain in sorted(self._site_down | site_side):
+        for domain in sorted(self._site_down):
             if self._site_down_reason.get(domain, "credential") not in ("credential", "server", "block"):
                 continue
             rounds = int(fail_rounds.get(domain) or 0) + 1
@@ -1286,7 +1258,7 @@ class IYUUAutoSeed(_PluginBase):
             request = RequestUtils(cookies=site.get("cookie") if use_cookie else None,
                                    ua=self.__site_ua(site),
                                    timeout=self._probe_timeout,
-                                   proxy=site.get("proxy"))
+                                   proxies=settings.PROXY if site.get("proxy") else None)
             status, content_type, body = self.__read_head(request, url)
         except Exception:
             return fallback
@@ -1308,8 +1280,13 @@ class IYUUAutoSeed(_PluginBase):
         with stream(url) as res:
             if res is None:
                 return 0, "", ""
+            # httpx 响应用 iter_bytes，宿主这里的 requests.Response 只有 iter_content
+            iterator = (res.iter_bytes() if hasattr(res, "iter_bytes")
+                        else res.iter_content(chunk_size=2048))
             chunks, size = [], 0
-            for chunk in res.iter_bytes():
+            for chunk in iterator:
+                if not chunk:
+                    continue
                 chunks.append(chunk)
                 size += len(chunk)
                 if size >= self._probe_bytes:
@@ -1343,6 +1320,34 @@ class IYUUAutoSeed(_PluginBase):
         return text[:cls._probe_max_chars]
 
     @classmethod
+    def __mask_link(cls, url: str) -> str:
+        """只留路径与查询串、凭据值抹掉：能看出种子 id 是否为空，又不带出主机与凭证。"""
+        masked = re.sub(
+            r"(?i)((?:passkey|torrent_pass|authkey|downhash|sign|credential|rsskey|uid"
+            r"|token|apikey|api_key|auth|key)=)[^&\s\"']*",
+            r"\1<masked>", url or "")
+        masked = re.sub(r"(?i)^(?:https?:)?//[^/]+", "", masked)
+        return masked[:180]
+
+    @classmethod
+    def __failure_context(cls, seed: dict, url: str = "") -> str:
+        """取种失败日志的定位信息：目标 hash、站点种子 id 与脱敏后的请求链接。"""
+        parts = []
+        if seed.get("info_hash"):
+            parts.append(f"target={seed.get('info_hash')}")
+        if seed.get("torrent_id"):
+            parts.append(f"tid={seed.get('torrent_id')}")
+        if url:
+            parts.append(f"url={cls.__mask_link(url)}")
+        return " ".join(parts)
+
+    def __skip(self, reason: str) -> None:
+        """跳过一条候选并按原因归类，通知按实际分布输出而不是固定文案。"""
+        self.skipped += 1
+        reasons = self.__dict__.setdefault("_skip_reasons", {})
+        reasons[reason] = int(reasons.get(reason) or 0) + 1
+
+    @classmethod
     def __probe_worthwhile(cls, reason: str) -> bool:
         """宿主已给出确定结论或网络层失败时不再多打一次请求。"""
         text = (reason or "").lower()
@@ -1352,6 +1357,154 @@ class IYUUAutoSeed(_PluginBase):
         return not any(marker in text for marker in
                        ("无法打开链接", "connection", "timeout", "超时", "info_hash 不一致",
                         "站点限流", "站点流控"))
+
+    @classmethod
+    def __maybe_decompress(cls, raw: bytes) -> bytes:
+        """按魔数解压 body 级压缩，最多两层；解不开原样返回。"""
+        for _ in range(2):
+            head = raw[:4]
+            try:
+                if head[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                elif head[:3] == b"BZh":
+                    raw = bz2.decompress(raw)
+                elif head == b"\x28\xb5\x2f\xfd":
+                    import zstandard
+                    raw = zstandard.ZstdDecompressor().decompress(raw, max_output_size=64 << 20)
+                else:
+                    break
+            except Exception:
+                break
+        return raw
+
+    @classmethod
+    def __looks_like_error_page(cls, raw: bytes) -> bool:
+        """明显是网页、JSON 或空响应时才判定站点没给种子。"""
+        data = cls.__maybe_decompress(raw or b"")
+        if not data:
+            return True
+        head = data[:4096].lstrip().lower()
+        return head.startswith((b"<!doctype", b"<html", b"<?xml", b"{", b"["))
+
+    def __refetch_torrent(self, url: str, site: dict, use_cookie: bool) -> Optional[bytes]:
+        """宿主解析失败后按同一地址重取一次完整内容，用于区分错误页与可解析内容。"""
+        if not url:
+            return None
+        try:
+            request = RequestUtils(cookies=site.get("cookie") if use_cookie else None,
+                                   ua=self.__site_ua(site), timeout=self._probe_timeout,
+                                   proxies=settings.PROXY if site.get("proxy") else None)
+            res = request.get_res(url)
+            if not res or res.status_code != 200:
+                return None
+            return (res.content or b"")[:self._refetch_max_bytes] or None
+        except Exception:
+            return None
+
+    def __site_healthy(self, site: dict, domain: str) -> Optional[bool]:
+        """
+        站点自身连接测试，含 API 站专属接口；每站每轮只测一次
+
+        返回 True 可访问、False 不可访问；检测本身不可用时返回 None，调用方按不可访问处理。
+
+        :param site: 站点配置，含 cookie、ua、proxy
+        :param domain: 站点域名，作为本轮缓存键
+        """
+        cache = self.__dict__.setdefault("_site_healthy", {})
+        if domain in cache:
+            return cache[domain]
+        notes = self.__dict__.setdefault("_site_probe_note", {})
+        ok: Optional[bool] = None
+        last_error: Optional[Exception] = None
+        url = (site.get("url") or site.get("domain") or "").strip()
+        if url:
+            try:
+                from app.chain.site import SiteChain
+            except Exception as exc:
+                notes[domain] = f"导入失败 {type(exc).__name__}"
+                logger.debug(f"{domain} 站点连接测试不可用：{type(exc).__name__}")
+                SiteChain = None
+            # 测试本身异常时再试一次，避免一次偶发失败就把站点判成不可达
+            for attempt in range(2 if SiteChain else 0):
+                try:
+                    status, message = SiteChain().test(url)
+                    ok = bool(status)
+                    notes[domain] = (str(message or "").strip() or "无返回说明")[:80]
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    notes[domain] = f"{type(exc).__name__}: {exc}"[:80]
+                    if attempt == 0:
+                        logger.debug(f"{domain} 站点连接测试异常，重试一次：{type(exc).__name__}")
+            if ok is None:
+                logger.debug(f"{domain} 站点连接测试无法给出结果：{notes.get(domain)}")
+        cache[domain] = ok
+        return ok
+
+    def __precheck_sites(self, seed_list: dict) -> None:
+        """
+        批前站点连通性预检：本批涉及的站点各测一次，不可达的整站本轮跳过
+
+        预检结果写入站点健康缓存与停站集合，后续取种直接短路，不再逐种子撞同一面墙。
+
+        :param seed_list: IYUU 返回的 hash → torrent 列表
+        """
+        if not seed_list:
+            return
+        sites_helper = SitesHelper()
+        pending: dict = {}
+        for seed_info in seed_list.values():
+            if not seed_info:
+                continue
+            items = seed_info.get("torrent")
+            if not isinstance(items, list):
+                items = [items]
+            for seed in items:
+                if not isinstance(seed, dict):
+                    continue
+                site_url, _ = self.iyuu_helper.get_torrent_url(seed.get("sid"))
+                if not site_url:
+                    continue
+                domain = StringUtils.get_url_domain(site_url)
+                if (not domain or domain in pending or domain in self._site_healthy
+                        or domain in self._site_down or self.__site_held(domain)):
+                    continue
+                site_info = sites_helper.get_indexer(domain)
+                if not site_info or not site_info.get("url"):
+                    # 域名对不上时按 IYUU 站点信息兜底，与取种分支同口径
+                    site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
+                    if site_info and site_info.get("url"):
+                        domain = StringUtils.get_url_domain(
+                            site_info.get("domain") or site_info.get("url"))
+                if not site_info or not site_info.get("url"):
+                    continue
+                if self._sites and site_info.get("id") not in self._sites:
+                    continue
+                pending[domain] = site_info
+        if not pending:
+            # 本批站点本轮都测过，直接复用结果，不再重复探测也不再刷日志
+            return
+        down_notices = self.__dict__.setdefault("_precheck_down", set())
+        new_down: set = set()
+        if self.__dict__.get("_precheck_announced"):
+            logger.debug(f"站点连通性预检：新增 {len(pending)} 个站点 ...")
+        else:
+            self._precheck_announced = True
+            logger.info(f"站点连通性预检：{len(pending)} 个站点 ...")
+        for domain, site_info in pending.items():
+            if self._event.is_set():
+                return
+            name = site_info.get("name") or domain
+            if self.__site_held(domain) or domain in self._site_down:
+                continue
+            if self.__site_healthy(site_info, domain) is not True:
+                note = self.__dict__.get("_site_probe_note", {}).get(domain) or "无返回说明"
+                self.__mark_site_down(domain, "server")
+                down_notices.add(name)
+                new_down.add(name)
+                logger.warning(f"{name} 预检未通过（{note}），本轮跳过该站全部种子")
+        if new_down:
+            logger.info(f"预检完成：{len(new_down)} 站不可达，已整站跳过")
 
     def auto_seed(self):
         """
@@ -1374,9 +1527,14 @@ class IYUUAutoSeed(_PluginBase):
         self._error_caches = {}
         self._iyuu_aborted = False
         self._abort_reason = None
+        self._skip_reasons = {}
         self._site_round_counts = {}
         self._site_cooldown = {}
-        self._site_cooldown_waits = {}
+        # 站点连接测试结果按轮缓存，每站每轮最多测一次
+        self._site_healthy = {}
+        self._site_probe_note = {}
+        self._precheck_down = set()
+        self._precheck_announced = False
         self._site_down = set()
         self._site_down_reason = {}
         self._dead_samples = []
@@ -1390,9 +1548,6 @@ class IYUUAutoSeed(_PluginBase):
         self._credential_sites = set()
         self._failure_reasons = {}
         self._site_fail_counts = {}
-        self._unknown_fail_seeds = {}
-        self._round_defers = {}
-        self._site_side_domains = set()
 
         # 计数器初始化
         self.total = 0
@@ -1433,8 +1588,8 @@ class IYUUAutoSeed(_PluginBase):
                 if hash_str and torrent_name:
                     self._hash_names[hash_str] = torrent_name
                 if self.__cache_hit(self._error_caches, hash_str) \
-                        or self.__cache_hit(self._permanent_error_caches, hash_str):
-                    logger.info(f"种子 {hash_str} 辅种失败且已缓存，跳过 ...")
+                        or self.__retry_blocked(hash_str):
+                    logger.info(f"种子 {hash_str} 辅种失败且暂不重试，跳过 ...")
                     continue
                 save_path = self.__get_save_path(torrent=torrent, dl_type=service.type)
 
@@ -1480,6 +1635,8 @@ class IYUUAutoSeed(_PluginBase):
                     "category": category or self._categoryafterseed
                 })
             if hash_strs:
+                # 失败过的排到队尾，限额小的站点也能先轮到新种子，避免同一批永远占前面
+                hash_strs.sort(key=lambda item: 1 if self._permanent_error_caches.get(item["hash"]) else 0)
                 logger.info(f"总共需要辅种的种子数：{len(hash_strs)}")
                 # 分组处理，减少 IYUU API 请求次数
                 chunk_size = 200
@@ -1505,46 +1662,58 @@ class IYUUAutoSeed(_PluginBase):
         # 轮末结算站点级失败，给出跨轮熔断
         self.__escalate_site_failures()
         # 保存缓存
-        self.__update_config()
+        self.__persist_cache(force=True)
         # 发送消息
-        if self._notify:
-            if self.success or self.fail or self._iyuu_aborted:
-                text = (f"服务器返回可辅种总数：{self.total}\n"
-                        f"实际可辅种数：{self.realtotal}\n"
-                        f"已存在：{self.exist}\n"
-                        f"成功：{self.success}\n"
-                        f"失败：{self.fail}（其中 {self.dead} 条判定失效，"
-                        f"{self.cached} 条待重试）")
-                if self.skipped:
-                    text += f"\n跳过：{self.skipped} 条（站点不可用、限流或本轮限额）"
-                if self._credential_sites:
-                    names = "、".join(sorted(self._credential_sites))
-                    text += f"\n站点取种被拒或链接获取失败：{names}（请检查站点 Cookie、apikey 与下载链接配置）"
-                if self._iyuu_aborted:
-                    reasons = {
-                        "empty": "本轮 IYUU 未返回可辅种数据或无权限（官方语义视为错误），下一轮重试；"
-                                 "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
-                        "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
-                        "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
-                    }
-                    text += "\n" + reasons.get(self._abort_reason, reasons["api"])
-                if self._site_fail_counts:
-                    top = sorted(self._site_fail_counts.items(), key=lambda item: -item[1])[:5]
-                    text += "\n失败站点分布：" + "、".join(f"{name} {count}" for name, count in top)
-                if self._failure_reasons:
-                    samples = list(self._failure_reasons.items())[:3]
-                    text += "\n失败原因示例：" + "、".join(f"{reason}（{name}）"
-                                                    for reason, name in samples)
-                if getattr(self, "_dead_samples", None):
-                    text += "\n判定失效示例：" + "；".join(self._dead_samples)
-                if getattr(self, "_hold_notices", None):
-                    text += "\n站点连续失败已暂停请求：" + "、".join(self._hold_notices)
-                self.post_message(
-                    mtype=NotificationType.SiteMessage,
-                    title="【IYUU自动辅种任务中止】" if self._iyuu_aborted else "【IYUU自动辅种任务完成】",
-                    text=text
-                )
+        result = self.__build_result_message()
+        if result:
+            self.post_message(mtype=NotificationType.SiteMessage, title=result[0], text=result[1])
         logger.info("辅种任务执行完成")
+
+    def __build_result_message(self) -> Optional[Tuple[str, str]]:
+        """组装轮末通知文案：返回 (标题, 正文)，无需发送时返回 None。"""
+        if not self._notify:
+            return None
+        # 全站预检未通过时没有任何取种结果，仍要发一条，否则整轮静默看起来像没运行
+        if not (self.success or self.fail or self._iyuu_aborted or self._precheck_down):
+            return None
+        title = "【IYUU自动辅种任务中止】" if self._iyuu_aborted else "【IYUU自动辅种任务完成】"
+        text = (f"服务器返回可辅种总数：{self.total}\n"
+                f"实际可辅种数：{self.realtotal}\n"
+                f"已存在：{self.exist}\n"
+                f"成功：{self.success}\n"
+                f"失败：{self.fail}（其中 {self.dead} 条判定失效，"
+                f"{self.cached} 条待重试）")
+        if self.skipped:
+            reasons = self.__dict__.get("_skip_reasons") or {}
+            detail = "、".join(f"{name} {count}" for name, count in
+                               sorted(reasons.items(), key=lambda item: -item[1]))
+            text += f"\n跳过：{self.skipped} 条" + (f"（{detail}）" if detail else "")
+        if getattr(self, "_precheck_down", None):
+            names = "、".join(sorted(self._precheck_down))
+            text += f"\n站点连通性预检未通过：{names}（本轮跳过该站）"
+        if self._credential_sites:
+            names = "、".join(sorted(self._credential_sites))
+            text += f"\n站点取种被拒或链接获取失败：{names}（请检查站点 Cookie、apikey 与下载链接配置）"
+        if self._iyuu_aborted:
+            reasons = {
+                "empty": "本轮 IYUU 未返回可辅种数据或无权限（官方语义视为错误），下一轮重试；"
+                         "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
+                "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
+                "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
+            }
+            text += "\n" + reasons.get(self._abort_reason, reasons["api"])
+        if self._site_fail_counts:
+            items = sorted(self._site_fail_counts.items(), key=lambda item: -item[1])
+            text += "\n失败站点分布：" + "、".join(f"{name} {count}" for name, count in items)
+        if self._failure_reasons:
+            samples = list(self._failure_reasons.items())[:3]
+            text += "\n失败原因示例：" + "、".join(f"{reason}（{name}）"
+                                            for reason, name in samples)
+        if getattr(self, "_dead_samples", None):
+            text += "\n判定失效示例：" + "；".join(self._dead_samples)
+        if getattr(self, "_hold_notices", None):
+            text += "\n站点连续失败已暂停请求：" + "、".join(self._hold_notices)
+        return title, text
 
     def check_recheck(self):
         """
@@ -1673,6 +1842,8 @@ class IYUUAutoSeed(_PluginBase):
             return
         else:
             logger.info(f"IYUU 返回可辅种数：{len(seed_list)}")
+        # 取种前先确认站点连通性，不可达的整站本轮跳过
+        self.__precheck_sites(seed_list)
         # 遍历
         for current_hash, seed_info in seed_list.items():
             if not seed_info:
@@ -1698,9 +1869,9 @@ class IYUUAutoSeed(_PluginBase):
                     logger.debug(f"{seed.get('info_hash')} 已处理过辅种，跳过 ...")
                     continue
                 if self.__cache_hit(self._error_caches, seed.get("info_hash")) \
-                        or self.__cache_hit(self._permanent_error_caches, seed.get("info_hash")):
-                    logger.debug(f"种子 {seed.get('info_hash')} 辅种失败且已缓存，跳过 ...")
-                    self.skipped += 1
+                        or self.__retry_blocked(seed.get("info_hash")):
+                    logger.debug(f"种子 {seed.get('info_hash')} 辅种失败且暂不重试，跳过 ...")
+                    self.__skip("等待重试")
                     continue
                 # 添加任务 如果配置了主辅分离使用辅种下载器
                 success = self.__download_torrent(seed=seed,
@@ -1769,6 +1940,26 @@ class IYUUAutoSeed(_PluginBase):
                            value=seed_history)
         except Exception as e:
             logger.error(f"保存辅种历史失败：{e}")
+
+    def __hash_in_downloader(self, service: ServiceInfo, torrent_hash: str) -> bool:
+        """
+        按站点种子自身的 hash 查询下载器，判断是否已经添加过
+
+        站点种子 hash 与目标不同时，目标 hash 的检查查不到它，不额外确认就会每轮重复提交。
+
+        :param service: 下载器服务
+        :param torrent_hash: 站点种子计算出的 info_hash
+        :return: 下载器中存在同 hash 任务时为 True
+        """
+        if not torrent_hash:
+            return False
+        try:
+            result = service.instance.get_torrents(ids=[torrent_hash])
+            torrents = result[0] if isinstance(result, tuple) else result
+            return bool(torrents)
+        except Exception as exc:
+            logger.debug(f"{service.name} 查询种子 {torrent_hash} 失败：{type(exc).__name__}")
+            return False
 
     def __download(self, service: ServiceInfo, content: bytes,
                    save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
@@ -1887,8 +2078,6 @@ class IYUUAutoSeed(_PluginBase):
         self.__dict__.setdefault("_site_down", set())
         self.__dict__.setdefault("_site_fail_streak", {})
         self.__dict__.setdefault("_site_cooldown", {})
-        self.__dict__.setdefault("_site_cooldown_waits", {})
-        self.__dict__.setdefault("_site_quota_until", {})
         self.__dict__.setdefault("_site_ok", set())
         self.__dict__.setdefault("_credential_sites", set())
         # 获取种子站点及下载地址模板
@@ -1896,7 +2085,7 @@ class IYUUAutoSeed(_PluginBase):
         if not site_url or not download_page:
             logger.warning(f"IYUU 未返回该站点的下载模板（sid={seed.get('sid')}），跳过：{seed.get('torrent_id')}")
             # IYUU 缺少站点模板属于站点层面问题，不判种子失效
-            self.skipped += 1
+            self.__skip("站点无下载模板")
             return False
         # 查询站点
         site_domain = StringUtils.get_url_domain(site_url)
@@ -1920,12 +2109,12 @@ class IYUUAutoSeed(_PluginBase):
             return False
         # 跨轮熔断区间内不再请求，区间结束当轮放行一次探测
         if self.__site_held(site_domain):
-            self.skipped += 1
+            self.__skip("站点熔断中")
             logger.debug(f"{site_info.get('name')} 仍在熔断窗口内，跳过剩余候选 ...")
             return False
         # 站点层面本轮已确认不可用：跳过剩余候选，不判种子失效
         if site_domain in self._site_down:
-            self.skipped += 1
+            self.__skip("站点不可用")
             logger.debug(f"{site_info.get('name')} 本轮已判定不可用，跳过剩余候选 ...")
             return False
         self.realtotal += 1
@@ -1937,31 +2126,20 @@ class IYUUAutoSeed(_PluginBase):
             self.exist += 1
             self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
             return False
-        # 站点流控：短窗口等过去继续，过长或本轮已等过则停站
-        if self.__site_quota_blocked(site_domain):
-            self.skipped += 1
-            logger.debug(f"{site_info.get('name')} 下载配额窗口未过，这个种子留到下一轮")
-            return False
-        if not self.__site_cooldown_wait(site_domain):
-            self.skipped += 1
-            logger.warning(f"{site_info.get('name')} 流控冷却窗口过长，这个种子留到下一轮")
+        # 站点流控：冷却中只跳过本轮，不原地等待，避免一站拖住整轮
+        if not self.__site_cooldown_ready(site_domain):
+            self.__skip("站点流控冷却")
+            logger.info(f"{site_info.get('name')} 站点流控冷却中，本轮跳过剩余候选")
             return False
         check, checkmsg = sites_helper.check(site_domain)
         if check:
-            logger.warn(checkmsg)
             self.__mark_rate_limited(site_domain, checkmsg or "")
-            if not self.__site_cooldown_wait(site_domain):
-                self.skipped += 1
-                logger.warning(f"{site_info.get('name')} 触发站点流控，窗口过长，这个种子留到下一轮")
-                return False
-            check, checkmsg = sites_helper.check(site_domain)
-            if check:
-                self.skipped += 1
-                logger.warning(f"{site_info.get('name')} 仍在站点流控窗口内，这个种子留到下一轮")
-                return False
+            self.__skip("站点流控触发")
+            logger.info(f"{site_info.get('name')} 触发站点流控，本轮跳过剩余候选")
+            return False
         # 单站本轮请求上限：只限速，不计失败，已在下载器中的种子不占额度
-        if self.__site_round_limited(site_domain):
-            self.skipped += 1
+        if self.__touch_site_round_limit(site_domain):
+            self.__skip("单站本轮限额")
             logger.debug(f"{site_info.get('name')} 本轮请求数已达上限，剩余候选留到下一轮 ...")
             return False
         # 下载种子
@@ -1969,18 +2147,28 @@ class IYUUAutoSeed(_PluginBase):
                                                           site=site_info,
                                                           base_url=download_page)
         if not torrent_url:
-            # 拿不到取种链接说明站点接口或凭据可能有问题，先累计，连续才停整站
-            self.skipped += 1
-            if self._enclosure_credential or self.__credential_error(self._enclosure_error or ""):
+            # 拿不到取种链接：凭据问题整站停手，其余交给统一判定，避免同一个种子每轮重打
+            reason = self._enclosure_error or "未获取到取种链接"
+            if self._enclosure_credential or self.__credential_error(reason):
                 # 缺模板、缺令牌、缺 apikey、401/403 这类错误重试无法自愈，本轮不再请求该站
+                self.__skip("凭据或取种链接")
                 self.__mark_site_down(site_domain, "credential")
                 self._credential_sites.add(site_info.get("name") or site_domain)
                 logger.error(f"{site_info.get('name')} 取种链接获取失败："
-                             f"{self._enclosure_error or '未返回原因'}（本轮跳过该站剩余候选）")
-            else:
-                self.__note_site_failure(site_domain)
-                logger.warning(f"{site_info.get('name')} 本轮取种链接获取失败"
-                               f"（{self._enclosure_error or '未返回原因'}）")
+                             f"{reason}（本轮跳过该站剩余候选）")
+                return False
+            self.__note_site_failure(site_domain)
+            if self.__site_healthy(site_info, site_domain) is not True:
+                # 站点连不上或测不出结果时整站本轮停手，这笔账不算在种子上
+                note = self.__dict__.get("_site_probe_note", {}).get(site_domain) or "无返回说明"
+                self.__mark_site_down(site_domain, "server")
+                self.__skip("站点不可用")
+                logger.warning(f"{site_info.get('name')} 取种链接获取失败且站点连接测试未通过"
+                               f"（{note}），本轮跳过该站剩余候选，不判失效")
+                return False
+            self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"), reason,
+                                         site_domain,
+                                         context=self.__failure_context(seed, download_page))
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
         candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
@@ -1991,6 +2179,7 @@ class IYUUAutoSeed(_PluginBase):
             logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
             return False
         content, error_msg, magnet_only = None, "", False
+        fallback, fallback_hash, fallback_url = None, "", ""
         for index, candidate_url in enumerate(candidate_urls):
             if index:
                 logger.info(f"{site_info.get('name')} 换下一条候选取种：{index + 1}/{len(candidate_urls)}")
@@ -2006,10 +2195,33 @@ class IYUUAutoSeed(_PluginBase):
             if not candidate:
                 error_msg = msg or error_msg
                 continue
-            if self.__torrent_info_hash(candidate) == target_hash:
+            candidate_hash = self.__torrent_info_hash(candidate)
+            if candidate_hash == target_hash:
                 content = candidate
                 break
+            # 站点种子与目标 hash 不同但内容可用：留给下载器自行校验与去重
+            if candidate_hash and not fallback:
+                fallback, fallback_hash, fallback_url = candidate, candidate_hash, candidate_url
             error_msg = "候选种子与目标 info_hash 不一致"
+        if not content and fallback:
+            # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
+            if self.__hash_in_downloader(service, fallback_hash):
+                logger.info(f"{site_info.get('name')} 站点种子 {fallback_hash} 已在下载器中，跳过重复添加 "
+                            f"{self.__failure_context(seed, fallback_url)}")
+                self.exist += 1
+                return False
+            logger.warning(f"{site_info.get('name')} 站点种子与目标 hash 不同，仍按站点种子添加 "
+                           f"[candidate={fallback_hash} "
+                           f"{self.__failure_context(seed, fallback_url)}]")
+            content = fallback
+        # 宿主报内容错误时自行复核一次：内容其实是种子就原样交给下载器，判删交给统一失败处置
+        if not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
+            probe_url = candidate_urls[-1] if candidate_urls else ""
+            raw = self.__refetch_torrent(probe_url, site_info, use_cookie)
+            if raw and not self.__looks_like_error_page(raw):
+                logger.warning(f"{site_info.get('name')} 宿主解析失败但内容可用，原样交给下载器 "
+                               f"{self.__failure_context(seed, probe_url)}")
+                content = raw
         if not content:
             reason = "只返回磁力链接，无法匹配文件清单" if magnet_only else (error_msg or "未返回原因")
             status = self.__torrent_status_code(reason)
@@ -2018,28 +2230,12 @@ class IYUUAutoSeed(_PluginBase):
             if not magnet_only and self.__probe_worthwhile(reason):
                 detail = self.__probe_failure_reason(candidate_urls[-1], site_info, use_cookie, reason)
             text = f"{reason} {detail}" if detail != reason else reason
-            if self._cf_challenge_reason in text:
-                # 人机校验挡的是整个站，不代表种子失效，本轮不再打扰该站
-                self.skipped += 1
-                self.__mark_site_down(site_domain, "block")
-                logger.warning(f"{site_info.get('name')} 被人机校验拦截，本轮跳过该站剩余候选")
-                return False
-            if status not in self._permanent_seed_error_codes and self.__quota_error(text):
-                # 配额窗口比流控长得多，必须先判：否则「每小时下载数」会被当成几十秒流控反复撞；
-                # 404/410 页面里出现「下载数」不算配额，那是资源缺失
-                self.skipped += 1
-                self.__mark_quota_exhausted(site_domain, text)
-                logger.warning(f"{site_info.get('name')} 下载配额已用完，窗口恢复后继续该站剩余候选")
-                return False
-            if any(marker in text for marker in self._rate_limit_markers):
-                # 站点流控是时间窗口：记冷却后这个留到下一轮，窗口过去就继续，不封整站
-                self.skipped += 1
-                self.__mark_rate_limited(site_domain, text)
-                logger.warning(f"{site_info.get('name')} 触发站点流控，"
-                               f"按站点给出的窗口冷却后继续该站剩余候选")
-                return False
+            # 先取站点连接测试结果：连不上则整站不判，可访问才按取种结果判删除种
+            self.__site_healthy(site_info, site_domain)
             self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"), reason,
-                                         site_domain, dead=magnet_only, detail=text)
+                                         site_domain, dead=magnet_only, detail=text,
+                                         context=self.__failure_context(
+                                             seed, candidate_urls[-1] if candidate_urls else ""))
             return False
         # 添加下载，辅种任务默认暂停
         logger.info(f"{site_info.get('name')} 开始添加下载任务，种子：{seed.get('torrent_id')} ...")
@@ -2052,7 +2248,9 @@ class IYUUAutoSeed(_PluginBase):
             # 下载失败
             if not added:
                 self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
-                                             f"{service.name} 拒绝添加任务", site_domain)
+                                             f"{service.name} 拒绝添加任务", site_domain,
+                                             context=self.__failure_context(seed),
+                                             site_based=False)
             else:
                 self.fail += 1
                 # 任务已进入下载器只是未取到标识，交给下一轮的存在性检查兜底，不写缓存
