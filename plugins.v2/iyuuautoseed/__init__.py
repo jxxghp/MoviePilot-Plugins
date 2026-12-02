@@ -43,7 +43,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.33"
+    plugin_version = "2.34"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1809,6 +1809,8 @@ class IYUUAutoSeed(_PluginBase):
                 torrent_hash = service.instance.get_torrent_id_by_tag(tags=tag)
             if not torrent_hash:
                 logger.error(f"{service.name} 下载任务已添加，但获取任务信息失败！")
+                # 任务已入库只是取不到标识，删全局定义同样会把标签从任务上摘掉，不能留着
+                self.__drop_temp_tag(service.instance, service.name, "", tag)
                 return None, True
             # 强制复用路径时分类未在添加时下发(ATM已关闭)，此处补设；
             # ATM 关闭下修改分类不会触发文件移动，save_path 保持不变
@@ -1843,12 +1845,22 @@ class IYUUAutoSeed(_PluginBase):
         drop = getattr(instance, "delete_torrents_tag", None)
         if drop:
             # 带任务标识失败时只删全局定义，避免随机串留在下载器标签栏
-            for kwargs in ({"ids": torrent_hash, "tag": tag}, {"ids": None, "tag": tag}):
+            attempts = ([{"ids": torrent_hash, "tag": tag}, {"ids": None, "tag": tag}]
+                        if torrent_hash else [{"ids": None, "tag": tag}])
+            for index, kwargs in enumerate(attempts):
                 try:
-                    if drop(**kwargs):
-                        return
+                    if not drop(**kwargs):
+                        continue
                 except Exception as err:
                     logger.debug(f"{name} 摘除临时标签失败：{err}")
+                    continue
+                if index == 0 and torrent_hash:
+                    # 宿主删定义的结果不参与返回值，补删一次确保定义落地删除
+                    try:
+                        drop(ids=None, tag=tag)
+                    except Exception as err:
+                        logger.debug(f"{name} 补删临时标签定义失败：{err}")
+                return
             logger.warning(f"{name} 临时标签 {tag} 未能确认删除")
             return
         remove = getattr(instance, "remove_torrents_tag", None)
