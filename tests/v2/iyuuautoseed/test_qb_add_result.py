@@ -151,7 +151,7 @@ def test_qb_added_but_id_unknown_reports_added(reseed):
 
 
 def test_random_tag_is_removed_after_add(reseed):
-    """定位用的随机标签在拿到任务标识后摘除，避免在下载器标签栏累积。"""
+    """定位用的随机标签在拿到任务标识后摘除，并补删全局定义，避免标签栏残留孤立随机标签。"""
     getattr(reseed.plugin, DOWNLOAD)(
         service=reseed.service, content=b"torrent", save_path="/data",
         save_category=None, site_name="M-Team"
@@ -160,21 +160,21 @@ def test_random_tag_is_removed_after_add(reseed):
     tags = reseed.service.instance.add_torrent.call_args.kwargs["tag"]
     random_tag = [tag for tag in tags if tag != "辅种"]
     assert len(random_tag) == 1
-    reseed.service.instance.delete_torrents_tag.assert_called_once_with(
-        ids="added-hash", tag=random_tag[0]
-    )
+    calls = reseed.service.instance.delete_torrents_tag.call_args_list
+    assert [call.kwargs["ids"] for call in calls] == ["added-hash", None]
+    assert all(call.kwargs["tag"] == random_tag[0] for call in calls)
 
 
 def test_random_tag_is_removed_when_resolved_by_tag(reseed):
-    """回退标签轮询拿到标识时同样摘除随机标签。"""
+    """回退标签轮询拿到标识时同样摘除随机标签并补删全局定义。"""
     reseed.service.instance.add_torrent.return_value = (True, [])
 
     assert getattr(reseed.plugin, DOWNLOAD)(
         service=reseed.service, content=b"torrent", save_path="/data",
         save_category=None, site_name="M-Team"
     ) == ("tag-hash", True)
-    reseed.service.instance.delete_torrents_tag.assert_called_once()
-    assert reseed.service.instance.delete_torrents_tag.call_args.kwargs["ids"] == "tag-hash"
+    calls = reseed.service.instance.delete_torrents_tag.call_args_list
+    assert [call.kwargs["ids"] for call in calls] == ["tag-hash", None]
 
 
 def test_random_tag_is_kept_when_id_unknown(reseed):
@@ -270,6 +270,17 @@ def test_tag_cleanup_falls_back_after_exception(reseed):
 def test_tag_cleanup_gives_up_after_two_failures(reseed):
     """两次都失败时保持辅种结果不变，仅记一条警告。"""
     reseed.service.instance.delete_torrents_tag.return_value = False
+
+    assert getattr(reseed.plugin, DOWNLOAD)(
+        service=reseed.service, content=b"torrent", save_path="/data",
+        save_category=None, site_name="M-Team"
+    ) == ("added-hash", True)
+    assert reseed.service.instance.delete_torrents_tag.call_count == 2
+
+
+def test_temp_tag_definition_redrop_failure_is_ignored(reseed):
+    """补删全局定义抛异常时不影响辅种结果，也不重复补删。"""
+    reseed.service.instance.delete_torrents_tag.side_effect = [True, RuntimeError("boom")]
 
     assert getattr(reseed.plugin, DOWNLOAD)(
         service=reseed.service, content=b"torrent", save_path="/data",

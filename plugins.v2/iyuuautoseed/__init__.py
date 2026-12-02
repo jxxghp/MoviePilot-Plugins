@@ -43,7 +43,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.33"
+    plugin_version = "2.34"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1843,12 +1843,21 @@ class IYUUAutoSeed(_PluginBase):
         drop = getattr(instance, "delete_torrents_tag", None)
         if drop:
             # 带任务标识失败时只删全局定义，避免随机串留在下载器标签栏
-            for kwargs in ({"ids": torrent_hash, "tag": tag}, {"ids": None, "tag": tag}):
+            for index, kwargs in enumerate(({"ids": torrent_hash, "tag": tag},
+                                            {"ids": None, "tag": tag})):
                 try:
-                    if drop(**kwargs):
-                        return
+                    if not drop(**kwargs):
+                        continue
                 except Exception as err:
                     logger.debug(f"{name} 摘除临时标签失败：{err}")
+                    continue
+                if index == 0:
+                    # 宿主的删全局定义不影响返回值，qB 落库晚于删除时那次会静默落空，补删一次
+                    try:
+                        drop(ids=None, tag=tag)
+                    except Exception as err:
+                        logger.debug(f"{name} 补删临时标签定义失败：{err}")
+                return
             logger.warning(f"{name} 临时标签 {tag} 未能确认删除")
             return
         remove = getattr(instance, "remove_torrents_tag", None)
