@@ -870,8 +870,7 @@ media_source + media_id
 不能强制转换成内置类型枚举。旧插件按类型调用时只匹配配置中的首实例；完成会话、缓存、
 文件身份和事件处理的实例隔离后，才在插件类声明 `supports_storage_instances = True`。
 
-具体合同与迁移步骤见 [存储多实例开发](./storage-instances.md)，已知公开仓库的固定版本
-兼容分析见 [2026-12-02 扫描报告](./storage-instance-audit-20261202.md)。
+具体合同与迁移步骤见 [存储多实例开发](./storage-instances.md)。
 
 ## 11. 调试和测试
 
