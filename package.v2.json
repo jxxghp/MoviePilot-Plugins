@@ -820,6 +820,7 @@
     "icon": "MeoW_A.png",
     "author": "Licardo",
     "level": 2,
+    "v3": false,
     "history": {
       "v1.0.0": "首个版本，新增MeoW消息通知",
       "v1.0.1": "优化代码，修复运行一次按钮没办法自动关闭的问题"
