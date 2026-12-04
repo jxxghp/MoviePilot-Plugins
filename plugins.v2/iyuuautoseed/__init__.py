@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from threading import Event
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
 import pytz
@@ -250,6 +250,7 @@ class IYUUAutoSeed(_PluginBase):
         self._auto_rechecked = set()
         self._iyuu_aborted = False
         self._abort_reason = None
+        self._iyuu_soft_fails = 0
         self._site_user_ids = {}
         self._hash_names = {}
         self._api_bases = {}
@@ -1527,6 +1528,8 @@ class IYUUAutoSeed(_PluginBase):
         self._error_caches = {}
         self._iyuu_aborted = False
         self._abort_reason = None
+        # 可恢复失败容忍次数每轮清零，避免跨轮累积到直接中止
+        self._iyuu_soft_fails = 0
         self._skip_reasons = {}
         self._site_round_counts = {}
         self._site_cooldown = {}
@@ -1793,6 +1796,29 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
             self._recheck_torrents[downloader] = []
 
+    def __iyuu_recoverable(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
+        """
+        判断 IYUU 接口失败是否属于可恢复抖动
+
+        时间戳过期（400）与读超时只跳过当前批次；同一轮累计两次仍失败则放弃容忍，
+        避免接口整体不可用时每批都白等一个超时窗口。
+
+        :param code: 接口返回的业务码或 HTTP 状态码
+        :param msg: 接口返回的错误信息
+        :return: True 表示本批跳过、本轮继续；False 交给调用方中止整轮
+        """
+        text = str(msg or "")
+        recoverable = (code == 400 and "时间戳" in text) \
+            or (code is None and "未获取到返回信息" in text)
+        if not recoverable:
+            return False
+        fails = int(getattr(self, "_iyuu_soft_fails", 0)) + 1
+        self._iyuu_soft_fails = fails
+        if fails > 2:
+            return False
+        logger.warning(f"IYUU 接口临时失败（本轮第 {fails} 次），本批跳过，下一批继续：{text}")
+        return True
+
     def __seed_torrents(self, hash_strs: list, service: ServiceInfo, completed_hashes_downloader: set[str]):
         """
         执行一批种子的辅种，排除当前下载器全部已完成种子。
@@ -1835,6 +1861,9 @@ class IYUUAutoSeed(_PluginBase):
                 logger.error(f"IYUU 未返回可辅种数据或无权限，本轮中止（官方语义视为错误）：{msg}")
                 self._iyuu_aborted = True
                 self._abort_reason = "empty"
+            elif self.__iyuu_recoverable(code, msg):
+                # 时间戳过期与读超时属于可恢复抖动：跳过本批，下一批继续
+                pass
             else:
                 logger.error(f"IYUU 接口异常，本轮辅种中止，下一轮重试：{msg}")
                 self._iyuu_aborted = True
@@ -2742,18 +2771,23 @@ class IYUUAutoSeed(_PluginBase):
             "name": str(meta.get("nickname") or "").strip().lower(),
             "compact": self.__compact(slug),
         }
-        for key, getter in (
-                (keys["domain"], lambda site: self.__domain_body(site.get("domain"))),
-                (keys["slug"], lambda site: self.__domain_body(site.get("domain"))),
-                (keys["name"], lambda site: str(site.get("name") or "").strip().lower()),
+        for level, key, getter in (
+                ("domain", keys["domain"], lambda site: self.__domain_body(site.get("domain"))),
+                ("slug", keys["slug"], lambda site: self.__domain_body(site.get("domain"))),
+                ("name", keys["name"], lambda site: str(site.get("name") or "").strip().lower()),
                 # 站点名常写成 M-Team 这类，去掉分隔符后与 IYUU 标识比对
-                (keys["compact"], lambda site: self.__compact(site.get("name"))),
+                ("compact", keys["compact"], lambda site: self.__compact(site.get("name"))),
         ):
             if not key:
                 continue
             matched = [site for site in indexers if getter(site) == key]
             if len(matched) == 1:
-                logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {matched[0].get('domain')}")
+                site = matched[0]
+                if level == "name" and self.__domain_body(base_url) != self.__domain_body(site.get("domain")):
+                    # 同名不同域名可能是换域名，也可能是同名站点，留痕便于核对
+                    logger.debug(f"辅种站点按名称匹配到不同域名：{meta.get('nickname')} {base_url}"
+                                 f" -> {site.get('domain')}")
+                logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {site.get('domain')}")
                 return matched[0]
         return None
 
@@ -2796,12 +2830,14 @@ class IYUUAutoSeed(_PluginBase):
     @staticmethod
     def __compact(text: Optional[str]) -> str:
         """
-        去掉分隔符并小写，用于站点名与 IYUU 站点标识的宽松比对
+        压缩空白与分隔符并小写，用于站点名与 IYUU 站点标识的宽松比对
+
+        保留中文等非 ASCII 字符：「PT时间」压缩后是 "pt时间"，不会被削成 "pt" 误配到别的站。
 
         :param text: 站点名或站点标识
         :return: 归一化后的文本
         """
-        return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+        return re.sub(r"[\s\-_.·]+", "", (text or "").lower())
 
     def __get_rss_key(self, site: dict) -> Optional[str]:
         """

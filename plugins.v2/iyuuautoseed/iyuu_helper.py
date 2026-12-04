@@ -52,9 +52,12 @@ class IyuuHelper(object):
         向 IYUU API 发送请求，并把无效 JSON 降级为可读的错误信息。
         第三项为 HTTP 状态码或业务 code，供调用方区分凭证失效与临时故障。
         """
-        ret = None
         # 只补打一次；站点哈希这类轻量请求可关闭重试，避免拉长本轮最坏耗时
-        for attempt in range(2 if retry else 1):
+        attempts = 2 if retry else 1
+        for attempt in range(attempts):
+            # 每次发送前重取时间戳，超时重发时不会带着上一个窗口的旧值去撞 400
+            if isinstance(params, dict) and "timestamp" in params:
+                params["timestamp"] = int(time.time())
             if method == "post":
                 ret = RequestUtils(
                     accept_type="application/json",
@@ -67,11 +70,15 @@ class IyuuHelper(object):
                     headers={'token': self._token},
                     timeout=self._iyuu_timeout
                 ).get_res(f'{self._api_base + url}', params=params)
-            if ret is not None or attempt:
-                break
-            # 只有完全没拿到响应（超时、连接失败）才补打一次；带状态码的响应不是 None，不重试
-            time.sleep(self._iyuu_retry_backoff)
-        if ret:
+            if ret is None:
+                # 只有完全没拿到响应（超时、连接失败）才补打一次
+                if attempt + 1 < attempts:
+                    time.sleep(self._iyuu_retry_backoff)
+                    continue
+                return None, "请求IYUU失败，未获取到返回信息", None
+            if not ret:
+                # 非 2xx 响应不解析业务体，直接报状态码
+                return None, f"请求IYUU失败，状态码：{ret.status_code}，错误原因：{ret.reason}", ret.status_code
             try:
                 result = ret.json()
             except ValueError as err:
@@ -83,18 +90,18 @@ class IyuuHelper(object):
             if result.get('code') == 0:
                 # 0 表示接口正常，data 为空时由调用方按“确实没有可辅种”处理
                 return result.get('data'), "", 0
-            else:
-                code = result.get("code")
-                try:
-                    code = int(code)
-                except (TypeError, ValueError):
-                    # 无法识别的业务码按未知错误处理，避免被当成“没有可辅种”
-                    code = ret.status_code if ret.status_code >= 400 else -1
-                return None, f'请求IYUU失败，状态码：{code}，返回信息：{result.get("msg")}', code
-        elif ret is not None:
-            return None, f"请求IYUU失败，状态码：{ret.status_code}，错误原因：{ret.reason}", ret.status_code
-        else:
-            return None, "请求IYUU失败，未获取到返回信息", None
+            code = result.get("code")
+            try:
+                code = int(code)
+            except (TypeError, ValueError):
+                # 无法识别的业务码按未知错误处理，避免被当成“没有可辅种”
+                code = ret.status_code if ret.status_code >= 400 else -1
+            if code == 400 and "时间戳" in str(result.get("msg") or "") and attempt + 1 < attempts:
+                # 时间戳过期说明请求被服务端判定过期，换新时间戳再打一次
+                logger.warning("IYUU 时间戳已过期，按新时间戳重试一次")
+                continue
+            return None, f'请求IYUU失败，状态码：{code}，返回信息：{result.get("msg")}', code
+        return None, "请求IYUU失败，未获取到返回信息", None
 
     def __get_site(self, sid) -> Optional[dict]:
         """

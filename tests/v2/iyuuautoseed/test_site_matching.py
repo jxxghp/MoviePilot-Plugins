@@ -739,3 +739,62 @@ def test_dead_samples_keep_first_three(reseed):
 
     assert len(plugin._dead_samples) == 3
     assert plugin._dead_samples[0].endswith("原因 0")
+
+
+def test_compact_keeps_chinese_characters():
+    """压缩分隔符时保留中文：「PT时间」不能变成 "pt" 去和 IYUU 的 pt 站点撞车。"""
+    compact = IYUUAutoSeed._IYUUAutoSeed__compact
+
+    assert compact("PT时间") == "pt时间"
+    assert compact("M-Team") == "mteam"
+    assert compact("  HDSky ") == "hdsky"
+    assert compact("pt") == "pt"
+
+
+def test_chinese_site_name_does_not_match_short_slug(reseed):
+    """IYUU 站点标识是 pt 时，中文站名去掉中文后的字母不能当成命中依据。"""
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [
+        {"id": 6, "name": "PT时间", "domain": "pttime.org", "url": "https://www.pttime.org/"},
+        {"id": 7, "name": "躺平PT", "domain": "tangpt.top", "url": "https://www.tangpt.top/"},
+    ]
+
+    assert _download(reseed, "pt.sjtu.edu.cn", "download.php?id={id}",
+                     nickname="葡萄", site="pt") is False
+
+    reseed.sites.check.assert_not_called()
+    reseed.torrent.download_torrent.assert_not_called()
+
+
+def test_name_match_across_domains_logs_debug(reseed, monkeypatch):
+    """按名称命中的站点域名与 IYUU 记录不同（换域名/备用域名）时留一条 debug。"""
+
+    class _Recorder:
+        def __init__(self):
+            self.debugs = []
+
+        def debug(self, message, *args, **kwargs):
+            self.debugs.append(str(message))
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    reseed.sites.get_indexer.side_effect = {}.get
+    reseed.sites.get_indexers.return_value = [
+        {"id": 6, "name": "蝴蝶", "domain": "hamsters.space", "url": "https://hamsters.space/",
+         "cookie": "test-cookie", "ua": "test-ua"},
+    ]
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "hudbt.hust.edu.cn", "download.php?id={id}",
+                     nickname="蝴蝶", site="hudbt") is True
+
+    assert any("按名称匹配到不同域名" in message for message in recorder.debugs)

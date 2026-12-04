@@ -365,3 +365,77 @@ def test_api_candidates_keep_dedup_for_plain_domains():
 
     assert candidates[0] == "https://hdchina.org"
     assert candidates[-1] == "https://api.hdchina.org"
+
+
+def test_retry_resends_with_fresh_timestamp():
+    """读超时重发要重取时间戳，不能把上一个窗口的旧值再发一遍。"""
+    seen = []
+
+    def _post(url, **kwargs):
+        seen.append(dict(kwargs.get("json") or {}))
+        if len(seen) == 1:
+            return None
+        return _Response({"code": 0, "data": {"hash-b": {"torrent": []}}})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+    ticks = iter([1000.0, 1001.0, 1002.0])
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.sleep"), \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.time", side_effect=lambda: next(ticks)):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert result == {"hash-b": {"torrent": []}}
+    assert code == 0
+    # 构造参数用 1000，两次发送分别刷新成 1001 与 1002
+    assert [item["timestamp"] for item in seen] == [1001, 1002]
+
+
+def test_stale_timestamp_response_retries_with_new_timestamp():
+    """服务端回「时间戳已过期」时换新时间戳重打一次，而不是直接判失败。"""
+    seen = []
+
+    def _post(url, **kwargs):
+        seen.append(dict(kwargs.get("json") or {}))
+        if len(seen) == 1:
+            return _Response({"code": 400, "msg": "时间戳已过期"})
+        return _Response({"code": 0, "data": {"hash-b": {"torrent": []}}})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+    ticks = iter([2000.0, 2001.0, 2002.0])
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.time", side_effect=lambda: next(ticks)):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert code == 0 and result == {"hash-b": {"torrent": []}}
+    assert len(seen) == 2
+    assert seen[0]["timestamp"] != seen[1]["timestamp"]
+
+
+def test_stale_timestamp_gives_up_after_one_retry():
+    """重试一次仍判过期就返回错误，不无限重试。"""
+    calls = []
+
+    def _post(url, **kwargs):
+        calls.append(dict(kwargs.get("json") or {}))
+        return _Response({"code": 400, "msg": "时间戳已过期"})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils:
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert result is None
+    assert code == 400
+    assert "时间戳已过期" in message
+    assert len(calls) == 2

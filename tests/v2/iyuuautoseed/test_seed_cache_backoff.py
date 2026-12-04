@@ -603,6 +603,7 @@ def test_info_hash_ignores_lookalike_keys():
     (None, "网络错误", True, "api"),
     (-1, "未知业务码", True, "api"),                # 未知码按接口失败处理，不静默跳过
     (404, "未查询到可辅种数据", True, "empty"),     # 官方 SDK 只认 code==0，业务 404 同样是错误
+    (400, "请求IYUU失败，状态码：400，返回信息：时间戳已过期", False, None),  # 可恢复抖动只跳本批
 ])
 def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
     """code==0 不算故障；鉴权、限流、5xx 与业务 404 都要中止本轮。"""
@@ -620,6 +621,33 @@ def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
         completed_hashes_downloader=set())
     assert plugin._iyuu_aborted is aborted
     assert plugin._abort_reason == reason
+
+
+def test_repeated_soft_failures_eventually_abort_round():
+    """可恢复失败本轮最多容忍两次，第三次仍失败则按接口异常中止整轮。"""
+    plugin = _plugin()
+    plugin._token = "token"
+    plugin._auto_downloader = None
+    plugin._iyuu_aborted = False
+    plugin._abort_reason = None
+    plugin._error_caches = {}
+    plugin._iyuu_soft_fails = 0
+    plugin.iyuu_helper = SimpleNamespace(
+        get_seed_info=lambda hashs: (None, "请求IYUU失败，状态码：400，返回信息：时间戳已过期", 400))
+
+    def _run():
+        plugin._IYUUAutoSeed__seed_torrents(
+            hash_strs=[{"hash": HASH, "save_path": "/data", "category": None}],
+            service=SimpleNamespace(name="QB"),
+            completed_hashes_downloader=set())
+
+    _run()
+    _run()
+    assert plugin._iyuu_aborted is False
+
+    _run()
+    assert plugin._iyuu_aborted is True
+    assert plugin._abort_reason == "api"
 
 
 def test_missing_token_is_reported_as_auth_reason():
