@@ -28,6 +28,15 @@ class _Response:
         return self._payload
 
 
+class _NonOkResponse(_Response):
+    """模拟 requests.Response 的布尔语义：非 2xx 响应为假值。"""
+
+    reason = "Bad Request"
+
+    def __bool__(self):
+        return False
+
+
 def _helper(**overrides) -> IyuuHelper:
     """构造一个已带站点清单的 helper，避免用例重复铺缓存。"""
     helper = IyuuHelper("test-token")
@@ -439,3 +448,29 @@ def test_stale_timestamp_gives_up_after_one_retry():
     assert code == 400
     assert "时间戳已过期" in message
     assert len(calls) == 2
+
+
+def test_http_400_stale_timestamp_retries_with_new_timestamp():
+    """服务端改用 HTTP 400 回时间戳过期时同样换新时间戳重试一次。"""
+    seen = []
+
+    def _post(url, **kwargs):
+        seen.append(dict(kwargs.get("json") or {}))
+        if len(seen) == 1:
+            return _NonOkResponse({"code": 400, "msg": "时间戳已过期"},
+                                  text='{"code":400,"msg":"时间戳已过期"}', status_code=400)
+        return _Response({"code": 0, "data": {"hash-b": {"torrent": []}}})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+    ticks = iter([3000.0, 3001.0, 3002.0])
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.time", side_effect=lambda: next(ticks)):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert code == 0 and result == {"hash-b": {"torrent": []}}
+    assert len(seen) == 2
+    assert seen[0]["timestamp"] != seen[1]["timestamp"]

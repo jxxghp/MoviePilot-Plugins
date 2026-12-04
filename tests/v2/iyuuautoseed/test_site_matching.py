@@ -797,4 +797,6 @@ def test_name_match_across_domains_logs_debug(reseed, monkeypatch):
     assert _download(reseed, "hudbt.hust.edu.cn", "download.php?id={id}",
                      nickname="蝴蝶", site="hudbt") is True
 
-    assert any("按名称匹配到不同域名" in message for message in recorder.debugs)
+    matched_logs = [message for message in recorder.debugs if "辅种站点匹配" in message]
+    assert len(matched_logs) == 1
+    assert "按名称匹配到不同域名" in matched_logs[0]

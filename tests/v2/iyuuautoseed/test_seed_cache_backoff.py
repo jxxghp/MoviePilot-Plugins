@@ -624,7 +624,7 @@ def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
 
 
 def test_repeated_soft_failures_eventually_abort_round():
-    """可恢复失败本轮最多容忍两次，第三次仍失败则按接口异常中止整轮。"""
+    """可恢复失败本轮最多容忍两次，第三次仍失败则中止整轮，并单独归因 soft。"""
     plugin = _plugin()
     plugin._token = "token"
     plugin._auto_downloader = None
@@ -647,7 +647,26 @@ def test_repeated_soft_failures_eventually_abort_round():
 
     _run()
     assert plugin._iyuu_aborted is True
-    assert plugin._abort_reason == "api"
+    assert plugin._abort_reason == "soft"
+
+
+def test_tolerated_soft_failures_still_notify():
+    """抖动被容忍且整轮没有任何结果时也要发通知，避免整轮静默看起来像没运行。"""
+    plugin = _plugin()
+    plugin._notify = True
+    plugin._iyuu_aborted = False
+    plugin.success = plugin.fail = plugin.dead = plugin.cached = 0
+    plugin.total = plugin.realtotal = plugin.exist = plugin.skipped = 0
+    plugin._precheck_down = set()
+    plugin._credential_sites = set()
+    plugin._site_fail_counts = {}
+    plugin._failure_reasons = {}
+    plugin._iyuu_soft_fails = 1
+
+    result = plugin._IYUUAutoSeed__build_result_message()
+
+    assert result
+    assert "抖动 1 次" in result[1]
 
 
 def test_missing_token_is_reported_as_auth_reason():

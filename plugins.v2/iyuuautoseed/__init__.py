@@ -1677,7 +1677,8 @@ class IYUUAutoSeed(_PluginBase):
         if not self._notify:
             return None
         # 全站预检未通过时没有任何取种结果，仍要发一条，否则整轮静默看起来像没运行
-        if not (self.success or self.fail or self._iyuu_aborted or self._precheck_down):
+        if not (self.success or self.fail or self._iyuu_aborted or self._precheck_down
+                or getattr(self, "_iyuu_soft_fails", 0)):
             return None
         title = "【IYUU自动辅种任务中止】" if self._iyuu_aborted else "【IYUU自动辅种任务完成】"
         text = (f"服务器返回可辅种总数：{self.total}\n"
@@ -1703,8 +1704,12 @@ class IYUUAutoSeed(_PluginBase):
                          "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
                 "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
                 "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
+                "soft": "本轮因 IYUU 接口连续抖动超过容忍次数（2 次）中止，下一轮会重试",
             }
             text += "\n" + reasons.get(self._abort_reason, reasons["api"])
+        elif getattr(self, "_iyuu_soft_fails", 0):
+            # 抖动被容忍时整轮可能一个结果都没有，补一行说明，避免看起来像没运行
+            text += f"\nIYUU 接口抖动 {self._iyuu_soft_fails} 次，已跳过对应批次，本轮其余批次继续"
         if self._site_fail_counts:
             items = sorted(self._site_fail_counts.items(), key=lambda item: -item[1])
             text += "\n失败站点分布：" + "、".join(f"{name} {count}" for name, count in items)
@@ -1867,7 +1872,8 @@ class IYUUAutoSeed(_PluginBase):
             else:
                 logger.error(f"IYUU 接口异常，本轮辅种中止，下一轮重试：{msg}")
                 self._iyuu_aborted = True
-                self._abort_reason = "api"
+                # 抖动累计超限与真正的接口异常分开归因，通知里能看出是抖动还是故障
+                self._abort_reason = "soft" if getattr(self, "_iyuu_soft_fails", 0) else "api"
             return
         else:
             logger.info(f"IYUU 返回可辅种数：{len(seed_list)}")
@@ -2783,11 +2789,11 @@ class IYUUAutoSeed(_PluginBase):
             matched = [site for site in indexers if getter(site) == key]
             if len(matched) == 1:
                 site = matched[0]
-                if level == "name" and self.__domain_body(base_url) != self.__domain_body(site.get("domain")):
-                    # 同名不同域名可能是换域名，也可能是同名站点，留痕便于核对
-                    logger.debug(f"辅种站点按名称匹配到不同域名：{meta.get('nickname')} {base_url}"
-                                 f" -> {site.get('domain')}")
-                logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {site.get('domain')}")
+                # 同名不同域名可能是换域名，也可能是同名站点，留痕便于核对
+                across_domains = level == "name" and \
+                    self.__domain_body(base_url) != self.__domain_body(site.get("domain"))
+                logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {site.get('domain')}"
+                             + ("（按名称匹配到不同域名）" if across_domains else ""))
                 return matched[0]
         return None
 

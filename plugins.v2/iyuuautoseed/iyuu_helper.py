@@ -77,7 +77,19 @@ class IyuuHelper(object):
                     continue
                 return None, "请求IYUU失败，未获取到返回信息", None
             if not ret:
-                # 非 2xx 响应不解析业务体，直接报状态码
+                # 服务端偶尔用 HTTP 400 直接回时间戳过期：解析一次正文并按新时间戳重试，
+                # 否则重试与容忍链会一起失效
+                if ret.status_code == 400 and attempt + 1 < attempts:
+                    try:
+                        payload = ret.json()
+                    except ValueError:
+                        payload = None
+                    detail = (payload.get("msg") if isinstance(payload, dict) else None) \
+                        or (getattr(ret, "text", "") or "")[:200]
+                    if "时间戳" in str(detail):
+                        logger.warning("IYUU 时间戳已过期（HTTP 400），按新时间戳重试一次")
+                        continue
+                # 其余非 2xx 响应不解析业务体，直接报状态码
                 return None, f"请求IYUU失败，状态码：{ret.status_code}，错误原因：{ret.reason}", ret.status_code
             try:
                 result = ret.json()
