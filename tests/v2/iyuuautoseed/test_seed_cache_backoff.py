@@ -1,10 +1,12 @@
 """IYUUAutoSeed V2 辅种缓存与失败判定测试。
 
-缓存结构为 ``hash -> {"expire": 过期时间戳, "tries": 已重试次数}``：``expire`` 为 0 表示不再
-重试，非 0 到期后放行；旧版 ``list`` 与 ``hash -> 时间戳`` 结构不再兼容，读入时丢弃条目。
-判定顺序：不解读站点文案，404/410 与其它未知原因统一按 3 天一次退避、满 5 次判失效；
-5xx、超时、限流与下载器问题只在本轮跳过，不写跨轮失效缓存。
-站点层另有每轮请求上限、连续失败上限、跨轮熔断与流控/配额窗口，都不写种子缓存。
+缓存结构为 ``hash -> {"expire": 到期时间戳, "tries": 已重试次数, "max": 次数上限,
+"last": 上次尝试时间}``；``expire`` 与 ``max`` 同为 0 表示不再请求，次数退避写入的条目
+``expire`` 恒为 0；旧版 ``list``、``hash -> 时间戳`` 与缺 ``max`` 的结构读入时按退避从零计数。
+判定顺序：不解读站点文案，404/410 与其它未知原因按次数退避，两次之间至少 6 小时、满 3 次
+判失效；5xx、429、401/403、限流文案与传输层失败只在本轮跳过，不写跨轮失效缓存。
+站点连接测试未通过时整站本轮停手，失败不记到种子上；站点层另有每轮请求上限、连续失败
+上限与跨轮熔断，都不写种子缓存。
 失败原因取站点响应原话，仅用于展示；同站其它种子成功不作为判失效的证据。
 """
 
@@ -25,9 +27,9 @@ def _plugin():
     return IYUUAutoSeed()
 
 
-def _entry(expire, tries=0):
+def _entry(expire, tries=0, maxr=3, last=0.0):
     """按新结构构造一条缓存。"""
-    return {"expire": expire, "tries": tries}
+    return {"expire": expire, "tries": tries, "max": maxr, "last": last}
 
 
 def _load(raw):
@@ -51,7 +53,9 @@ def test_legacy_timestamp_cache_is_discarded():
 def test_new_dict_cache_roundtrip():
     """新结构回读后保留过期时间与重试次数。"""
     expire = time.time() + 60
-    assert _load({HASH: {"expire": expire, "tries": 3}}) == {HASH: {"expire": expire, "tries": 3}}
+    raw = {HASH: {"expire": expire, "tries": 3, "max": 3, "last": 123.0}}
+
+    assert _load(raw) == raw
 
 
 def test_unparsable_entry_is_dropped():
@@ -63,7 +67,7 @@ def test_unparsable_entry_is_dropped():
     })
     assert HASH not in cache
     assert "b" * 40 not in cache
-    assert cache["c" * 40] == _entry(0.0, 0)
+    assert cache["c" * 40] == _entry(0.0, 0, 0)
 
 
 def test_expired_entry_is_released():
@@ -80,9 +84,9 @@ def test_permanent_entry_never_expires():
 
 def test_permanent_entry_loads_back_as_permanent():
     """写盘再读回的永久条目仍然不再重试。"""
-    cache = _load({HASH: _entry(0, 2)})
+    cache = _load({HASH: _entry(0, 0, 0)})
 
-    assert cache[HASH] == _entry(0.0, 2)
+    assert cache[HASH] == _entry(0.0, 0, 0)
     assert _hit(cache, HASH) is True
 
 
@@ -95,30 +99,32 @@ def test_trim_keeps_expired_entry_for_retry_count():
     assert "b" * 40 in cache
 
 
-def test_trim_prefers_earliest_expiring():
-    """超上限时先淘汰最早过期的暂态条目，永久条目保留。"""
+def test_trim_prefers_earliest_attempt():
+    """超上限时先淘汰最早尝试过的退避条目，永久条目不参与。"""
     plugin = _plugin()
     plugin._seed_cache_max_items = 2
-    cache = {"a" * 40: _entry(time.time() + 999),
-             "b" * 40: _entry(time.time() + 111),
-             "c" * 40: _entry(0)}
+    cache = {"a" * 40: _entry(0.0, 1, 3, 300.0),
+             "b" * 40: _entry(0.0, 1, 3, 100.0),
+             "c" * 40: _entry(0.0, 0, 0)}
     plugin._IYUUAutoSeed__trim_seed_cache(cache)
     assert "b" * 40 not in cache
     assert "c" * 40 in cache
 
 
 def _seed_plugin():
-    """构造带独立缓存与计数的插件实例。"""
+    """构造带独立缓存与计数的插件实例，站点连接测试默认通过。"""
     plugin = _plugin()
     plugin._error_caches = {}
     plugin._permanent_error_caches = {}
+    plugin._success_caches = {}
     plugin._failure_reasons = {}
     plugin._site_fail_counts = {}
     plugin._site_round_counts = {}
     plugin._site_cooldown = {}
-    plugin._site_cooldown_waits = {}
-    plugin._site_quota_until = {}
+    plugin._site_healthy = {"cat.example": True}
+    plugin._site_probe_note = {}
     plugin._site_down = set()
+    plugin._site_down_reason = {}
     plugin._site_ok = set()
     plugin._site_fail_streak = {}
     plugin._credential_sites = set()
@@ -146,7 +152,8 @@ def test_gone_wording_takes_backoff_instead_of_dead():
 
     assert HASH not in plugin._error_caches
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
-    assert plugin._permanent_error_caches[HASH]["expire"] > time.time() + 2 * 86400
+    assert plugin._permanent_error_caches[HASH]["expire"] == 0.0
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0 and plugin.cached == 1
 
 
@@ -170,17 +177,15 @@ def test_transient_failure_never_marks_seed_dead(reason):
     assert plugin.dead == 0 and plugin.cached == 1
 
 
-def test_content_error_hints_credentials_without_settling():
-    """种子被换成错误页时提示检查凭据，但只在本轮跳过、不判失效。"""
+def test_content_error_backs_off_as_unknown_reason():
+    """种子被换成错误页时不解读文案，按未知原因进入次数退避。"""
     plugin = _seed_plugin()
-    plugin._site_down = set()
-    plugin._site_fail_streak = {}
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "种子数据有误，请确认链接是否正确", "cat.example")
 
-    assert HASH in plugin._error_caches
-    assert plugin._site_fail_streak["cat.example"] == 1
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
+    assert plugin._site_fail_streak == {}
     assert plugin.dead == 0 and plugin.cached == 1
 
 
@@ -192,40 +197,38 @@ def test_probed_quota_wording_does_not_override_404():
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example",
         detail="下载种子出错，状态码：404 HTTP 200 text/html「本站下载数已达上限」")
 
-    assert plugin._site_quota_until == {}
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
     assert plugin.dead == 0
 
 
-def test_quota_wording_in_host_reason_still_wins():
-    """宿主原话就是配额时照旧记窗口，护栏只约束探测页文案。"""
+def test_quota_wording_without_status_backs_off_once():
+    """配额文案没有状态码时同样只按次数退避，不写站点窗口。"""
     plugin = _seed_plugin()
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "本站每小时下载数已达上限", "cat.example")
 
-    assert plugin._site_quota_until["cat.example"] > time.time()
-    assert plugin._permanent_error_caches == {}
-    assert plugin.dead == 0
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
+    assert plugin.dead == 0 and plugin.cached == 1
 
 
 def test_missing_seed_backs_off_until_limit_then_dead():
     """404 每次三天、满 5 次转失效，期间条目带未来过期时间而不是永久。"""
     plugin = _seed_plugin()
 
-    for attempt in range(1, 5):
+    for attempt in range(1, 3):
         plugin._IYUUAutoSeed__register_seed_failure(
             HASH, "猫站", "下载种子出错，状态码：404", "cat.example")
         entry = plugin._permanent_error_caches[HASH]
         assert entry["tries"] == attempt
-        assert entry["expire"] > time.time() + 2 * 86400
+        assert entry["max"] == 3 and entry["expire"] == 0.0
     assert plugin.dead == 0
 
-    plugin._permanent_error_caches = {HASH: _entry(time.time() - 1, 4)}
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example")
 
-    assert plugin._permanent_error_caches[HASH]["expire"] == 0
+    assert plugin._permanent_error_caches[HASH]["max"] == 0
     assert plugin.dead == 1
 
 
@@ -233,17 +236,17 @@ def test_backoff_entry_can_be_promoted_to_dead_before_expiry():
     """退避条目即使还没到期，达到重试上限也要能升级为永久失效。"""
     plugin = _seed_plugin()
 
-    for _ in range(5):
+    for _ in range(3):
         plugin._IYUUAutoSeed__register_seed_failure(
             HASH, "猫站", "Invalid torrent id", "cat.example")
 
-    assert plugin._permanent_error_caches[HASH]["expire"] == 0
+    assert plugin._permanent_error_caches[HASH]["max"] == 0
     assert plugin.dead == 1
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "Invalid torrent id", "cat.example")
 
-    assert plugin._permanent_error_caches[HASH]["expire"] == 0
+    assert plugin._permanent_error_caches[HASH]["max"] == 0
     assert plugin.dead == 1
 
 
@@ -253,11 +256,10 @@ def test_site_success_keeps_ttl_backoff_intact():
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example")
-    expire = plugin._permanent_error_caches[HASH]["expire"]
 
     plugin._site_ok = {"cat.example"}
 
-    assert plugin._permanent_error_caches[HASH]["expire"] == expire
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
     assert plugin.dead == 0
 
@@ -271,20 +273,22 @@ def test_probed_gone_wording_still_backs_off():
         detail="下载种子出错，状态码：404 HTTP 404 text/html「種子未找到」")
 
     assert HASH not in plugin._error_caches
-    assert plugin._permanent_error_caches[HASH]["expire"] > time.time() + 2 * 86400
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0
 
 
-def test_probed_404_login_page_is_site_rejection():
-    """探测显示是登录页时按站点拒绝处理，不把 404 当资源缺失退避。"""
+def test_probed_login_wording_does_not_override_404():
+    """探测页出现登录字样也不改变 404 的退避判定，判定只看宿主状态码。"""
     plugin = _seed_plugin()
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example",
         detail="下载种子出错，状态码：404 HTTP 404 text/html「请先登录」")
 
-    assert HASH not in plugin._permanent_error_caches
-    assert "cat.example" in plugin._site_down
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
+    assert "cat.example" not in plugin._site_down
 
 
 def test_probed_403_still_stops_site():
@@ -337,16 +341,16 @@ def test_repeated_unknown_wording_reaches_limit_then_dead():
     """同一个种子反复因未知文案失败，满重试次数后才判失效。"""
     plugin = _seed_plugin()
 
-    for attempt in range(1, 5):
+    for attempt in range(1, 3):
         plugin._IYUUAutoSeed__register_seed_failure(HASH, "猫站", "没有该ID的种子", "cat.example")
         assert plugin._permanent_error_caches[HASH]["tries"] == attempt
-        assert plugin._permanent_error_caches[HASH]["expire"] > time.time()
+        assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0
 
-    plugin._permanent_error_caches = {HASH: _entry(time.time() - 1, 4)}
     plugin._IYUUAutoSeed__register_seed_failure(HASH, "猫站", "没有该ID的种子", "cat.example")
 
     assert plugin._permanent_error_caches[HASH]["expire"] == 0
+    assert plugin._permanent_error_caches[HASH]["max"] == 0
     assert plugin.dead == 1
 
 
@@ -392,9 +396,7 @@ def test_content_error_does_not_die_after_site_success():
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "种子数据有误，请确认链接是否正确", "cat.example")
 
-    assert HASH in plugin._error_caches
-    assert plugin._permanent_error_caches == {}
-    # 健康站上的单个错误页不连坐整站，整站都错时交给每轮请求上限兜底
+    assert plugin._permanent_error_caches[HASH]["tries"] == 1
     assert plugin._site_fail_streak == {}
     assert plugin.dead == 0 and plugin.cached == 1
 
@@ -419,7 +421,7 @@ def test_round_limit_skips_without_counting_failure():
     plugin = _seed_plugin()
     plugin._site_round_limit = 2
 
-    results = [plugin._IYUUAutoSeed__site_round_limited("a.example") for _ in range(3)]
+    results = [plugin._IYUUAutoSeed__touch_site_round_limit("a.example") for _ in range(3)]
 
     assert results == [False, False, True]
     assert plugin.fail == 0
@@ -431,7 +433,7 @@ def test_round_limit_zero_means_unlimited():
     plugin = _seed_plugin()
     plugin._site_round_limit = 0
 
-    assert plugin._IYUUAutoSeed__site_round_limited("a.example") is False
+    assert plugin._IYUUAutoSeed__touch_site_round_limit("a.example") is False
 
 
 def test_probe_is_skipped_for_network_failures():
@@ -601,6 +603,7 @@ def test_info_hash_ignores_lookalike_keys():
     (None, "网络错误", True, "api"),
     (-1, "未知业务码", True, "api"),                # 未知码按接口失败处理，不静默跳过
     (404, "未查询到可辅种数据", True, "empty"),     # 官方 SDK 只认 code==0，业务 404 同样是错误
+    (400, "请求IYUU失败，状态码：400，返回信息：时间戳已过期", False, None),  # 可恢复抖动只跳本批
 ])
 def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
     """code==0 不算故障；鉴权、限流、5xx 与业务 404 都要中止本轮。"""
@@ -618,6 +621,52 @@ def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
         completed_hashes_downloader=set())
     assert plugin._iyuu_aborted is aborted
     assert plugin._abort_reason == reason
+
+
+def test_repeated_soft_failures_eventually_abort_round():
+    """可恢复失败本轮最多容忍两次，第三次仍失败则中止整轮，并单独归因 soft。"""
+    plugin = _plugin()
+    plugin._token = "token"
+    plugin._auto_downloader = None
+    plugin._iyuu_aborted = False
+    plugin._abort_reason = None
+    plugin._error_caches = {}
+    plugin._iyuu_soft_fails = 0
+    plugin.iyuu_helper = SimpleNamespace(
+        get_seed_info=lambda hashs: (None, "请求IYUU失败，状态码：400，返回信息：时间戳已过期", 400))
+
+    def _run():
+        plugin._IYUUAutoSeed__seed_torrents(
+            hash_strs=[{"hash": HASH, "save_path": "/data", "category": None}],
+            service=SimpleNamespace(name="QB"),
+            completed_hashes_downloader=set())
+
+    _run()
+    _run()
+    assert plugin._iyuu_aborted is False
+
+    _run()
+    assert plugin._iyuu_aborted is True
+    assert plugin._abort_reason == "soft"
+
+
+def test_tolerated_soft_failures_still_notify():
+    """抖动被容忍且整轮没有任何结果时也要发通知，避免整轮静默看起来像没运行。"""
+    plugin = _plugin()
+    plugin._notify = True
+    plugin._iyuu_aborted = False
+    plugin.success = plugin.fail = plugin.dead = plugin.cached = 0
+    plugin.total = plugin.realtotal = plugin.exist = plugin.skipped = 0
+    plugin._precheck_down = set()
+    plugin._credential_sites = set()
+    plugin._site_fail_counts = {}
+    plugin._failure_reasons = {}
+    plugin._iyuu_soft_fails = 1
+
+    result = plugin._IYUUAutoSeed__build_result_message()
+
+    assert result
+    assert "抖动 1 次" in result[1]
 
 
 def test_missing_token_is_reported_as_auth_reason():
@@ -667,12 +716,12 @@ def test_single_site_failure_does_not_stop_site():
 
 
 def test_repeated_site_failure_stops_site_for_round():
-    """同站连续 20 次站点级失败才在本轮停手，且不记种子失败。"""
+    """同站连续 10 次站点级失败才在本轮停手，且不记种子失败。"""
     plugin = _seed_plugin()
     plugin.__dict__.setdefault("_site_down", set())
     plugin.__dict__.setdefault("_site_fail_streak", {})
 
-    for _ in range(19):
+    for _ in range(9):
         plugin._IYUUAutoSeed__note_site_failure("cat.example")
     assert plugin._site_down == set()
 
@@ -715,12 +764,11 @@ def test_site_success_keeps_earlier_failure_retryable():
 
     plugin._IYUUAutoSeed__register_seed_failure(
         HASH, "猫站", "HTTP 200 text/html「你没有该权限！」", "cat.example")
-    expire = plugin._permanent_error_caches[HASH]["expire"]
 
     plugin._site_ok = {"cat.example"}
 
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
-    assert plugin._permanent_error_caches[HASH]["expire"] == expire
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0
 
 
@@ -733,7 +781,7 @@ def test_unknown_failure_backs_off_when_site_never_succeeds():
     plugin._site_ok = {"other.example"}
 
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
-    assert plugin._permanent_error_caches[HASH]["expire"] > time.time() + 2 * 86400
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0
 
 
@@ -746,7 +794,7 @@ def test_failure_after_site_success_stays_retryable():
         HASH, "猫站", "下载种子出错，状态码：404", "cat.example")
 
     assert plugin._permanent_error_caches[HASH]["tries"] == 1
-    assert plugin._permanent_error_caches[HASH]["expire"] > time.time()
+    assert plugin._permanent_error_caches[HASH]["max"] == 3
     assert plugin.dead == 0
 
 
@@ -782,126 +830,28 @@ def test_site_wide_evidence_bypasses_healthy_site_protection():
     assert plugin.dead == 0
 
 
-def test_site_side_login_page_keeps_every_seed_retryable():
-    """整站被登录页拦住时，多个种子都不累计重试次数，不会十几天后集体判死。"""
+def test_failure_context_carries_target_tid_and_masked_link():
+    """失败定位串要能定位到具体种子，且链接里的凭据不能被带出来。"""
     plugin = _seed_plugin()
-    hashes = [f"{index:040x}" for index in range(5)]
+    url = "https://spring.example/download.php?id=123456&passkey=secretvalue"
 
-    for seed_hash in hashes:
-        plugin._IYUUAutoSeed__register_seed_failure(
-            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
+    # 不用 caplog：插件走 loguru，CI 里没有 stdlib 的 InterceptHandler，抓不到记录
+    context = plugin._IYUUAutoSeed__failure_context(
+        {"info_hash": HASH, "torrent_id": 123456}, url)
 
-    assert plugin._permanent_error_caches == {}
-    assert plugin.dead == 0 and plugin.cached == 5
-    assert plugin._site_side_domains == {"cat.example"}
-    assert plugin._credential_sites == {"猫站"}
-    # 只按站点记一次连续失败，避免按种子逐条累计把熔断计数灌满
-    assert plugin._site_fail_streak["cat.example"] == 1
-    assert set(plugin._error_caches) == set(hashes)
+    assert f"target={HASH}" in context
+    assert "tid=123456" in context
+    assert "download.php?id=123456" in context
+    assert "passkey=<masked>" in context
+    assert "secretvalue" not in context
 
 
-def test_site_side_judgement_withdraws_earlier_backoff_entries():
-    """判定为站点侧问题后，本轮先前记下的退避次数要撤回，旧条目不能留下。"""
-    plugin = _seed_plugin()
-    first, second, third = (f"{index:040x}" for index in range(3))
+def test_failure_context_keeps_empty_id_readable():
+    """站点种子 id 为空时不写 tid，链接形态直接暴露空的 id，便于判断 404 来源。"""
+    plugin = _plugin()
 
-    for seed_hash in (first, second):
-        plugin._IYUUAutoSeed__register_seed_failure(
-            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-    assert plugin._permanent_error_caches[first]["tries"] == 1
+    context = plugin._IYUUAutoSeed__failure_context(
+        {"info_hash": HASH, "torrent_id": ""}, "https://spring.example/download.php?id=")
 
-    plugin._IYUUAutoSeed__register_seed_failure(
-        third, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-
-    assert plugin._permanent_error_caches == {}
-    assert plugin.cached == 3 and plugin.dead == 0
-    assert all(seed_hash in plugin._error_caches for seed_hash in (first, second, third))
-
-
-def test_healthy_site_keeps_counting_unknown_failures():
-    """该站本轮已正常取种过时，陌生失败仍按次数累计，单个死种照常判失效。"""
-    plugin = _seed_plugin()
-    plugin._site_ok = {"cat.example"}
-
-    for seed_hash in (f"{index:040x}" for index in range(5)):
-        plugin._IYUUAutoSeed__register_seed_failure(
-            seed_hash, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-
-    assert plugin._permanent_error_caches
-    assert all(entry["tries"] == 1 for entry in plugin._permanent_error_caches.values())
-    assert plugin._site_side_domains == set()
-
-
-def test_site_side_judgement_rescues_seed_settled_in_same_round():
-    """同一轮内刚被判死的种子也要撤回，恢复成退避条目并把失效计数减回去。"""
-    plugin = _seed_plugin()
-    dying = "d" * 40
-    # 这个已累计 4 次，本轮第 5 次会直接判死
-    plugin._permanent_error_caches = {dying: _entry(time.time() - 1, 4)}
-    plugin._IYUUAutoSeed__register_seed_failure(
-        dying, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-    assert plugin.dead == 1
-    assert plugin._permanent_error_caches[dying]["expire"] == 0
-
-    for index in range(2):
-        plugin._IYUUAutoSeed__register_seed_failure(
-            f"{index:040x}", "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-
-    assert plugin.dead == 0
-    assert plugin.cached == 3
-    assert len(plugin._permanent_error_caches) == 1
-    assert plugin._permanent_error_caches[dying]["tries"] == 4
-    assert plugin._permanent_error_caches[dying]["expire"] > time.time()
-
-
-def test_site_side_unknown_failures_enter_round_hold():
-    """整站陌生失败不写 _site_down，但同样要进跨轮熔断，否则每轮撞满该站候选。"""
-    plugin = _seed_plugin()
-    plugin._site_down = set()
-    plugin._site_down_reason = {}
-
-    for round_seq in range(1, 5):
-        plugin._round_seq = round_seq
-        plugin._site_ok = set()
-        plugin._site_side_domains = {"cat.example"}
-        plugin._IYUUAutoSeed__escalate_site_failures()
-
-    assert plugin._site_fail_rounds["cat.example"] == 4
-    assert plugin._site_hold_until["cat.example"] == 7
-    plugin._round_seq = 5
-    assert plugin._IYUUAutoSeed__site_held("cat.example") is True
-    plugin._round_seq = 7
-    assert plugin._IYUUAutoSeed__site_held("cat.example") is False
-
-
-def test_site_side_domain_with_round_success_is_not_counted():
-    """该站本轮有成功取种时不进熔断，正常站点不被陌生话术连坐。"""
-    plugin = _seed_plugin()
-    plugin._site_down = set()
-    plugin._site_down_reason = {}
-    plugin._round_seq = 1
-    plugin._site_side_domains = {"cat.example"}
-    plugin._site_ok = {"cat.example"}
-
-    plugin._IYUUAutoSeed__escalate_site_failures()
-
-    assert plugin._site_fail_rounds == {}
-    assert plugin._site_hold_until == {}
-
-
-def test_absorb_restores_earliest_tries_for_repeated_seed():
-    """同一个种子本轮被记多次时，撤回要落在最早的那次次数上。"""
-    plugin = _seed_plugin()
-    repeated = "e" * 40
-    plugin._permanent_error_caches = {repeated: _entry(time.time() + 86400, 2)}
-
-    for _ in range(2):
-        plugin._IYUUAutoSeed__register_seed_failure(
-            repeated, "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-    assert plugin._permanent_error_caches[repeated]["tries"] == 4
-
-    for index in range(2):
-        plugin._IYUUAutoSeed__register_seed_failure(
-            f"{index:040x}", "猫站", "HTTP 200 text/html「您还没有登录」", "cat.example")
-
-    assert plugin._permanent_error_caches[repeated]["tries"] == 2
+    assert "tid=" not in context
+    assert context.endswith("url=/download.php?id=")
