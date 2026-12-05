@@ -61,13 +61,14 @@ VIDEOLIB_DATA_URL = "https://mesh.if.iqiyi.com/portal/lw/videolib/data"
 VIDEOLIB_TAG_URL = "https://mesh.if.iqiyi.com/portal/lw/videolib/tag"
 
 # 请求基础参数
+# device_id 与 pcv/version 由浏览器自动获取后覆盖，这里的值仅作为兜底
 BASE_PARAMS = {
     "uid": "",
     "passport_id": "",
     "ret_num": "60",
-    "pcv": "17.084.26143",
-    "version": "17.084.26143",
-    "device_id": "4b0c3e7cb568d5e6ccc4bf823293e709",
+    "pcv": "17.121.27187",
+    "version": "17.121.27187",
+    "device_id": "",
     "session": "",
     "token": "",
     "os": "10.0",
@@ -76,6 +77,29 @@ BASE_PARAMS = {
     "auth": "",
     "recent_selected_tag": "",
 }
+
+# 爱奇艺片库页面，用于获取 Cookie 与设备参数
+DISCOVER_PAGE_URL = "https://www.iqiyi.com/list/tv/"
+# 从浏览器页面中提取设备参数的脚本：优先读取页面已发出的 videolib 请求参数
+DEVICE_PARAMS_SCRIPT = """
+() => {
+    const entries = performance.getEntriesByType('resource') || [];
+    for (const entry of entries) {
+        if (entry.name.indexOf('videolib/data') === -1) continue;
+        const query = entry.name.split('?')[1] || '';
+        const params = new URLSearchParams(query);
+        const deviceId = params.get('device_id');
+        if (deviceId) {
+            return {
+                device_id: deviceId,
+                pcv: params.get('pcv') || '',
+                version: params.get('version') || ''
+            };
+        }
+    }
+    return null;
+}
+"""
 
 # 筛选标签缓存
 BASE_UI: Optional[List] = None
@@ -168,7 +192,7 @@ class IqiyiDiscover(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/iqiyi_A.png"
     # 插件版本
-    plugin_version = "2.1.5"
+    plugin_version = "2.1.6"
     # 插件作者
     plugin_author = "LLL001a"
     # 作者主页
@@ -188,6 +212,8 @@ class IqiyiDiscover(_PluginBase):
     _cookie_task = None
     _cookie_lock = threading.Lock()
     _refresh_cron = ""
+    # 浏览器获取的设备参数（device_id/pcv/version），硬编码的 device_id 会被爱奇艺风控拦截
+    _device_params = {}
 
     def init_plugin(self, config: dict = None):
         """
@@ -204,12 +230,13 @@ class IqiyiDiscover(_PluginBase):
         if "iqiyipic.com" not in settings.SECURITY_IMAGE_DOMAINS:
             settings.SECURITY_IMAGE_DOMAINS.append("iqiyipic.com")
         BASE_UI = init_base_ui()
-        # 启用插件时，优先复用持久化的 Cookie，避免首次加载慢
+        # 启用插件时，优先复用持久化的 Cookie 与设备参数，避免首次加载慢
         if self._enabled:
             if not self._cookie:
                 self._cookie = self.get_data("iqiyi_cookie") or ""
-            # 无有效 Cookie 时后台预获取，不阻塞插件加载
-            if not self._cookie:
+            self._device_params = self.get_data("iqiyi_device_params") or {}
+            # 无有效 Cookie 或设备参数时后台预获取，不阻塞插件加载
+            if not self._cookie or not self._device_params.get("device_id"):
                 self._cookie_task = threading.Thread(target=self._auto_refresh_cookie, daemon=True)
                 self._cookie_task.start()
 
@@ -445,15 +472,21 @@ class IqiyiDiscover(_PluginBase):
             return bool(self._cookie)
         context = None
         page = None
+        cookies = []
         try:
             logger.info("正在通过 CloakBrowser 自动获取爱奇艺 Cookie...")
             context = launch_context(headless=True)
             page = context.new_page()
             # 访问爱奇艺片库页面，触发验证并生成 Cookie（含 __dfp）
-            page.goto("https://www.iqiyi.com/list/tv/", timeout=120000)
-            page.wait_for_load_state("networkidle", timeout=60000)
-            # 等待 __dfp 生成
-            time.sleep(3)
+            # 只用 domcontentloaded：页面存在长连接请求，networkidle 永远不会达成
+            page.goto(DISCOVER_PAGE_URL, timeout=120000, wait_until="domcontentloaded")
+            # 等待 __dfp 设备指纹生成，这是绕过风控的关键 Cookie
+            try:
+                page.wait_for_function("document.cookie.indexOf('__dfp=') !== -1", timeout=20000)
+            except Exception as err:
+                logger.warning(f"等待爱奇艺 __dfp 生成超时，尝试使用当前 Cookie: {str(err)}")
+            # 等待页面发出 videolib 请求，从中提取真实 device_id（硬编码值会被风控拦截）
+            device_params = self._extract_device_params(page)
             cookies = context.cookies()
             if not cookies:
                 logger.warning("未获取到爱奇艺 Cookie")
@@ -472,9 +505,13 @@ class IqiyiDiscover(_PluginBase):
                 self.save_data("iqiyi_cookie", cookie_str)
             except Exception as err:
                 logger.warning(f"保存爱奇艺 Cookie 到数据存储失败: {str(err)}")
+            self._apply_device_params(device_params)
             logger.info(f"成功获取爱奇艺 Cookie（{len(cookies)} 项）")
             return True
         except Exception as err:
+            # 兜底：即使流程中途异常，也尝试使用已经拿到的 Cookie
+            if self._apply_fallback_cookies(context, cookies):
+                return True
             logger.error(f"自动获取爱奇艺 Cookie 失败: {str(err)}")
             return False
         finally:
@@ -493,6 +530,84 @@ class IqiyiDiscover(_PluginBase):
                 self._cookie_lock.release()
             except RuntimeError:
                 pass
+
+    @staticmethod
+    def _extract_device_params(page: Any) -> Dict[str, str]:
+        """
+        从浏览器页面中提取爱奇艺真实设备参数。
+
+        爱奇艺会校验 device_id，硬编码的固定值会被风控拦截并返回空数据，
+        因此需要复用页面自身发出的 videolib 请求中的 device_id、pcv、version。
+
+        注意：页面首次发出的 videolib 请求携带的 device_id 尚未被激活，直接复用仍会返回空数据；
+        必须等页面第二次请求（此时已能拿到数据）后再提取，实测该值可稳定复用。
+
+        :param page: Playwright 页面对象
+        :return: 设备参数字典，提取失败时返回空字典
+        """
+        try:
+            page.wait_for_function(
+                "() => (performance.getEntriesByType('resource') || [])"
+                ".filter(e => e.name.indexOf('videolib/data') !== -1).length >= 2",
+                timeout=20000,
+            )
+        except Exception as err:
+            logger.warning(f"等待爱奇艺页面完成数据请求超时，设备参数可能未激活: {str(err)}")
+        try:
+            params = page.evaluate(DEVICE_PARAMS_SCRIPT)
+        except Exception as err:
+            logger.warning(f"提取爱奇艺设备参数失败: {str(err)}")
+            return {}
+        if not isinstance(params, dict) or not params.get("device_id"):
+            logger.warning("未能从页面提取爱奇艺 device_id，将使用已有设备参数")
+            return {}
+        return {key: value for key, value in params.items() if value}
+
+    def _apply_device_params(self, params: Dict[str, str]) -> None:
+        """
+        应用并持久化浏览器获取的设备参数。
+
+        :param params: 设备参数字典（device_id/pcv/version）
+        """
+        if not params or not params.get("device_id"):
+            return
+        self._device_params = dict(params)
+        try:
+            self.save_data("iqiyi_device_params", self._device_params)
+        except Exception as err:
+            logger.warning(f"保存爱奇艺设备参数到数据存储失败: {str(err)}")
+
+    def _apply_fallback_cookies(self, context: Any, cookies: List[Dict[str, Any]]) -> bool:
+        """
+        异常兜底：尝试使用浏览器上下文中已获取的 Cookie。
+
+        浏览器访问爱奇艺时通常几秒内就会写入 __dfp 等关键 Cookie，即使后续等待步骤超时，
+        这些 Cookie 依然有效，不应直接丢弃。
+
+        :param context: Playwright 浏览器上下文
+        :param cookies: 已获取的 Cookie 列表（可能为空）
+        :return: 是否成功应用 Cookie
+        """
+        if not cookies and context is not None:
+            try:
+                cookies = context.cookies()
+            except Exception:
+                cookies = []
+        if not cookies:
+            return False
+        cookie_str = "; ".join(
+            f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("name") and c.get("value")
+        )
+        if not cookie_str:
+            return False
+        self._cookie = cookie_str
+        self._cookie_refresh_time = time.time()
+        try:
+            self.save_data("iqiyi_cookie", cookie_str)
+        except Exception as err:
+            logger.warning(f"保存爱奇艺 Cookie 到数据存储失败: {str(err)}")
+        logger.info(f"使用已获取的爱奇艺 Cookie（{len(cookies)} 项）")
+        return True
 
     async def _async_auto_refresh_cookie(self) -> bool:
         """
@@ -753,20 +868,15 @@ class IqiyiDiscover(_PluginBase):
         params["page_id"] = str(page)
         params["filter"] = filter_params or '{"mode":"11"}'
         headers = dict(HEADERS)
-        # 若 Cookie 为空，等待后台预获取完成（共享同一个刷新任务，避免重复抓取）
-        if not self._cookie:
+        # 若 Cookie 或设备参数缺失，等待后台预获取完成（共享同一个刷新任务，避免重复抓取）
+        if not self._cookie or not self._device_params.get("device_id"):
             if self._cookie_task and self._cookie_task.is_alive():
                 await asyncio.to_thread(self._cookie_task.join)
             else:
                 # 无进行中的刷新任务时，同步获取（用 asyncio.to_thread 避免阻塞事件循环）
                 await asyncio.to_thread(self._auto_refresh_cookie)
             self._cookie_task = None
-        # 携带 Cookie 绕过爱奇艺风控，并从 Cookie 中提取设备ID（QC005）
-        if self._cookie:
-            headers["Cookie"] = self._cookie
-            device_id = self.__extract_device_id(self._cookie)
-            if device_id:
-                params["device_id"] = device_id
+        self.__apply_request_identity(params, headers)
         try:
             res = RequestUtils(headers=headers).get_res(VIDEOLIB_DATA_URL, params=params)
             if res is None:
@@ -780,10 +890,7 @@ class IqiyiDiscover(_PluginBase):
                 # 同步获取 Cookie 后重试一次，避免首次打开 404
                 if not self._cookie_refresh_time or time.time() - self._cookie_refresh_time < 60:
                     if await self._async_auto_refresh_cookie():
-                        headers["Cookie"] = self._cookie
-                        device_id = self.__extract_device_id(self._cookie)
-                        if device_id:
-                            params["device_id"] = device_id
+                        self.__apply_request_identity(params, headers)
                         res = RequestUtils(headers=headers).get_res(VIDEOLIB_DATA_URL, params=params)
                         if res is not None and res.ok:
                             data = res.json()
@@ -794,6 +901,28 @@ class IqiyiDiscover(_PluginBase):
         except Exception as err:
             logger.error(f"获取爱奇艺数据失败: {str(err)}")
             raise
+
+    def __apply_request_identity(self, params: Dict[str, str], headers: Dict[str, str]) -> None:
+        """
+        为请求填充 Cookie 与设备参数。
+
+        设备参数优先使用浏览器获取的真实 device_id，缺失时回退到 Cookie 中的 QC005，
+        最后才使用 BASE_PARAMS 的兜底值。
+
+        :param params: 请求参数（会被就地修改）
+        :param headers: 请求头（会被就地修改）
+        """
+        if self._cookie:
+            headers["Cookie"] = self._cookie
+        device_id = (self._device_params or {}).get("device_id")
+        if not device_id and self._cookie:
+            device_id = self.__extract_device_id(self._cookie)
+        if device_id:
+            params["device_id"] = device_id
+        for key in ("pcv", "version"):
+            value = (self._device_params or {}).get(key)
+            if value:
+                params[key] = value
 
     @staticmethod
     def _parse_cookie(raw: str) -> str:
