@@ -789,3 +789,88 @@ def test_site_side_login_page_keeps_real_chain_retryable(reseed):
     assert len(reseed.plugin._permanent_error_caches) == 5
     assert all(entry["tries"] == 1 for entry in reseed.plugin._permanent_error_caches.values())
     assert reseed.plugin.dead == 0 and reseed.plugin.cached == 5
+
+
+# ------------------------------------------------------- 每轮重复劳动的护栏
+
+_OTHER_INFO = b"d" + _bstr(b"length") + b"i1e" + _bstr(b"name") + _bstr(b"other.iso") + b"e"
+OTHER_HASH = hashlib.sha1(_OTHER_INFO).hexdigest()
+OTHER_CONTENT = b"d" + _bstr(b"info") + _OTHER_INFO + b"e"
+
+
+class _FakeTorrent(dict):
+    """按 qBittorrent 的返回形态模拟：既能属性访问也能 get()。"""
+
+    def __getattr__(self, item):
+        try:
+            return self[item]
+        except KeyError:
+            raise AttributeError(item)
+
+
+def _completed(hash_str, **kwargs):
+    torrent = {"hash": hash_str, "name": "示例种子", "save_path": "/media/tv",
+               "tags": "", "category": "", "state": "stalledUP",
+               "total_size": 1000, "completed": 1000, "progress": 1, "availability": 0}
+    torrent.update(kwargs)
+    return _FakeTorrent(torrent)
+
+
+def _entered_hashes(plugin, service, torrents, monkeypatch):
+    """跑一遍 auto_seed 的下载器遍历，返回真正进入取种流程的种子。"""
+    entered = []
+    plugin._hash_names = {}
+    plugin._notify = False
+    service.instance.get_completed_torrents.return_value = torrents
+    monkeypatch.setattr(
+        plugin, "_IYUUAutoSeed__seed_torrents",
+        lambda hash_strs, service, completed_hashes_downloader:
+        entered.extend(item["hash"] for item in hash_strs))
+    monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)
+    monkeypatch.setattr(type(plugin), "service_infos",
+                        property(lambda self: {"QB": service}), raising=True)
+
+    plugin.auto_seed()
+    return entered
+
+
+def test_dead_swarm_torrent_is_not_treated_as_incomplete(reseed, monkeypatch):
+    """站点上没人有数据（availability=0）但本地已下完的任务，不能当成下载不完整永久排除辅种。"""
+    assert _entered_hashes(reseed.plugin, reseed.service,
+                           [_completed(SEED_HASH)], monkeypatch) == [SEED_HASH]
+
+
+def test_incomplete_torrent_is_still_skipped(reseed, monkeypatch):
+    """只勾选部分文件的任务照旧排除：qB 的 completed 只算勾选字节，total_size 是全部文件。"""
+    assert _entered_hashes(reseed.plugin, reseed.service,
+                           [_completed(SEED_HASH, completed=999)], monkeypatch) == []
+
+
+def test_site_hash_already_in_downloader_caches_target(reseed):
+    """站方重打包后站点 hash 与目标不同且已在下载器：记下目标 hash，下一轮不再重复取种。"""
+    plugin = reseed.plugin
+
+    def _lookup(ids=None, **_kwargs):
+        return ([{"hash": ids[0]}] if ids and ids[0] == OTHER_HASH else []), None
+
+    reseed.service.instance.get_torrents.side_effect = _lookup
+    reseed.torrent.download_torrent.return_value = (None, OTHER_CONTENT, "", [], "")
+
+    assert getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv") is False
+    assert plugin.exist == 1
+    assert plugin._success_caches[SEED_HASH] == {"expire": 0.0, "tries": 0}
+    assert plugin._IYUUAutoSeed__cache_hit(plugin._success_caches, SEED_HASH) is True
+    reseed.service.instance.add_torrent.assert_not_called()
+
+
+def test_site_hash_missing_from_downloader_is_still_added(reseed):
+    """站点种子不在下载器时仍按站点种子提交，不能被新缓存误挡。"""
+    plugin = reseed.plugin
+
+    reseed.service.instance.get_torrents.return_value = ([], None)
+    reseed.torrent.download_torrent.return_value = (None, OTHER_CONTENT, "", [], "")
+
+    assert getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv") is True
+    assert plugin.exist == 0
+    assert plugin._success_caches[SEED_HASH] == {"expire": 0.0, "tries": 0}

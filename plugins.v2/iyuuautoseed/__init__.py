@@ -45,7 +45,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.35"
+    plugin_version = "2.36"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1623,14 +1623,10 @@ class IYUUAutoSeed(_PluginBase):
                 if self._size and torrent_size < self._size:
                     logger.info(f"种子 {hash_str} 大小:{torrent_size:.2f}GB，小于设定 {self._size}GB，跳过 ...")
                     continue
-                # 拆包种子排除辅种
-                if service.type == "qbittorrent":
-                    if torrent.availability != -1 and torrent.availability < 1:
-                        logger.info(f"种子 {hash_str} 下载不完整，跳过 ...")
-                        continue
-                    if torrent.total_size != torrent.completed:
-                        logger.info(f"种子 {hash_str} 完成字节数与总体积不一致，跳过 ...")
-                        continue
+                # 拆包种子排除辅种：availability 是网络侧副本数，孤本常年为 0，不能用来判本地完整性
+                if service.type == "qbittorrent" and torrent.total_size != torrent.completed:
+                    logger.info(f"种子 {hash_str} 完成字节数与总体积不一致，跳过 ...")
+                    continue
                 category = self.__get_category(torrent=torrent, dl_type=service.type) if self._auto_category else None
                 hash_strs.append({
                     "hash": hash_str,
@@ -2244,6 +2240,8 @@ class IYUUAutoSeed(_PluginBase):
                 logger.info(f"{site_info.get('name')} 站点种子 {fallback_hash} 已在下载器中，跳过重复添加 "
                             f"{self.__failure_context(seed, fallback_url)}")
                 self.exist += 1
+                # 遍历阶段只按目标 hash 过滤，站点重打包后查不到这条任务，不记一笔下一轮还会来取种
+                self.__append_seed_cache(self._success_caches, target_hash)
                 return False
             logger.warning(f"{site_info.get('name')} 站点种子与目标 hash 不同，仍按站点种子添加 "
                            f"[candidate={fallback_hash} "
