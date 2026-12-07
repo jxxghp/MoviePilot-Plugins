@@ -15,7 +15,7 @@ from app.sdk.events import eventmanager, Event
 from app.sdk.logging import logger
 from app.sdk.media import MediaInfo, MetaInfo
 from app.sdk.network import RequestUtils
-from app.plugins import _PluginBase
+from app.sdk.plugin import _PluginBase
 from app.schemas import DiscoverMediaSource, DiscoverSourceEventData, RecommendSourceEventData, Response
 from app.schemas.types import ChainEventType, MediaSource, MediaType
 
