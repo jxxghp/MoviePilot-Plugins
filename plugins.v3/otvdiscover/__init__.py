@@ -250,22 +250,6 @@ class _IqiyiEngine(EngineBase):
     爱奇艺探索插件，让探索支持爱奇艺的数据浏览。
     """
 
-    # 插件名称
-    plugin_name = "爱奇艺探索"
-    # 插件描述
-    plugin_desc = "让探索支持爱奇艺的数据浏览。"
-    # 插件图标
-    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/iqiyi_A.png"
-    # 插件版本
-    plugin_version = "2.1.6"
-    # 插件作者
-    plugin_author = "LLL001a"
-    # 作者主页
-    author_url = "https://github.com/LLL001a"
-    # 插件配置项ID前缀
-    plugin_config_prefix = "iqiyidiscover_"
-    # 加载顺序
-    plugin_order = 99
     # 可使用的用户级别
     auth_level = 1
 
@@ -1517,22 +1501,6 @@ class _TencentEngine(EngineBase):
     腾讯视频探索插件，让探索支持腾讯视频的数据浏览
     """
 
-    # 插件名称
-    plugin_name = "腾讯视频探索"
-    # 插件描述
-    plugin_desc = "让探索支持腾讯视频的数据浏览。"
-    # 插件图标
-    plugin_icon = "https://raw.githubusercontent.com/DDSRem-Dev/MoviePilot-Plugins/main/icons/tencentvideo_A.png"
-    # 插件版本
-    plugin_version = "3.0.1"
-    # 插件作者
-    plugin_author = "DDSRem"
-    # 作者主页
-    author_url = "https://github.com/DDSRem"
-    # 插件配置项ID前缀
-    plugin_config_prefix = "tencentvideodiscover_"
-    # 加载顺序
-    plugin_order = 99
     # 可使用的用户级别
     auth_level = 1
 
@@ -1792,6 +1760,7 @@ class _TencentEngine(EngineBase):
                 "methods": ["GET"],
                 "summary": "腾讯视频探索数据源",
                 "description": "获取腾讯视频探索数据",
+                "response_model": schemas.Response[List[schemas.MediaInfo]],
             }
         ]
 
@@ -2259,22 +2228,6 @@ class _YoukuEngine(EngineBase):
     优酷探索插件，让探索支持优酷的数据浏览。
     """
 
-    # 插件名称
-    plugin_name = "优酷探索"
-    # 插件描述
-    plugin_desc = "让探索支持优酷的数据浏览。"
-    # 插件图标
-    plugin_icon = "https://www.youku.com/favicon.ico"
-    # 插件版本
-    plugin_version = "1.0.0"
-    # 插件作者
-    plugin_author = "WorkBuddy"
-    # 作者主页
-    author_url = ""
-    # 插件配置项ID前缀
-    plugin_config_prefix = "youkudiscover_"
-    # 加载顺序
-    plugin_order = 99
     # 可使用的用户级别
     auth_level = 1
 
