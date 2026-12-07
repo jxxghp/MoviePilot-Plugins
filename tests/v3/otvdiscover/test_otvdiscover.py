@@ -46,7 +46,7 @@ def test_youku_endpoint_rejects_invalid_token_without_network() -> None:
 
     plugin = object.__new__(_YoukuEngine)
     endpoint = plugin.get_api()[0]["endpoint"]
-    response = asyncio.run(endpoint(apikey=f"{settings.API_TOKEN}-invalid"))
+    response = endpoint(apikey=f"{settings.API_TOKEN}-invalid")
 
     assert response.success is True
     assert response.data == []
