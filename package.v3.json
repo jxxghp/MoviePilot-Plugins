@@ -911,6 +911,23 @@
       "v2.0.0": "V3 独立大版本：适配 V3 SDK 导入规范，使用 MediaSource 枚举和统一响应格式"
     }
   },
+  "OTVDiscover": {
+    "name": "爱优腾探索",
+    "description": "爱奇艺、腾讯视频、优酷三站合一的探索数据源，同时把四站（含芒果TV）热播榜单注入推荐页，可分别开关。",
+    "labels": "探索,推荐,爱奇艺,腾讯视频,优酷,芒果TV",
+    "version": "1.2.1",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/iqiyi_A.png",
+    "author": "hzhtcm",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/otvdiscover/README.md",
+    "history": {
+      "v1.2.1": "推荐源改为按平台分组排序（同平台电影在前、剧集在后）。",
+      "v1.2.0": "推荐页新增电影分类：爱奇艺/腾讯/优酷/芒果TV电影热播，新增芒果电影榜单接口。",
+      "v1.1.0": "合并推荐页注入能力：统一注入爱奇艺/腾讯/优酷/芒果TV推荐源，推荐开关并入插件配置。",
+      "v1.0.0": "初始版本：合并爱奇艺/腾讯视频/优酷三个探索数据源，保留识别回传、Cookie自动刷新与历史数据迁移。"
+    }
+  },
   "EmailMsg": {
     "name": "邮箱通知",
     "description": "支持通过 SMTP 发送邮件通知，收件人根据通知发送范围设置从用户管理邮箱中获取。",
