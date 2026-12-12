@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 import pytz
 import requests
@@ -41,6 +42,12 @@ FLUX_SITE_NAMES = ("FluxTorrent", "好学")
 # 该前缀只有 FluxTorrent 架构的站点会签发，故也能用来判别架构：自定义站点
 # 的名字可以任意填，只靠站点名会漏判，凭据形态则不会。
 FLUX_TOKEN_PREFIX = "fxo_"
+
+HDCHINA_SITE_NAME = "HDChina"
+HDCHINA_DOMAIN = "hdwing.org"
+HDCHINA_API_URL = "https://api.hdwing.org/v1/comp/pieces-hash"
+# 站点查询接口限制每用户每分钟 10 次
+HDCHINA_MIN_QUERY_GAP = 6
 
 
 class CSSiteConfig(object):
@@ -99,7 +106,16 @@ class CSSiteConfig(object):
             return True
         return (self.passkey or "").strip().startswith(FLUX_TOKEN_PREFIX)
 
+    @property
+    def is_hdchina(self) -> bool:
+        if (self.name or "").strip() == HDCHINA_SITE_NAME:
+            return True
+        host = (urlparse(self.url or "").hostname or "").lower()
+        return host.removeprefix("www.") == HDCHINA_DOMAIN
+
     def get_api_url(self):
+        if self.is_hdchina:
+            return HDCHINA_API_URL
         if self.is_flux:
             return f"{self.url.rstrip('/')}/api/v1/crossseed/lookup"
         if self.name == "憨憨":
@@ -122,6 +138,7 @@ class TorInfo:
             info_hash: str = None,
             pieces_hash: str = None,
             torrent_id: str = None,
+            download_url: str = None,
     ) -> None:
         self.site_name = site_name
         self.torrent_path = torrent_path
@@ -129,6 +146,7 @@ class TorInfo:
         self.info_hash = info_hash
         self.pieces_hash = pieces_hash
         self.torrent_id = torrent_id
+        self.download_url = download_url
         self.torrent_announce = None
 
     @staticmethod
@@ -139,9 +157,10 @@ class TorInfo:
         )
 
     @staticmethod
-    def remote(site_name: str, pieces_hash: str, torrent_id: str):
+    def remote(site_name: str, pieces_hash: str, torrent_id: str, download_url: str = None):
         return TorInfo(
-            site_name=site_name, pieces_hash=pieces_hash, torrent_id=torrent_id
+            site_name=site_name, pieces_hash=pieces_hash, torrent_id=torrent_id,
+            download_url=download_url
         )
 
     @staticmethod
@@ -206,6 +225,10 @@ class CrossSeedHelper(object):
             # pieces_sha1，passkey 不进 body。
             headers["Authorization"] = f"Token {site.passkey}"
             data = {"pieces_sha1": pieces_hash_set}
+        elif site.is_hdchina:
+            headers["Authorization"] = f"Bearer {site.passkey}"
+            data = {"pieces_hash": pieces_hash_set, "return_download_url": True}
+        err_msg = None
         try:
             response = requests.post(
                 site.get_api_url(),
@@ -219,15 +242,44 @@ class CrossSeedHelper(object):
             if site.is_flux:
                 remote_torrent_infos = CrossSeedHelper._parse_flux_results(
                     rsp_body, site.name)
+            elif site.is_hdchina:
+                remote_torrent_infos, err_msg = CrossSeedHelper._parse_hdchina_results(
+                    rsp_body, site.name)
             elif isinstance(rsp_body["data"], dict):
                 for pieces_hash, torrent_id in rsp_body["data"].items():
                     remote_torrent_infos.append(
                         TorInfo.remote(site.name, pieces_hash, torrent_id)
                     )
-            time.sleep(site.query_gap)
+            if not site.is_hdchina:
+                time.sleep(site.query_gap)
         except requests.exceptions.RequestException as e:
             return None, f"站点{site.name}请求失败：{e}"
+        finally:
+            if site.is_hdchina:
+                time.sleep(max(site.query_gap, HDCHINA_MIN_QUERY_GAP))
+        if err_msg:
+            return None, f"站点{site.name}查询失败：{err_msg}"
         return remote_torrent_infos, None
+
+    @staticmethod
+    def _parse_hdchina_results(rsp_body: Any, site_name: str) -> Tuple[List[TorInfo], Optional[str]]:
+        if not isinstance(rsp_body, dict):
+            return [], "响应格式错误"
+        if rsp_body.get("ret") != 0:
+            return [], str(rsp_body.get("msg") or rsp_body.get("message") or "未知错误")
+        data = rsp_body.get("data")
+        if not isinstance(data, dict):
+            return [], None
+        infos: List[TorInfo] = []
+        for pieces_hash, value in data.items():
+            if isinstance(value, dict):
+                torrent_id, download_url = value.get("torrent_id"), value.get("download_url")
+            else:
+                torrent_id, download_url = value, None
+            if torrent_id is None or isinstance(torrent_id, bool):
+                continue
+            infos.append(TorInfo.remote(site_name, pieces_hash, str(torrent_id), download_url))
+        return infos, None
 
     @staticmethod
     def _parse_flux_results(rsp_body: Any, site_name: str) -> List[TorInfo]:
@@ -278,11 +330,11 @@ class CrossSeed(_PluginBase):
     # 插件名称
     plugin_name = "青蛙辅种助手"
     # 插件描述
-    plugin_desc = "参考ReseedPuppy和IYUU辅种插件实现自动辅种，支持站点：青蛙、AGSVPT、麒麟、UBits、聆音、憨憨等。"
+    plugin_desc = "参考ReseedPuppy和IYUU辅种插件实现自动辅种，支持站点：青蛙、AGSVPT、麒麟、UBits、聆音、憨憨、HDChina等。"
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "2.4.3"
+    plugin_version = "2.4.4"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
@@ -793,6 +845,7 @@ class CrossSeed(_PluginBase):
                                                     '4. 测试站点是否支持的方法：【站点域名/api/pieces-hash】接口访问返回405则大概率支持；'
                                                     '5. FluxTorrent 架构站点（FluxTorrent / 好学）：配置格式 站点名:fxo_开头的开放API令牌，'
                                                     '令牌需在站点【开放API】页签签发并勾选 crossseed 权限，注意这里填的不是 Tracker passkey； '
+                                                    '6. HDChina：配置格式 HDChina:站点passkey，查询间隔最少 6 秒； '
                                         }
                                     }
                                 ]
@@ -1166,6 +1219,25 @@ class CrossSeed(_PluginBase):
         logger.info(f"下载器 {downloader} 辅种完成")
 
     @staticmethod
+    def __download_hdchina_torrent(
+            torrent_url: str,
+            site_config: CSSiteConfig,
+    ) -> Tuple[Optional[bytes], str]:
+        try:
+            resp = RequestUtils(
+                ua=site_config.ua or settings.USER_AGENT,
+                proxies=settings.PROXY if site_config.proxy else None,
+            ).get_res(url=torrent_url, allow_redirects=False)
+        except Exception as err:
+            return None, f"无法打开链接：{err}"
+        if resp is None:
+            return None, "无法打开链接"
+        content_type = resp.headers.get("Content-Type") or ""
+        if resp.status_code != 200 or "application/x-bittorrent" not in content_type or not resp.content:
+            return None, f"触发站点流控：HTTP {resp.status_code}"
+        return resp.content, ""
+
+    @staticmethod
     def __download_flux_torrent(
             torrent_url: str,
             site_config: CSSiteConfig,
@@ -1252,9 +1324,12 @@ class CrossSeed(_PluginBase):
         self.realtotal += 1
 
         # 下载种子
-        torrent_url = site_config.get_torrent_url(tor.torrent_id)
+        torrent_url = tor.download_url or site_config.get_torrent_url(tor.torrent_id)
 
-        if site_config.is_flux:
+        if site_config.is_hdchina and tor.download_url:
+            content, error_msg = self.__download_hdchina_torrent(
+                torrent_url, site_config)
+        elif site_config.is_flux:
             # FluxTorrent：凭据是开放 API Token，走 Authorization 头，
             # 不是 cookie。上游的 download_torrent 只支持 cookie，故此处
             # 直接用 RequestUtils。站点口 /crossseed/dl/{id} 会 302 到
