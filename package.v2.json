@@ -488,6 +488,7 @@
     "icon": "qingwa.png",
     "author": "233@qingwa",
     "level": 2,
+    "release": true,
     "history": {
       "v3.0.7": "新增 HDChina 站点支持：站点名填 HDChina 并配置站点 passkey 即可辅种",
       "v3.0.5": "FluxTorrent 站点适配扩展：新增「好学」站点名支持（好学已由 NexusPHP 迁移到 FluxTorrent 架构，对外契约一致），并支持按凭据形态（fxo_ 前缀）自动判别架构——自定义站点名任意填写时不再漏判",
