@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 import pytz
 import requests
@@ -41,6 +42,13 @@ FLUX_SITE_NAMES = ("FluxTorrent", "好学")
 # 的名字可以任意填，只靠站点名会漏判，凭据形态则不会。
 FLUX_TOKEN_PREFIX = "fxo_"
 
+HDCHINA_SITE_NAME = "HDChina"
+HDCHINA_DOMAIN = "hdwing.org"
+HDCHINA_API_URL = "https://api.hdwing.org/v1/comp/pieces-hash"
+# 查询与下载各自保留最少六秒间隔，避免连续请求触发动态流控。
+HDCHINA_MIN_QUERY_GAP = 6
+HDCHINA_MIN_DOWNLOAD_GAP = 6
+
 
 class CSSiteConfig(object):
     """
@@ -75,6 +83,7 @@ class CSSiteConfig(object):
             proxy: bool = None,
             query_gap: int = 1,
     ) -> None:
+        """保存站点查询凭据、代理与请求间隔。"""
         self.name = name
         self.url = url
         self.passkey = passkey
@@ -98,7 +107,18 @@ class CSSiteConfig(object):
             return True
         return (self.passkey or "").strip().startswith(FLUX_TOKEN_PREFIX)
 
+    @property
+    def is_hdchina(self) -> bool:
+        """按站点名称或官网域名识别 HDChina 查询协议。"""
+        if (self.name or "").strip() == HDCHINA_SITE_NAME:
+            return True
+        host = (urlparse(self.url or "").hostname or "").lower()
+        return host.removeprefix("www.") == HDCHINA_DOMAIN
+
     def get_api_url(self):
+        """选择当前站点对应的辅种查询接口。"""
+        if self.is_hdchina:
+            return HDCHINA_API_URL
         if self.is_flux:
             return f"{self.url.rstrip('/')}/api/v1/crossseed/lookup"
         if self.name == "憨憨":
@@ -106,12 +126,14 @@ class CSSiteConfig(object):
         return f"{self.url}api/pieces-hash"
 
     def get_torrent_url(self, torrent_id: str):
+        """按站点协议生成普通种子或开放 API 下载地址。"""
         if self.is_flux:
             return f"{self.url.rstrip('/')}/api/v1/crossseed/dl/{torrent_id}"
         return f"{self.url}download.php?id={torrent_id}&passkey={self.passkey}"
 
 
 class TorInfo:
+    """保存本地种子身份或远端命中结果及下载直链。"""
 
     def __init__(
             self,
@@ -121,34 +143,43 @@ class TorInfo:
             info_hash: str = None,
             pieces_hash: str = None,
             torrent_id: str = None,
+            download_url: str = None,
     ) -> None:
+        """初始化种子身份、存储路径和可选下载直链。"""
         self.site_name = site_name
         self.torrent_path = torrent_path
         self.file_path = file_path
         self.info_hash = info_hash
         self.pieces_hash = pieces_hash
         self.torrent_id = torrent_id
+        self.download_url = download_url
         self.torrent_announce = None
 
     @staticmethod
     def local(torrent_path: str, info_hash: str, pieces_hash: str):
-
+        """构造已读取文件内容的本地种子身份。"""
         return TorInfo(
             torrent_path=torrent_path, info_hash=info_hash, pieces_hash=pieces_hash
         )
 
     @staticmethod
-    def remote(site_name: str, pieces_hash: str, torrent_id: str):
+    def remote(site_name: str, pieces_hash: str, torrent_id: str, download_url: str = None):
+        """构造保留原始指纹的远端辅种命中结果。"""
         return TorInfo(
-            site_name=site_name, pieces_hash=pieces_hash, torrent_id=torrent_id
+            site_name=site_name, pieces_hash=pieces_hash, torrent_id=torrent_id,
+            download_url=download_url
         )
 
     @staticmethod
     def from_data(data: bytes) -> Tuple[Optional[Any], Optional[str]]:
+        """解析种子元数据并计算内容身份与分片指纹。"""
         try:
             torrent = bdecode(data)
             info = torrent["info"]
             pieces = info["pieces"]
+            # bdecode 会把合法 UTF-8 分片解为字符串，计算 SHA1 前恢复原始字节。
+            if isinstance(pieces, str):
+                pieces = pieces.encode("utf-8")
             info_hash = hashlib.sha1(bencode(info)).hexdigest()
             pieces_hash = hashlib.sha1(pieces).hexdigest()
             local_tor = TorInfo(info_hash=info_hash, pieces_hash=pieces_hash)
@@ -160,17 +191,21 @@ class TorInfo:
             return None, str(err)
 
     def get_name_id_tag(self):
+        """生成按站点和种子编号隔离的去重标识。"""
         return f"{self.site_name}:{self.torrent_id}"
 
     def get_name_pieces_tag(self):
+        """生成按站点和分片指纹隔离的匹配标识。"""
         return f"{self.site_name}:{self.pieces_hash}"
 
 
 class CrossSeedHelper(object):
+    """读取本地种子并按站点协议查询辅种目标。"""
     _version = "0.2.0"
 
     @staticmethod
     def get_local_torrent_info(torrent_path: Path | str) -> Tuple[Optional[TorInfo], str]:
+        """读取本地种子文件，返回身份或可读错误原因。"""
         try:
             if isinstance(torrent_path, Path):
                 torrent_data = torrent_path.read_bytes()
@@ -200,11 +235,15 @@ class CrossSeedHelper(object):
         }
         data = {"passkey": site.passkey, "pieces_hash": pieces_hash_set}
         remote_torrent_infos = []
-        if site.is_flux:
+        if site.is_hdchina:
+            headers["Authorization"] = f"Bearer {site.passkey}"
+            data = {"pieces_hash": pieces_hash_set, "return_download_url": True}
+        elif site.is_flux:
             # FluxTorrent：凭据走请求头（Token 形态），指纹字段名是
             # pieces_sha1，passkey 不进 body。
             headers["Authorization"] = f"Token {site.passkey}"
             data = {"pieces_sha1": pieces_hash_set}
+        err_msg = None
         try:
             response = requests.post(
                 site.get_api_url(),
@@ -215,7 +254,10 @@ class CrossSeedHelper(object):
             )
             response.raise_for_status()
             rsp_body = response.json()
-            if site.is_flux:
+            if site.is_hdchina:
+                remote_torrent_infos, err_msg = CrossSeedHelper._parse_hdchina_results(
+                    rsp_body, site.name)
+            elif site.is_flux:
                 remote_torrent_infos = CrossSeedHelper._parse_flux_results(
                     rsp_body, site.name)
             elif isinstance(rsp_body["data"], dict):
@@ -223,10 +265,41 @@ class CrossSeedHelper(object):
                     remote_torrent_infos.append(
                         TorInfo.remote(site.name, pieces_hash, torrent_id)
                     )
-            time.sleep(site.query_gap)
-        except requests.exceptions.RequestException as e:
+            if not site.is_hdchina:
+                time.sleep(site.query_gap)
+        except (requests.exceptions.RequestException, ValueError) as e:
             return None, f"站点{site.name}请求失败：{e}"
+        finally:
+            if site.is_hdchina:
+                time.sleep(max(site.query_gap, HDCHINA_MIN_QUERY_GAP))
+        if err_msg:
+            return None, f"站点{site.name}查询失败：{err_msg}"
         return remote_torrent_infos, None
+
+    @staticmethod
+    def _parse_hdchina_results(rsp_body: Any, site_name: str) -> Tuple[List[TorInfo], Optional[str]]:
+        """解析 HDChina 指纹映射，保留直链并拒绝无效种子编号。"""
+        if not isinstance(rsp_body, dict):
+            return [], "响应格式错误"
+        if rsp_body.get("ret") != 0:
+            return [], str(rsp_body.get("msg") or rsp_body.get("message") or "未知错误")
+        data = rsp_body.get("data")
+        if not isinstance(data, dict):
+            return [], None
+        infos: List[TorInfo] = []
+        for pieces_hash, value in data.items():
+            if isinstance(value, dict):
+                torrent_id, download_url = value.get("torrent_id"), value.get("download_url")
+            else:
+                torrent_id, download_url = value, None
+            if (not isinstance(torrent_id, (str, int)) or isinstance(torrent_id, bool)
+                    or not str(torrent_id).isdigit() or int(torrent_id) <= 0
+                    or not isinstance(pieces_hash, str) or not pieces_hash):
+                continue
+            if not isinstance(download_url, str):
+                download_url = None
+            infos.append(TorInfo.remote(site_name, pieces_hash, str(torrent_id), download_url))
+        return infos, None
 
     @staticmethod
     def _parse_flux_results(rsp_body: Any, site_name: str) -> List[TorInfo]:
@@ -274,14 +347,16 @@ class CrossSeedHelper(object):
 
 
 class CrossSeed(_PluginBase):
+    """按种子内容指纹查询站点并添加可校验的辅种任务。"""
+
     # 插件名称
     plugin_name = "青蛙辅种助手"
     # 插件描述
-    plugin_desc = "参考ReseedPuppy和IYUU辅种插件实现自动辅种，支持站点：青蛙、AGSVPT、麒麟、UBits、聆音、憨憨等。"
+    plugin_desc = "参考ReseedPuppy和IYUU辅种插件实现自动辅种，支持站点：青蛙、AGSVPT、麒麟、UBits、聆音、憨憨、HDChina等。"
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
@@ -333,6 +408,7 @@ class CrossSeed(_PluginBase):
     cached = 0
 
     def init_plugin(self, config: dict = None):
+        """重置运行状态，读取配置并启动选定下载器的辅种服务。"""
         self._error_caches = []
         self._success_caches = []
         self._permanent_error_caches = []
@@ -514,13 +590,16 @@ class CrossSeed(_PluginBase):
         return active_services
 
     def get_state(self) -> bool:
+        """返回插件启用状态。"""
         return True if self._enabled and self._token and self._downloaders and self._torrentpath else False
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
+        """返回插件可用命令；当前未注册命令。"""
         pass
 
     def get_api(self) -> List[Dict[str, Any]]:
+        """返回插件接口；当前未暴露独立接口。"""
         pass
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -831,6 +910,7 @@ class CrossSeed(_PluginBase):
                                                     '4. 测试站点是否支持的方法：【站点域名/api/pieces-hash】接口访问返回405则大概率支持；'
                                                     '5. FluxTorrent 架构站点（FluxTorrent / 好学）：配置格式 站点名:fxo_开头的开放API令牌，'
                                                     '令牌需在站点【开放API】页签签发并勾选 crossseed 权限，注意这里填的不是 Tracker passkey； '
+                                                    '6. HDChina：配置格式 HDChina:站点passkey，查询与下载各自至少间隔 6 秒，流控失败可清理缓存后重试； '
                                         }
                                     }
                                 ]
@@ -877,9 +957,11 @@ class CrossSeed(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
+        """返回插件详情；当前无独立详情页。"""
         pass
 
     def __update_config(self):
+        """持久化当前插件选项与辅种缓存。"""
         self.update_config({
             "enabled": self._enabled,
             "onlyonce": self._onlyonce,
@@ -1206,6 +1288,49 @@ class CrossSeed(_PluginBase):
         logger.info(f"下载器 {service.name} 辅种完成")
 
     @staticmethod
+    def __download_hdchina_torrent(
+            torrent_url: str,
+            site_config: CSSiteConfig,
+    ) -> Tuple[Optional[bytes], str]:
+        """读取站点签发的下载直链，拒绝验证页并独立限制下载请求频率。"""
+        if not torrent_url:
+            return None, "无法打开链接：站点未返回下载直链"
+        try:
+            parsed = urlparse(torrent_url)
+            host = (parsed.hostname or "").lower()
+            if (parsed.scheme not in ("https", "http") or parsed.username or parsed.password
+                    or not (host == HDCHINA_DOMAIN or host.endswith(f".{HDCHINA_DOMAIN}"))):
+                return None, "无法打开链接：站点返回的下载地址无效"
+        except ValueError:
+            return None, "无法打开链接：站点返回的下载地址无效"
+        delay = max(site_config.query_gap, HDCHINA_MIN_DOWNLOAD_GAP)
+        try:
+            resp = RequestUtils(
+                ua=site_config.ua or settings.USER_AGENT,
+                proxies=settings.PROXY if site_config.proxy else None,
+            ).get_res(url=torrent_url, allow_redirects=False)
+            if resp is None:
+                return None, "无法打开链接"
+            if resp.status_code == 429:
+                try:
+                    retry_after = float(resp.headers.get("Retry-After", 0))
+                    if 0 < retry_after <= 300:
+                        delay = max(delay, retry_after)
+                except (TypeError, ValueError):
+                    pass
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status_code != 200 or "application/x-bittorrent" not in content_type or not resp.content:
+                return None, f"触发站点流控：HTTP {resp.status_code}"
+            info, _ = TorInfo.from_data(resp.content)
+            if info is None:
+                return None, "触发站点流控：返回内容不是有效种子"
+            return resp.content, ""
+        except Exception:
+            return None, "无法打开链接：下载请求失败"
+        finally:
+            time.sleep(delay)
+
+    @staticmethod
     def __download_flux_torrent(
             torrent_url: str,
             site_config: CSSiteConfig,
@@ -1294,9 +1419,12 @@ class CrossSeed(_PluginBase):
         self.realtotal += 1
 
         # 下载种子
-        torrent_url = site_config.get_torrent_url(tor.torrent_id)
+        torrent_url = tor.download_url if site_config.is_hdchina else site_config.get_torrent_url(tor.torrent_id)
 
-        if site_config.is_flux:
+        if site_config.is_hdchina:
+            content, error_msg = self.__download_hdchina_torrent(
+                torrent_url, site_config)
+        elif site_config.is_flux:
             # FluxTorrent：凭据是开放 API Token，走 Authorization 头，
             # 不是 cookie。上游的 download_torrent 只支持 cookie，故此处
             # 直接用 RequestUtils。站点口 /crossseed/dl/{id} 会 302 到
@@ -1328,6 +1456,12 @@ class CrossSeed(_PluginBase):
         # 添加任务前查询校验一次，避免重复添加，导致暂停的任务被重新开始
         downloader_obj = service.instance
         tmp_tor_info, err_msg = TorInfo.from_data(content)
+        if site_config.is_hdchina and (tmp_tor_info is None or tmp_tor_info.pieces_hash != tor.pieces_hash):
+            self.fail += 1
+            self.cached += 1
+            self.__append_seed_cache(self._error_caches, tor.get_name_id_tag())
+            logger.error(f"下载种子指纹不匹配：{tor.get_name_id_tag()}")
+            return False
         if tmp_tor_info and tmp_tor_info.info_hash:
             tors, msg = downloader_obj.get_torrents(ids=[tmp_tor_info.info_hash])
             if tors:
@@ -1365,7 +1499,7 @@ class CrossSeed(_PluginBase):
             return True
 
     def __add_recheck_torrents(self, service: ServiceInfo, download_id: str):
-        # 追加校验任务
+        """将新任务追加到对应下载器的校验队列。"""
         logger.info(f"添加校验检查任务：{download_id} ...")
         if not self._recheck_torrents.get(service.name):
             self._recheck_torrents[service.name] = []
@@ -1433,6 +1567,7 @@ class CrossSeed(_PluginBase):
             print(str(e))
 
     def __custom_sites(self) -> List[Any]:
+        """读取已启用的自定义站点，供辅种配置复用。"""
         custom_sites = []
         custom_sites_config = self.get_config("CustomSites")
         if custom_sites_config and custom_sites_config.get("enabled"):
