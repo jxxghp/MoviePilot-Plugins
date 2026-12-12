@@ -29,7 +29,7 @@ class SpeedLimiter(_PluginBase):
     # 插件图标
     plugin_icon = "Librespeed_A.png"
     # 插件版本
-    plugin_version = "2.3.3"
+    plugin_version = "2.3.4"
     # 插件作者
     plugin_author = "Shurelol"
     # 作者主页
@@ -178,13 +178,17 @@ class SpeedLimiter(_PluginBase):
             self._unlimited_ips["ipv4"] = config.get("ipv4") or ""
             self._unlimited_ips["ipv6"] = config.get("ipv6") or ""
 
-            self._downloader = config.get("downloader") or []
+            configured = DownloaderHelper().get_configs(include_disabled=True)
+            selected = config.get("downloader") or []
+            removed = set(selected) - set(configured)
+            self._downloader = [name for name in selected if name in configured]
+            self._caps = {name: cap for name, cap in self._caps.items() if name not in removed}
             if set(self._caps) - set(self._downloader):
                 self._enabled = False
                 logger.error("上传上限中有未选择的下载器")
             self._limit_enabled = self._limit_enabled or bool(self._caps)
-            # 下载器改名或删除后清理旧名快照，避免"下载器状态不完整"让限速静默失效。
-            stale = (set(self._original) | set(self._applied)) - set(self._downloader)
+            # 只清理已删除或改名的下载器，取消选择后的失败恢复记录仍需保留。
+            stale = (set(self._original) | set(self._applied)) - set(configured)
             if stale:
                 self._original = {k: v for k, v in self._original.items() if k not in stale}
                 self._applied = {k: v for k, v in self._applied.items() if k not in stale}
@@ -722,6 +726,7 @@ class SpeedLimiter(_PluginBase):
         if has_remote_playback:
             if self._last_playing is None or now - self._last_playing > self._recovery_delay + self._interval:
                 self._playback_started = now
+                self._playback_start_reason = "start"
             self._last_playing = now
             self._recovering = True
             # 刚开播或缺少码率时先让出带宽，避免缓存不足反过来低估需求。
@@ -739,7 +744,7 @@ class SpeedLimiter(_PluginBase):
             # 当前正在播放，开始限速；区分开播保护收紧与按码率调整。
             self.__set_limiter(limit_type="播放", upload_limit=play_up_speed,
                                download_limit=self._play_down_speed,
-                               reason=(self._playback_start_reason if guard else "bitrate"),
+                               reason=(self._playback_start_reason if now - self._playback_started < 15 else "bitrate"),
                                bitrate=detected_bit_rate)
         else:
             if self._last_playing is not None and now - self._last_playing < self._recovery_delay:
@@ -767,6 +772,7 @@ class SpeedLimiter(_PluginBase):
                    for i in range(start, start + 31))
 
     def _mapped_media_path(self, path: str) -> Optional[str]:
+        """把媒体服务器文件路径映射为 MoviePilot 可读的本地路径。"""
         if not isinstance(path, str) or not os.path.isabs(path):
             return None
         mappings = []
@@ -842,6 +848,7 @@ class SpeedLimiter(_PluginBase):
         last_timestamp = float("-inf")
 
         def packet(line):
+            """累计探测输出中的数据包时间与字节数。"""
             nonlocal first_timestamp, last_timestamp
             values = dict(part.split("=", 1) for part in line.split("|") if "=" in part)
             try:
@@ -869,6 +876,7 @@ class SpeedLimiter(_PluginBase):
         return buckets[:covered]
 
     def _playback_bitrate(self, session: dict) -> float:
+        """选择有效的片段预测码率，缺少数据时沿用服务器码率。"""
         item = session.get("NowPlayingItem") or {}
         fallback = self.__get_jellyfin_bitrate(session, item)
         state = session.get("PlayState") or {}
@@ -904,6 +912,7 @@ class SpeedLimiter(_PluginBase):
             generation = self._probe_generation
             cancel = self._probe_cancel
             def probe():
+                """后台更新区间缓存，在停用或任务过期时丢弃结果。"""
                 signature = None
                 try:
                     info = os.stat(path)
@@ -1338,6 +1347,7 @@ class SpeedLimiter(_PluginBase):
                 logger.info(f"{name} {limit_type}上传限速：{up} KB/s")
                 changes.append((name, up))
             except Exception:
+                all_restored = False
                 logger.warning(f"设置下载器 {name} 限速失败，下轮重试")
         # 同一轮里多个下载器的变化合并成一条通知，并按分类开关过滤。
         if self._notify and changes:
@@ -1346,7 +1356,7 @@ class SpeedLimiter(_PluginBase):
                 enabled = {"start": self._notify_play, "seek": self._notify_seek}.get(
                     reason, self._notify_bitrate)
             else:
-                stage = "已恢复" if all(up == 0 for _, up in changes) else "恢复中"
+                stage = "已恢复" if all_restored else "恢复中"
                 enabled = self._notify_recover
             if enabled:
                 # 单条通知单行显示，便于快速比对两台下载器的限速。

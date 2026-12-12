@@ -122,7 +122,7 @@ def test_unknown_errors_and_completed_results_are_not_reclassified():
 
 def test_reported_48_sites_have_three_failure_categories_and_keep_all_names():
     """回放 11 月 11 日的 48 站报告，失败从七组归为三组，全部站点及重试标记保留。"""
-    from app.modules.telegram.module import TelegramModule
+    from app.adapters.external.telegram import telegram_notification_rich_source
     from app.modules.telegram.telegram import Telegram
     from app.schemas.message import Message
 
@@ -145,7 +145,7 @@ def test_reported_48_sites_have_three_failure_categories_and_keep_all_names():
 
     message = Message(title="站点自动签到", text="完整原始结果", rich_content=content,
                       link="https://example.com/#/plugins?tab=installed&id=AutoSignIn")
-    chunks = Telegram._build_rich_message_chunks(TelegramModule._notification_rich_message(message))
+    chunks = Telegram._build_rich_message_chunks(*telegram_notification_rich_source(message))
     body = "".join(chunk["html"] for chunk in chunks)
     assert body.count("<h3>") == 3
     assert body.count("<li>") == 5
