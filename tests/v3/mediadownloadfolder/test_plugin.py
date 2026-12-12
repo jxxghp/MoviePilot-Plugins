@@ -417,6 +417,7 @@ def test_real_download_chain_accepts_folder_and_persists_actual_path(
     from app.chain.download import DownloadChain, submission
     from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
     from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
+    from app.db.models.downloadtask import DownloadTask
     from app.schemas.transfer import DownloaderTorrent
     from app.sdk.events import eventmanager
     from sqlalchemy import create_engine
@@ -446,12 +447,14 @@ def test_real_download_chain_accepts_folder_and_persists_actual_path(
     engine = create_engine(f"sqlite:///{tmp_path / 'history.db'}")
     DownloadHistory.__table__.create(engine)
     DownloadFiles.__table__.create(engine)
+    DownloadTask.__table__.create(engine)
     repository = TransactionalDownloadHistoryRepository(
         sync_session=sessionmaker(bind=engine), async_session=MagicMock(),
     )
     chain = object.__new__(DownloadChain)
     chain.runtime_config = SimpleNamespace(media_extensions=(".mkv",), video_extensions=(".mkv",))
     chain.download_history_repository = repository
+    chain.torrent_files = MagicMock(return_value=[])
     chain.durable_event_writer = None
     chain.eventmanager = MagicMock()
     chain._build_download_notification = MagicMock(return_value=None)

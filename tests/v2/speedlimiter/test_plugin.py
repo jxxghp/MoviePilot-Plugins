@@ -132,4 +132,5 @@ def test_polling_triggers_fixed_limit_without_webhook_or_bitrate(monkeypatch):
     plugin.check_playing_sessions()
 
     assert "activeWithinSeconds=120" in requested_urls[0]
-    assert captured == [{"limit_type": "播放", "upload_limit": 512, "download_limit": 1024}]
+    assert captured == [{"limit_type": "播放", "upload_limit": 512, "download_limit": 1024,
+                         "reason": "start", "bitrate": 0}]

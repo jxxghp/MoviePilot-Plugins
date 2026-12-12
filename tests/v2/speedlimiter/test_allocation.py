@@ -11,6 +11,7 @@ from app.plugins.speedlimiter import SpeedLimiter
 class Transmission:
     """保存原生十进制 KB/s 限速，记录每次修改。"""
     def __init__(self):
+        """初始化两种方向的原生限速和写入记录。"""
         self.session = SimpleNamespace(speed_limit_up=3000, speed_limit_up_enabled=True,
                                        speed_limit_down=123, speed_limit_down_enabled=False)
         self.writes = []
@@ -35,6 +36,8 @@ def clients(monkeypatch):
         'QB': SimpleNamespace(type='qbittorrent', instance=SimpleNamespace(qbc=SimpleNamespace(transfer=transfer))),
     }
     monkeypatch.setattr(SpeedLimiter, 'service_infos', property(lambda self: services))
+    monkeypatch.setattr(module, 'DownloaderHelper', lambda: SimpleNamespace(
+        get_configs=lambda **_kwargs: {name: object() for name in services}))
     p = SpeedLimiter()
     data = {}
     p.save_data = lambda key, value: data.update({key: value.copy()})
@@ -297,6 +300,7 @@ def test_snapshot_failure_never_leaves_unrecoverable_limits(monkeypatch):
 
 
 def test_configurable_recovery_step_remains_gradual(monkeypatch):
+    """配置的恢复步长只影响停播后的逐步放开。"""
     p, tr, _, _, _ = clients(monkeypatch)
     apply(p, 100_000)
     p._recovering = True
@@ -305,3 +309,108 @@ def test_configurable_recovery_step_remains_gradual(monkeypatch):
     old = tr.session.speed_limit_up
     p._SpeedLimiter__set_limiter(limit_type='未播放', upload_limit=0, download_limit=0)
     assert tr.session.speed_limit_up == old + 512
+
+
+def test_playback_budget_increase_is_applied_in_one_step(monkeypatch):
+    """播放中的预算调整不沿用停播恢复步长。"""
+    p, tr, _, _, _ = clients(monkeypatch)
+    apply(p, 100_000)
+    p._recovering = True
+    p._last_raise = module.time.monotonic()
+    apply(p, 2_500_000)
+    assert tr.session.speed_limit_up == 2489
+
+
+@pytest.mark.parametrize('reason,flag,stage', [
+    ('start', '_notify_play', '开播收紧'),
+    ('seek', '_notify_seek', '跳转收紧'),
+    ('bitrate', '_notify_bitrate', '码率调整'),
+])
+def test_notification_combines_downloaders_and_honors_stage_switch(monkeypatch, reason, flag, stage):
+    """每轮合并一条单行通知，分类开关只影响消息而不影响限速。"""
+    p, _, _, _, _ = clients(monkeypatch)
+    p._notify = True
+    p.post_message = Mock()
+    p._SpeedLimiter__set_limiter('播放', 100_000 / 1024, 0, reason=reason, bitrate=6_900_000)
+    p.post_message.assert_called_once()
+    message = p.post_message.call_args.kwargs
+    assert message['title'] == f'【播放限速·{stage}】'
+    assert message['text'] == '播放码率 6.9 Mbps｜TR 89 KB/s｜QB 10 KB/s'
+    p.post_message.reset_mock()
+    setattr(p, flag, False)
+    p._SpeedLimiter__set_limiter('播放', 2_500_000 / 1024, 0, reason=reason)
+    p.post_message.assert_not_called()
+
+
+def test_finite_baseline_reports_recovered_only_after_all_writes_succeed(monkeypatch):
+    """有限上限也可完成恢复，单台失败时不能提前宣告全部恢复。"""
+    p, tr, _, _, _ = clients(monkeypatch)
+    apply(p, 100_000)
+    p._notify = True
+    p.post_message = Mock()
+    p._recovering = True
+    p._recovery_step = 4096
+    real_write = tr.set_session
+    tr.set_session = Mock(side_effect=OSError())
+    p._SpeedLimiter__set_limiter('未播放', 0, 0)
+    assert p._recovering
+    assert p.post_message.call_args.kwargs['title'] == '【播放限速·恢复中】'
+    tr.set_session = real_write
+    p._last_raise = 0
+    p._SpeedLimiter__set_limiter('未播放', 0, 0)
+    assert not p._recovering
+    assert p.post_message.call_args.kwargs['title'] == '【播放限速·已恢复】'
+
+
+def test_renamed_downloader_is_removed_from_selection_caps_and_snapshots(monkeypatch):
+    """旧名称和对应上限不再阻塞现有下载器，清理结果持久化。"""
+    p, tr, _, _, data = clients(monkeypatch)
+    p._original['旧名称'] = {'upload': 100, 'download': 0}
+    p._applied['旧名称'] = {'upload': 1, 'download': None}
+    p.init_plugin(dict(enabled=True, downloader=['旧名称', 'TR', 'QB'], bandwidth=45,
+                       downloader_limits='旧名称=100\nTR=3000\nQB=500', allocation_mode='priority'))
+    assert p.get_state()
+    assert p._downloader == ['TR', 'QB']
+    assert '旧名称' not in p._caps
+    assert '旧名称' not in data['original_limits']
+    assert '旧名称' not in data['applied_limits']
+    apply(p, 100_000)
+    assert tr.session.speed_limit_up < 100
+
+
+def test_deselected_unavailable_downloader_keeps_pending_restore(monkeypatch):
+    """仍在配置中的离线下载器取消选择后保留恢复快照，连通后可重试。"""
+    p, tr, _, services, data = clients(monkeypatch)
+    apply(p, 100_000)
+    service = services.pop('TR')
+    monkeypatch.setattr(module, 'DownloaderHelper', lambda: SimpleNamespace(
+        get_configs=lambda **_kwargs: {'TR': object(), 'QB': object()}))
+    p.init_plugin(dict(enabled=True, downloader=['QB'], bandwidth=45))
+    assert data['original_limits']['TR']['upload'] == 3000
+    assert 'TR' in data['applied_limits']
+    services['TR'] = service
+    p.stop_service()
+    assert tr.session.speed_limit_up == 3000
+    assert data['original_limits'] == {}
+
+
+@pytest.mark.parametrize('minutes,jump,seeked', [(0, 11, True), (1, 30, False), (1, 61, True)])
+def test_seek_threshold_uses_configured_minutes(monkeypatch, minutes, jump, seeked):
+    """默认十秒与自定义分钟阈值按超出正常播放进度的差值判断跳转。"""
+    p, _, _, _, _ = clients(monkeypatch)
+    p._seek_guard_minutes = minutes
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    session = dict(Id='session', PlayState=dict(PositionTicks=0), NowPlayingItem=dict(Id='item'))
+    p._note_playback('emby', session)
+    clock[0] += 5
+    session['PlayState']['PositionTicks'] = (5 + jump) * 10_000_000
+    p._note_playback('emby', session)
+    assert p._playback_start_reason == ('seek' if seeked else 'start')
+    assert p._playback_started == (clock[0] if seeked else 1000.0)
+
+
+@pytest.mark.parametrize('speed,text', [(0, '不限速'), (100, '100 KB/s'), (2048, '2.0 MB/s')])
+def test_notification_speed_format(speed, text):
+    """通知中的限速保持小值可读并明确显示不限速。"""
+    assert SpeedLimiter._format_speed(speed) == text

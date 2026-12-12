@@ -29,7 +29,7 @@ class SpeedLimiter(_PluginBase):
     # 插件图标
     plugin_icon = "Librespeed_A.png"
     # 插件版本
-    plugin_version = "2.3.3"
+    plugin_version = "2.3.4"
     # 插件作者
     plugin_author = "Shurelol"
     # 作者主页
@@ -94,6 +94,12 @@ class SpeedLimiter(_PluginBase):
         self._probe_checked = {}
         self._probe_signatures = {}
         self._budget_log = None
+        self._notify_play = True
+        self._notify_bitrate = True
+        self._notify_recover = True
+        self._notify_seek = True
+        self._playback_start_reason = "start"
+        self._seek_guard_minutes = 0
 
     def init_plugin(self, config: dict = None):
         """串行更新配置，保留未恢复的快照供失败重试。"""
@@ -137,6 +143,13 @@ class SpeedLimiter(_PluginBase):
         if config:
             self._enabled = bool(config.get("enabled"))
             self._notify = config.get("notify")
+            # 分类通知开关：开播收紧、按码率调整、停播恢复各自可静音。
+            self._notify_play = bool(config.get("notify_play", True))
+            self._notify_bitrate = bool(config.get("notify_bitrate", True))
+            self._notify_recover = bool(config.get("notify_recover", True))
+            self._notify_seek = bool(config.get("notify_seek", True))
+            # 跳转收紧阈值：按分钟配置，0 表示沿用默认的 10 秒判定。
+            self._seek_guard_minutes = max(0.0, float(config.get("seek_guard_minutes") or 0))
             self._play_up_speed = float(config.get("play_up_speed")) if config.get("play_up_speed") else 0
             self._play_down_speed = float(config.get("play_down_speed")) if config.get("play_down_speed") else 0
             self._noplay_up_speed = float(config.get("noplay_up_speed")) if config.get("noplay_up_speed") else 0
@@ -165,11 +178,23 @@ class SpeedLimiter(_PluginBase):
             self._unlimited_ips["ipv4"] = config.get("ipv4") or ""
             self._unlimited_ips["ipv6"] = config.get("ipv6") or ""
 
-            self._downloader = config.get("downloader") or []
+            configured = DownloaderHelper().get_configs(include_disabled=True)
+            selected = config.get("downloader") or []
+            removed = set(selected) - set(configured)
+            self._downloader = [name for name in selected if name in configured]
+            self._caps = {name: cap for name, cap in self._caps.items() if name not in removed}
             if set(self._caps) - set(self._downloader):
                 self._enabled = False
                 logger.error("上传上限中有未选择的下载器")
             self._limit_enabled = self._limit_enabled or bool(self._caps)
+            # 只清理已删除或改名的下载器，取消选择后的失败恢复记录仍需保留。
+            stale = (set(self._original) | set(self._applied)) - set(configured)
+            if stale:
+                self._original = {k: v for k, v in self._original.items() if k not in stale}
+                self._applied = {k: v for k, v in self._applied.items() if k not in stale}
+                self.save_data("original_limits", self._original)
+                self.save_data("applied_limits", self._applied)
+                logger.info(f"已清理失效下载器快照：{', '.join(sorted(stale))}")
 
     def get_state(self) -> bool:
         """返回插件是否已启用。"""
@@ -247,6 +272,43 @@ class SpeedLimiter(_PluginBase):
                                         }
                                     }
                                 ]
+                            }
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'notify_play', 'label': '通知：开播收紧'}
+                                }]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'notify_bitrate', 'label': '通知：码率调整'}
+                                }]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'notify_seek', 'label': '通知：跳转收紧'}
+                                }]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 3},
+                                'content': [{
+                                    'component': 'VSwitch',
+                                    'props': {'model': 'notify_recover', 'label': '通知：恢复过程'}
+                                }]
                             }
                         ]
                     },
@@ -472,6 +534,11 @@ class SpeedLimiter(_PluginBase):
             "overhead": 1.25,
             "recovery_delay": 30,
             "notify": True,
+            "notify_play": True,
+            "notify_bitrate": True,
+            "notify_recover": True,
+            "notify_seek": True,
+            "seek_guard_minutes": 0,
             "downloader": [],
             "play_up_speed": None,
             "play_down_speed": None,
@@ -500,6 +567,8 @@ class SpeedLimiter(_PluginBase):
             ("VTextField", "recovery_delay", "停止后等待（秒）", {"type": "number", "min": 0}),
             ("VTextarea", "downloader_limits", "下载器上传上限（KB/s）", {
                 "placeholder": "下载器名称=3000", "rows": 2}),
+            ("VTextField", "seek_guard_minutes", "跳转收紧阈值（分钟，0=默认10秒）",
+             {"type": "number", "min": 0, "step": 1}),
         ]
         return [{"component": "VRow", "content": [
             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
@@ -657,10 +726,13 @@ class SpeedLimiter(_PluginBase):
         if has_remote_playback:
             if self._last_playing is None or now - self._last_playing > self._recovery_delay + self._interval:
                 self._playback_started = now
+                self._playback_start_reason = "start"
             self._last_playing = now
             self._recovering = True
             # 刚开播或缺少码率时先让出带宽，避免缓存不足反过来低估需求。
-            if self._auto_limit and (not total_bit_rate or now - self._playback_started < 15):
+            detected_bit_rate = total_bit_rate
+            guard = self._auto_limit and (not total_bit_rate or now - self._playback_started < 15)
+            if guard:
                 total_bit_rate = max(total_bit_rate, self._bandwidth)
             logger.debug(f"外网播放总比特率：{total_bit_rate}")
             # 开启智能限速计算上传限速
@@ -669,15 +741,26 @@ class SpeedLimiter(_PluginBase):
             else:
                 play_up_speed = self._play_up_speed
 
-            # 当前正在播放，开始限速
+            # 当前正在播放，开始限速；区分开播保护收紧与按码率调整。
             self.__set_limiter(limit_type="播放", upload_limit=play_up_speed,
-                               download_limit=self._play_down_speed)
+                               download_limit=self._play_down_speed,
+                               reason=(self._playback_start_reason if now - self._playback_started < 15 else "bitrate"),
+                               bitrate=detected_bit_rate)
         else:
             if self._last_playing is not None and now - self._last_playing < self._recovery_delay:
                 return
             # 暂停或换集保留限速一段时间，再逐步恢复。
             self.__set_limiter(limit_type="未播放", upload_limit=self._noplay_up_speed,
-                               download_limit=self._noplay_down_speed)
+                               download_limit=self._noplay_down_speed, reason="recover")
+
+    @staticmethod
+    def _format_speed(kb: int) -> str:
+        """把 KB/s 格式化为便于阅读的 KB/s 或 MB/s。"""
+        if not kb:
+            return "不限速"
+        if kb >= 1024:
+            return f"{kb / 1024:.1f} MB/s"
+        return f"{kb} KB/s"
 
     @staticmethod
     def segment_rate(buckets: list, offset: float) -> float:
@@ -689,6 +772,7 @@ class SpeedLimiter(_PluginBase):
                    for i in range(start, start + 31))
 
     def _mapped_media_path(self, path: str) -> Optional[str]:
+        """把媒体服务器文件路径映射为 MoviePilot 可读的本地路径。"""
         if not isinstance(path, str) or not os.path.isabs(path):
             return None
         mappings = []
@@ -764,6 +848,7 @@ class SpeedLimiter(_PluginBase):
         last_timestamp = float("-inf")
 
         def packet(line):
+            """累计探测输出中的数据包时间与字节数。"""
             nonlocal first_timestamp, last_timestamp
             values = dict(part.split("=", 1) for part in line.split("|") if "=" in part)
             try:
@@ -791,6 +876,7 @@ class SpeedLimiter(_PluginBase):
         return buckets[:covered]
 
     def _playback_bitrate(self, session: dict) -> float:
+        """选择有效的片段预测码率，缺少数据时沿用服务器码率。"""
         item = session.get("NowPlayingItem") or {}
         fallback = self.__get_jellyfin_bitrate(session, item)
         state = session.get("PlayState") or {}
@@ -826,6 +912,7 @@ class SpeedLimiter(_PluginBase):
             generation = self._probe_generation
             cancel = self._probe_cancel
             def probe():
+                """后台更新区间缓存，在停用或任务过期时丢弃结果。"""
                 signature = None
                 try:
                     info = os.stat(path)
@@ -872,10 +959,16 @@ class SpeedLimiter(_PluginBase):
         previous = self._session_positions.get(key)
         if position is not None:
             position = float(position) / 10000000
-        if (previous is None or now - previous[0] > self._interval * 2.5
-                or (position is not None and previous[1] is not None
-                    and abs(position - previous[1] - (now - previous[0])) > 10)):
+        # 跳转判定阈值：配置了分钟数就用它，0 时沿用默认 10 秒。
+        seek_threshold = max(10.0, self._seek_guard_minutes * 60) if self._seek_guard_minutes else 10.0
+        seeked = bool(
+            previous is not None and position is not None and previous[1] is not None
+            and abs(position - previous[1] - (now - previous[0])) > seek_threshold
+        )
+        if previous is None or now - previous[0] > self._interval * 2.5 or seeked:
             self._playback_started = now
+            # 记录本次保护期来源，用于区分"开播"与"跳转"两种收紧通知。
+            self._playback_start_reason = "seek" if seeked else "start"
         self._session_positions[key] = (now, position)
         self._session_positions = {k: v for k, v in self._session_positions.items() if now - v[0] < 300}
 
@@ -1172,7 +1265,8 @@ class SpeedLimiter(_PluginBase):
             raise RuntimeError("下载器未应用限速")
         return actual
 
-    def __set_limiter(self, limit_type: str, upload_limit: float, download_limit: float):
+    def __set_limiter(self, limit_type: str, upload_limit: float, download_limit: float,
+                      reason: Optional[str] = None, bitrate: Optional[float] = None):
         """保留各下载器上限，逐个确认写入；失败项留待下轮重试。"""
         services = self.service_infos or {}
         names = [name for name in self._downloader if name in services]
@@ -1224,13 +1318,16 @@ class SpeedLimiter(_PluginBase):
         can_raise = time.monotonic() - self._last_raise >= self._interval * .9
         raised = False
         all_restored = True
+        changes: List[Tuple[str, int]] = []
         for name, target, unit in zip(valid, targets, units):
             service = services[name]
             up = int(target / unit)
             if limit_type == "播放" and self._auto_limit:
                 up = max(1, up)  # 0 在两个下载器中都表示不限速。
             previous = self._applied.get(name)
-            if previous and self._recovering and previous["upload"] > 0 and (up == 0 or up > previous["upload"]):
+            # 渐进恢复只用于停播后的放开；播放中要一次到位，否则会连续发出多条码率调整通知。
+            if (limit_type == "未播放" and previous and self._recovering
+                    and previous["upload"] > 0 and (up == 0 or up > previous["upload"])):
                 unlimited = up == 0
                 ceiling = up or self._bandwidth / 8 / unit
                 next_up = min(ceiling, previous["upload"] + self._recovery_step) if can_raise else previous["upload"]
@@ -1248,11 +1345,27 @@ class SpeedLimiter(_PluginBase):
                 self.save_data("applied_limits", self._applied)
                 self._write_limits(service, down, up)
                 logger.info(f"{name} {limit_type}上传限速：{up} KB/s")
-                if self._notify:
-                    self.post_message(mtype=NotificationType.MediaServer, title="【播放限速】",
-                                      text=f"{name} 上传：{up} KB/s")
+                changes.append((name, up))
             except Exception:
+                all_restored = False
                 logger.warning(f"设置下载器 {name} 限速失败，下轮重试")
+        # 同一轮里多个下载器的变化合并成一条通知，并按分类开关过滤。
+        if self._notify and changes:
+            if limit_type == "播放":
+                stage = {"start": "开播收紧", "seek": "跳转收紧"}.get(reason, "码率调整")
+                enabled = {"start": self._notify_play, "seek": self._notify_seek}.get(
+                    reason, self._notify_bitrate)
+            else:
+                stage = "已恢复" if all_restored else "恢复中"
+                enabled = self._notify_recover
+            if enabled:
+                # 单条通知单行显示，便于快速比对两台下载器的限速。
+                parts = []
+                if limit_type == "播放" and bitrate:
+                    parts.append(f"播放码率 {bitrate / 1000000:.1f} Mbps")
+                parts.extend(f"{name} {self._format_speed(up)}" for name, up in changes)
+                self.post_message(mtype=NotificationType.MediaServer,
+                                  title=f"【播放限速·{stage}】", text="｜".join(parts))
         if raised:
             self._last_raise = time.monotonic()
         if limit_type == "未播放" and all_restored:
