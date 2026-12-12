@@ -96,7 +96,7 @@ def test_47_site_report_has_compact_groups_and_native_telegram_hierarchy():
     import json
     from pathlib import Path
 
-    from app.modules.telegram.module import TelegramModule
+    from app.adapters.external.telegram import telegram_notification_rich_source
     from app.modules.telegram.telegram import Telegram
     from app.schemas.message import Message
 
@@ -109,7 +109,7 @@ def test_47_site_report_has_compact_groups_and_native_telegram_hierarchy():
     assert cookie_group.text == "我堡 ↻、藏宝阁 ↻、冬樱 ↻、烧包乐园 ↻、1PTBA ↻、铂金学院 ↻、AGSVPT ↻"
     message = Message(title="站点自动签到", text="原有完整结果", rich_content=content,
                       link="https://example.com/#/plugins?tab=installed&id=AutoSignIn")
-    chunks = Telegram._build_rich_message_chunks(TelegramModule._notification_rich_message(message))
+    chunks = Telegram._build_rich_message_chunks(*telegram_notification_rich_source(message))
     body = "".join(chunk["html"] for chunk in chunks)
     assert body.count("<h3>") == 3
     assert body.count("<li>") == 5
