@@ -134,3 +134,35 @@ def test_polling_triggers_fixed_limit_without_webhook_or_bitrate(monkeypatch):
     assert "activeWithinSeconds=120" in requested_urls[0]
     assert captured == [{"limit_type": "播放", "upload_limit": 512, "download_limit": 1024,
                          "reason": "start", "bitrate": 0}]
+
+
+def test_exclude_path_accepts_legacy_text_and_new_list():
+    """不限速路径同时兼容旧的多行文本与新的列表配置。"""
+    plugin = _plugin()
+    plugin._exclude_path = "/media/movies\n /media/shows\n"
+    assert plugin._SpeedLimiter__path_excluded("/media/movies/title.mkv")
+    assert not plugin._SpeedLimiter__path_excluded("/downloads/title.mkv")
+    plugin._exclude_path = ["/media/shows"]
+    assert plugin._SpeedLimiter__path_excluded("/media/shows/season.mkv")
+
+
+def test_exclude_path_form_uses_authenticated_library_helpers(monkeypatch):
+    """媒体库表单复用服务模块的认证方法，并保留自定义路径。"""
+    class Emby:
+        """提供标准化媒体库目录的测试媒体服务器。"""
+
+        @staticmethod
+        def get_emby_virtual_folders():
+            """返回一个媒体库路径。"""
+            return [{"Path": ["/media/movies"]}]
+
+    service = SimpleNamespace(type="emby", instance=Emby())
+    monkeypatch.setattr(speedlimiter_module, "MediaServerHelper", lambda: SimpleNamespace(
+        get_services=lambda: {"emby": service},
+    ))
+    plugin = _plugin()
+    plugin._exclude_path = ["/custom"]
+    field = plugin._exclude_path_form()[0]
+    assert field["component"] == "VCombobox"
+    assert field["props"]["closable-chips"] is True
+    assert {item["value"] for item in field["props"]["items"]} == {"/media/movies", "/custom"}
