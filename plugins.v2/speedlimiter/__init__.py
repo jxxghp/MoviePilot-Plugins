@@ -29,7 +29,7 @@ class SpeedLimiter(_PluginBase):
     # 插件图标
     plugin_icon = "Librespeed_A.png"
     # 插件版本
-    plugin_version = "2.3.4"
+    plugin_version = "2.4.0"
     # 插件作者
     plugin_author = "Shurelol"
     # 作者主页
@@ -61,12 +61,19 @@ class SpeedLimiter(_PluginBase):
     _unlimited_ips = {}
     # 当前限速状态
     _current_state = ""
-    _exclude_path = ""
+    # 不限速路径；同时兼容旧的“多行文本”与新的“多选列表”配置
+    _exclude_path: List[str] = []
+    # 打开设置页时读取媒体库路径的缓存时间与等待上限
+    _LIBRARY_CACHE_SECONDS = 600
+    _LIBRARY_QUERY_TIMEOUT = 3
 
     def __init__(self):
         """隔离实例状态，串行处理轮询、Webhook 和停用。"""
         super().__init__()
         self._lock = threading.RLock()
+        # 媒体库路径多选缓存，避免每次打开设置页都请求媒体服务器
+        self._library_items: List[dict] = []
+        self._library_items_at = 0.0
         self._original = {}
         self._applied = {}
         self._last_playing = None
@@ -155,7 +162,15 @@ class SpeedLimiter(_PluginBase):
             self._noplay_up_speed = float(config.get("noplay_up_speed")) if config.get("noplay_up_speed") else 0
             self._noplay_down_speed = float(config.get("noplay_down_speed")) if config.get("noplay_down_speed") else 0
             self._current_state = f"U:{self._noplay_up_speed},D:{self._noplay_down_speed}"
-            self._exclude_path = config.get("exclude_path")
+            # 不限速路径：兼容旧的多行文本与新配置的多选列表，并丢弃空项
+            raw_exclude = config.get("exclude_path")
+            if isinstance(raw_exclude, str):
+                exclude_paths = [line.strip() for line in raw_exclude.splitlines() if line.strip()]
+            elif isinstance(raw_exclude, (list, tuple, set)):
+                exclude_paths = [str(item).strip() for item in raw_exclude if str(item).strip()]
+            else:
+                exclude_paths = []
+            self._exclude_path = exclude_paths
 
             try:
                 # 总带宽
@@ -508,14 +523,7 @@ class SpeedLimiter(_PluginBase):
                                     'md': 6
                                 },
                                 'content': [
-                                    {
-                                        'component': 'VTextField',
-                                        'props': {
-                                            'model': 'exclude_path',
-                                            'label': '不限速路径',
-                                            'placeholder': '包含该路径的媒体不限速,多个请换行'
-                                        }
-                                    }
+                                    *self._exclude_path_form()
                                 ]
                             }
                         ]
@@ -548,8 +556,87 @@ class SpeedLimiter(_PluginBase):
             "allocation_ratio": "",
             "ipv4": "",
             "ipv6": "",
-            "exclude_path": ""
+            "exclude_path": []
         }
+
+    def _exclude_path_form(self) -> List[dict]:
+        """
+        生成“不限速路径”表单：媒体库路径可直接多选。
+
+        读取不到媒体库时退回文本框，保证设置页始终能打开，
+        也允许手工填写媒体库之外的路径。
+        """
+        items = self._library_path_items()
+        if not items:
+            return [{
+                'component': 'VTextField',
+                'props': {
+                    'model': 'exclude_path',
+                    'label': '不限速路径',
+                    'placeholder': '包含该路径的媒体不限速,多个请换行'
+                }
+            }]
+        return [{
+            'component': 'VSelect',
+            'props': {
+                'model': 'exclude_path',
+                'label': '不限速路径',
+                'multiple': True,
+                'chips': True,
+                'clearable': True,
+                'deletableChips': True,
+                'items': items,
+                'hint': '选择媒体库路径，命中即跳过限速',
+                'persistentHint': True
+            }
+        }]
+
+    def _library_path_items(self) -> List[dict]:
+        """
+        读取媒体服务器的媒体库路径，供“不限速路径”多选。
+
+        结果缓存 10 分钟；读取放在独立线程且最多等待 3 秒，
+        任何异常都只记录日志并沿用上次结果，避免拖慢设置页。
+        """
+        now = time.monotonic()
+        if self._library_items and now - self._library_items_at < self._LIBRARY_CACHE_SECONDS:
+            return self._library_items
+        collected: List[dict] = []
+        seen: set = set()
+
+        def collect() -> None:
+            """按服务器类型查询媒体库列表，失败时只记录日志。"""
+            try:
+                services = MediaServerHelper().get_services() or {}
+            except Exception as err:
+                logger.warning(f"读取媒体服务器失败，不限速路径退回文本框：{err}")
+                return
+            for service in services.values():
+                try:
+                    if service.type == "emby":
+                        res = service.instance.get_data("[HOST]emby/Library/VirtualFolders?api_key=[APIKEY]")
+                    elif service.type == "jellyfin":
+                        res = service.instance.get_data("[HOST]Library/VirtualFolders?api_key=[APIKEY]")
+                    else:
+                        continue
+                    if not res or res.status_code != 200:
+                        continue
+                    for folder in res.json() or []:
+                        for location in folder.get("Locations") or []:
+                            path = str(location or "").strip()
+                            if path and path not in seen:
+                                seen.add(path)
+                                collected.append({"title": path, "value": path})
+                except Exception as err:
+                    logger.warning(f"读取媒体库路径失败（{service.type}）：{err}")
+
+        worker = threading.Thread(target=collect, name="speedlimiter-libraries", daemon=True)
+        worker.start()
+        worker.join(self._LIBRARY_QUERY_TIMEOUT)
+        if collected:
+            self._library_items = collected
+            self._library_items_at = time.monotonic()
+        return self._library_items or collected
 
     @staticmethod
     def _allocation_form() -> list:
@@ -1174,9 +1261,7 @@ class SpeedLimiter(_PluginBase):
         """
         if not self._exclude_path or not path:
             return False
-        exclude_paths = [exclude_path.strip() for exclude_path in self._exclude_path.splitlines()
-                         if exclude_path.strip()]
-        for exclude_path in exclude_paths:
+        for exclude_path in self._exclude_path:
             if exclude_path in path:
                 logger.info(f"{path} 在不限速路径：{exclude_path} 内，跳过限速")
                 return True
