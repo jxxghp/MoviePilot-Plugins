@@ -841,6 +841,28 @@ def test_dead_swarm_torrent_is_not_treated_as_incomplete(reseed, monkeypatch):
                            [_completed(SEED_HASH)], monkeypatch) == [SEED_HASH]
 
 
+def test_seed_batches_are_split_by_50(reseed, monkeypatch):
+    """单批 50 个种子，避免大批次在接口高峰期拖过读超时。"""
+    plugin = reseed.plugin
+    plugin._hash_names = {}
+    plugin._notify = False
+    service = reseed.service
+    torrents = [_completed(hashlib.sha1(f"seed-{i}".encode()).hexdigest()) for i in range(120)]
+    batches = []
+    service.instance.get_completed_torrents.return_value = torrents
+    monkeypatch.setattr(
+        plugin, "_IYUUAutoSeed__seed_torrents",
+        lambda hash_strs, service, completed_hashes_downloader:
+        batches.append(len(hash_strs)))
+    monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)
+    monkeypatch.setattr(type(plugin), "service_infos",
+                        property(lambda self: {"QB": service}), raising=True)
+
+    plugin.auto_seed()
+    assert batches == [50, 50, 20]
+
+
 def test_incomplete_torrent_is_still_skipped(reseed, monkeypatch):
     """只勾选部分文件的任务照旧排除：qB 的 completed 只算勾选字节，total_size 是全部文件。"""
     assert _entered_hashes(reseed.plugin, reseed.service,
