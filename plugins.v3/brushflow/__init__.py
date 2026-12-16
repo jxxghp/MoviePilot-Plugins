@@ -222,7 +222,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.7"
+    plugin_version = "6.1.8"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -1851,6 +1851,12 @@ class BrushFlow(_PluginBase):
             or not task.del_no_free
             or self._torrent_complete(torrent_info)
         ):
+            return False, ""
+        if not torrent_task.get("freedate"):
+            # 站点未提供促销截止时间时无法判断是否到期，记录警告后跳过，由其他删除条件处理。
+            logger.warning(
+                f"配置了‘删除促销过期的未完成下载’，但未获取到种子 {torrent_task.get('title')} 的促销截止时间，跳过"
+            )
             return False, ""
         expiry = self._promotion_expiry_at(torrent_task.get("freedate"), task.timezone_offset)
         if not expiry:

@@ -56,6 +56,18 @@ def test_real_progress_controls_refresh_and_delete_rules(runtime, progress, down
     assert plugin._BrushFlow__evaluate_conditions_for_delete(info, record)[0] is (not complete)
 
 
+def test_missing_freedate_warns_and_skips_promotion_delete(runtime):
+    """未完成种子缺少促销截止时间时提示具体种子并跳过促销过期判定。"""
+    plugin, _, torrent, record = runtime
+    torrent.update(progress=.5, downloaded=50)
+    record["freedate"] = None
+    info = plugin._BrushFlow__get_torrent_info(torrent)
+    with patch(f"{BrushFlow.__module__}.logger") as logger:
+        assert plugin._BrushFlow__promotion_expired(info, record) == (False, "")
+    logger.warning.assert_called_once()
+    assert record["title"] in logger.warning.call_args.args[0]
+
+
 def test_global_dynamic_candidates_use_real_completion(runtime):
     """全局动态删种正确识别已完成的零流量种子，且不误标超时或促销到期。"""
     plugin, _, _, record = runtime
