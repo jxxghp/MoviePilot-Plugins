@@ -1,10 +1,16 @@
 """汇总站点任务的语义结果，渠道能力、转义及消息分段由宿主处理。"""
 
 import re
-from typing import List
+from typing import Any, Dict, List, Tuple
 
 from app.plugins.autosignin.result import SiteResult, merge_failure_messages
-from app.schemas.message import NotificationBlock, NotificationContent
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 _DETAIL_LIMIT = 160
 _NAME_LIMIT = 60
@@ -72,7 +78,7 @@ def _failure_reason(message: str) -> str:
     return reason or "未返回具体失败原因"
 
 
-def _group_results(rows: list, retry_ids: list) -> List[NotificationBlock]:
+def _group_results(rows: list, retry_ids: list) -> List[Tuple[str, str]]:
     """同一状态内按失败类别或成功原因归并，保留所有站点及各自重试标记。"""
     reasons: dict[str, list[str]] = {}
     for site_id, result in rows:
@@ -82,8 +88,30 @@ def _group_results(rows: list, retry_ids: list) -> List[NotificationBlock]:
         if site_id in retry_ids:
             name += " ↻"
         reasons.setdefault(reason, []).append(name)
-    return [NotificationBlock(title=_compact(reason, _DETAIL_LIMIT), text="、".join(names))
-            for reason, names in reasons.items()]
+    return [(_compact(reason, _DETAIL_LIMIT), "、".join(names)) for reason, names in reasons.items()]
+
+
+def _format_group_lines(rows: list, retry_ids: list) -> str:
+    """将同一状态内归并后的原因与站点列表拼成紧凑多行文本。"""
+    return "\n".join(
+        f"{reason}：{names}" if reason else names
+        for reason, names in _group_results(rows, retry_ids)
+    )
+
+
+def build_template_vars(day: str, action: str, results: List[SiteResult],
+                        total: int, retry_ids: list) -> Dict[str, Any]:
+    """构造传递给插件通知模板的基础 JSON 变量，与结构化通知口径一致。"""
+    return {
+        "day": day,
+        "action": action,
+        "total": total,
+        "executed": len(results),
+        "succeeded": sum(1 for result in results if result.success),
+        "login_only": sum(1 for result in results if result.logged_in and not result.success),
+        "failed": sum(1 for result in results if not result.completed),
+        "retry_count": len(retry_ids),
+    }
 
 
 def build_notification_content(day: str, action: str, results: List[SiteResult],
@@ -94,19 +122,95 @@ def build_notification_content(day: str, action: str, results: List[SiteResult],
                   if result.logged_in and not result.success]
     succeeded = [(site_id, result) for site_id, result in zip(site_ids, results) if result.success]
     success_label = "确认签到" if action == "签到" else "确认登录"
-    login_label = "🟡 仅确认登录 · 签到未确认" if action == "签到" else "🟡 仅确认登录访问"
-    groups = [("❌ 登录或访问失败", failed), (login_label, login_only),
-              (f"✅ {success_label}成功", succeeded)]
-    blocks = [NotificationBlock(text=f"📅 {day} · 本次{action}结果"),
-              NotificationBlock(title=f"{success_label} {len(succeeded)}  ·  仅登录 {len(login_only)}  ·  失败 {len(failed)}",
-                                text=f"已选 {total}  /  本次 {len(results)}  /  下次执行 {len(retry_ids)}")]
-    for label, rows in groups:
-        if not rows:
-            continue
-        blocks.append(NotificationBlock(title=f"{label} · {len(rows)}"))
-        blocks.extend(_group_results(rows, retry_ids))
-    footer = "💡 仅登录不计入签到成功。" if action == "签到" else "💡 本次执行为登录保号。"
+    mode_label = f"自动{action}" if action == "签到" else "模拟登录"
+    login_label = "仅确认登录 · 签到未确认" if action == "签到" else "仅确认登录访问"
+    fields = [
+        NotificationField("日期", day),
+        NotificationField("方式", mode_label),
+        NotificationField("已选", f"{total} 个"),
+        NotificationField("本次", f"{len(results)} 个"),
+        NotificationField(success_label, f"{len(succeeded)} 个"),
+        NotificationField("仅登录", f"{len(login_only)} 个"),
+        NotificationField("失败", f"{len(failed)} 个"),
+        NotificationField("下次执行", f"{len(retry_ids)} 个"),
+    ]
+    blocks: List[NotificationBlock] = []
+    if failed:
+        blocks.append(NotificationBlock(
+            title=f"登录或访问失败 · {len(failed)}",
+            text=_format_group_lines(failed, retry_ids),
+            collapsed=False,
+        ))
+    if login_only:
+        blocks.append(NotificationBlock(
+            title=f"{login_label} · {len(login_only)}",
+            text=_format_group_lines(login_only, retry_ids),
+            collapsed=True,
+        ))
+    if succeeded:
+        blocks.append(NotificationBlock(
+            title=f"{success_label}成功 · {len(succeeded)}",
+            text=_format_group_lines(succeeded, retry_ids),
+            collapsed=True,
+        ))
+    footer = "仅登录不计入签到成功。" if action == "签到" else "本次执行为登录保号。"
     if retry_ids:
         footer += "↻ 表示下次执行。"
-    blocks.append(NotificationBlock(text=footer))
-    return NotificationContent(title=f"站点自动{action}", blocks=blocks)
+    return NotificationContent(title=f"站点自动{action}", fields=fields, blocks=blocks, footer=footer)
+
+
+def build_notification_types() -> List[PluginNotificationType]:
+    """声明签到与模拟登录两类结果通知及预览样本，不访问网络或运行时数据。"""
+    signin_results = [
+        SiteResult("示例站A", "签到成功", True, True),
+        SiteResult("示例站B", "登录成功，签到未确认", False, True),
+        SiteResult("示例站C", "Cookie已失效", False, False),
+    ]
+    signin_text = (
+        "全部签到数量: 3 \n"
+        "本次签到数量: 3 \n"
+        "下次签到数量: 1 \n"
+        "确认签到成功: 1 \n"
+        "仅确认登录: 1 \n"
+        "登录或访问失败: 1 \n"
+        "【示例站B】登录成功，签到未确认\n"
+        "【示例站A】签到成功\n"
+        "【示例站C】Cookie已失效"
+    )
+    login_results = [
+        SiteResult("示例站A", "登录成功", True, True),
+        SiteResult("示例站B", "无法打开网站！", False, False),
+    ]
+    login_text = (
+        "全部登录数量: 2 \n"
+        "本次登录数量: 2 \n"
+        "下次登录数量: 1 \n"
+        "确认登录成功: 1 \n"
+        "登录或访问失败: 1 \n"
+        "【示例站A】登录成功\n"
+        "【示例站B】无法打开网站！"
+    )
+    return [
+        PluginNotificationType(
+            type="signin",
+            name="站点自动签到结果",
+            description="执行站点自动签到后发送结果汇总。",
+            sample=PluginNotificationSample(
+                title="【站点自动签到】",
+                text=signin_text,
+                content=build_notification_content("2026-11-11", "签到", signin_results, 3, [3], [1, 2, 3]),
+                variables=build_template_vars("2026-11-11", "签到", signin_results, 3, [3]),
+            ),
+        ),
+        PluginNotificationType(
+            type="login",
+            name="站点模拟登录结果",
+            description="执行站点模拟登录后发送结果汇总。",
+            sample=PluginNotificationSample(
+                title="【站点自动登录】",
+                text=login_text,
+                content=build_notification_content("2026-11-11", "登录", login_results, 2, [2], [1, 2]),
+                variables=build_template_vars("2026-11-11", "登录", login_results, 2, [2]),
+            ),
+        ),
+    ]
