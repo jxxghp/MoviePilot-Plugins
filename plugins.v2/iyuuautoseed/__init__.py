@@ -45,7 +45,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.36"
+    plugin_version = "2.37"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1638,7 +1638,7 @@ class IYUUAutoSeed(_PluginBase):
                 hash_strs.sort(key=lambda item: 1 if self._permanent_error_caches.get(item["hash"]) else 0)
                 logger.info(f"总共需要辅种的种子数：{len(hash_strs)}")
                 # 分组处理，减少 IYUU API 请求次数
-                chunk_size = 200
+                chunk_size = 50
                 for i in range(0, len(hash_strs), chunk_size):
                     if self._iyuu_aborted:
                         logger.warning(f"IYUU 接口异常，{downloader} 剩余批次本轮跳过 ...")
