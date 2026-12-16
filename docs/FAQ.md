@@ -27,3 +27,4 @@
 - [20. 如何让媒体来源接入自动分类？](./faq/20-media-classification.md)
 - [21. 如何通过插件匹配和下载音乐歌词？](./faq/21-register-lyrics-provider.md)
 - [22. 如何通过插件提供智能助手形象？](./faq/22-register-agent-pet.md)
+- [23. 如何在插件中发送富文本通知并接入通知模板？](./faq/23-rich-notification.md)
