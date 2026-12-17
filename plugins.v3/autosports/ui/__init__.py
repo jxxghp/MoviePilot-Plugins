@@ -340,7 +340,6 @@ class Ui:
                                 'component': 'VCol',
                                 'props': {
                                     'cols': 12,
-                                    'md': 6
                                 },
                                 'content': [
                                     {
@@ -349,6 +348,32 @@ class Ui:
                                             'model': 'football_apikey',
                                             'label': '比赛元数据 API key (请前往 football-data.org 自行获取)',
                                             'placeholder': '请输入 football-data.org 上有效的 API key'
+                                        }
+                                    }
+                                ]
+                            },
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSelect',
+                                        'props': {
+                                            'model': 'recent_seasons',
+                                            'label': '自动下载赛季范围',
+                                            'items': [
+                                                {'title': '最近一赛季（默认）', 'value': 1},
+                                                {'title': '最近两赛季', 'value': 2},
+                                                {'title': '最近三赛季', 'value': 3},
+                                            ],
                                         }
                                     }
                                 ]
@@ -691,6 +716,7 @@ class Ui:
             "clear": False,
             "filter": False,
             "filter_builtin_search": False,
+            "recent_seasons": 1,
             "action": "download",
             "save_path": "",
             "dest_path": "",
