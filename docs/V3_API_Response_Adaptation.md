@@ -14,6 +14,12 @@
 单独建立 V3 实现。媒体身份、链职责和插件数据迁移仍请同时参阅
 [V2 插件迁移到 V3](./V3_Plugin_Adaptation.md)。
 
+存储选择器还有独立的身份合同：原始 REST `GET /storage/options` 的 `data` 返回全部
+脱敏 `id/type/name`；Web 插件 SDK `catalogs.storages()` 默认仍返回每种类型的首项，
+以类型作为 `id`。需要全部实例时显式传 `{ instances: true }`，并保留选择结果的完整
+`FileItem`。详见 [存储多实例开发](./storage-instances.md)，不要把 SDK 的旧默认投影
+误当成 REST 响应结构。
+
 ## 1. 宿主 API 与插件 API 的边界
 
 MoviePilot 宿主自身的普通 JSON API 固定使用三个顶层字段：

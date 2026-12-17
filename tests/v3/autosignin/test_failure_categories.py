@@ -13,6 +13,11 @@ from app.plugins.autosignin.notification import build_notification_content
 from app.plugins.autosignin.result import SiteResult
 
 
+def _parse_group_lines(text: str) -> list[tuple[str, str]]:
+    """按行解析分组段落中的“原因：站点列表”条目。"""
+    return [tuple(line.split("：", 1)) for line in text.splitlines()]
+
+
 @pytest.mark.parametrize("message", [
     "Cookie已失效",
     "签到失败，Cookie失效",
@@ -43,7 +48,7 @@ def test_login_failures_share_one_semantic_group(message):
     """登录证据缺失与凭据失效共用中性分类，不受附带 404、前缀、大小写和顺序影响。"""
     result = SiteResult("测试站", message, False)
     content = build_notification_content("2026-11-11", "签到", [result], 1, [1], [1])
-    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [
+    assert _parse_group_lines(content.blocks[0].text) == [
         ("Cookie / Token / 登录状态异常", "测试站 ↻"),
     ]
     assert result.message == message
@@ -76,7 +81,7 @@ def test_other_known_failures_keep_separate_categories(messages, expected):
     results = [SiteResult(f"站点{index}", message, False) for index, message in enumerate(messages)]
     ids = list(range(len(results)))
     content = build_notification_content("2026-11-11", "签到", results, len(results), [], ids)
-    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [
+    assert _parse_group_lines(content.blocks[0].text) == [
         (expected, "、".join(result.site_name for result in results)),
     ]
 
@@ -102,7 +107,7 @@ def test_other_known_failures_keep_separate_categories(messages, expected):
 def test_specific_causes_take_priority_over_missing_login_evidence(message, expected):
     """未识别登录只是证据不足，不能覆盖明确的配置、防护、网络或站点错误。"""
     content = build_notification_content("2026-11-11", "签到", [SiteResult("测试站", message, False)], 1, [], [1])
-    assert content.blocks[3].title == expected
+    assert _parse_group_lines(content.blocks[0].text) == [(expected, "测试站")]
 
 
 def test_unknown_errors_and_completed_results_are_not_reclassified():
@@ -113,42 +118,62 @@ def test_unknown_errors_and_completed_results_are_not_reclassified():
     results = failed + [SiteResult("成功站", "Cookie更新后签到成功", True, True),
                         SiteResult("保号站", "登录成功，签到未确认", False, True)]
     content = build_notification_content("2026-11-11", "签到", results, len(results), [], list(range(len(results))))
-    assert [block.title for block in content.blocks[3:6]] == messages[:3]
-    assert [block.text for block in content.blocks[3:8]] == [result.site_name for result in failed]
-    assert any(block.title == "Cookie更新后签到成功" and block.text == "成功站" for block in content.blocks)
-    assert any(block.title == "登录成功，签到未确认" and block.text == "保号站" for block in content.blocks)
-    assert content.blocks[1].title == "确认签到 1  ·  仅登录 1  ·  失败 5"
+    failed_lines = _parse_group_lines(content.blocks[0].text)
+    assert [reason for reason, _ in failed_lines[:3]] == messages[:3]
+    assert [names for _, names in failed_lines] == [result.site_name for result in failed]
+    assert _parse_group_lines(content.blocks[1].text) == [("登录成功，签到未确认", "保号站")]
+    assert _parse_group_lines(content.blocks[2].text) == [("Cookie更新后签到成功", "成功站")]
+    field_map = {field.label: field.value for field in content.fields}
+    assert (field_map["确认签到"], field_map["仅登录"], field_map["失败"]) == ("1 个", "1 个", "5 个")
 
 
 def test_reported_48_sites_have_three_failure_categories_and_keep_all_names():
     """回放 11 月 11 日的 48 站报告，失败从七组归为三组，全部站点及重试标记保留。"""
-    from app.modules.telegram.module import TelegramModule
+    from app.adapters.external.telegram import telegram_notification_rich_source
     from app.modules.telegram.telegram import Telegram
     from app.schemas.message import Message
 
     rows = json.loads((Path(__file__).parent / "fixtures/notification_48.json").read_text())
     results = [SiteResult(row["name"], row["message"], row["success"], row["logged_in"]) for row in rows]
     content = build_notification_content("2026-11-11", "签到", results, 48, list(range(11)), list(range(48)))
-    assert content.blocks[1].title == "确认签到 30  ·  仅登录 7  ·  失败 11"
-    assert content.blocks[1].text == "已选 48  /  本次 48  /  下次执行 11"
-    assert [(block.title, block.text) for block in content.blocks[3:6]] == [
+    assert [(field.label, field.value) for field in content.fields] == [
+        ("日期", "2026-11-11"),
+        ("方式", "自动签到"),
+        ("已选", "48 个"),
+        ("本次", "48 个"),
+        ("确认签到", "30 个"),
+        ("仅登录", "7 个"),
+        ("失败", "11 个"),
+        ("下次执行", "11 个"),
+    ]
+    assert [(block.title, block.collapsed) for block in content.blocks] == [
+        ("登录或访问失败 · 11", False),
+        ("仅确认登录 · 签到未确认 · 7", True),
+        ("确认签到成功 · 30", True),
+    ]
+    assert _parse_group_lines(content.blocks[0].text) == [
         ("Cookie / Token / 登录状态异常", "我堡 ↻、藏宝阁 ↻、冬樱 ↻、1PTBA ↻、天雪 ↻、铂金学院 ↻、烧包乐园 ↻、AGSVPT ↻、星空 ↻"),
         ("站点配置缺失", "高清杜比 ↻"),
         ("网络连接失败", "雨 ↻"),
     ]
-    assert len(content.blocks) == 11
-    names = [name.removesuffix(" ↻") for block in content.blocks[3:-1] if block.text
-             for name in block.text.split("、")]
+    names = [
+        name.removesuffix(" ↻")
+        for block in content.blocks
+        for _, group_names in _parse_group_lines(block.text)
+        for name in group_names.split("、")
+    ]
     assert sorted(names) == sorted(row["name"] for row in rows)
-    assert sum((block.text or "").count("↻") for block in content.blocks[:-1]) == 11
+    assert sum((block.text or "").count("↻") for block in content.blocks) == 11
     assert [result.message for result in results] == [row["message"] for row in rows]
 
-    message = Message(title="站点自动签到", text="完整原始结果", rich_content=content,
+    message = Message(title="【站点自动签到】", text="完整原始结果", rich_content=content,
                       link="https://example.com/#/plugins?tab=installed&id=AutoSignIn")
-    chunks = Telegram._build_rich_message_chunks(TelegramModule._notification_rich_message(message))
+    chunks = Telegram._build_rich_message_chunks(*telegram_notification_rich_source(message))
     body = "".join(chunk["html"] for chunk in chunks)
-    assert body.count("<h3>") == 3
-    assert body.count("<li>") == 5
+    assert "<h3>站点自动签到</h3>" in body
+    assert "<table bordered striped compact>" in body
+    assert body.count("<blockquote expandable>") == 2
+    assert "<footer>仅登录不计入签到成功。↻ 表示下次执行。</footer>" in body
     assert all(row["name"] in body for row in rows)
     assert '<a href="https://example.com/#/plugins?tab=installed&amp;id=AutoSignIn">查看详情</a>' in body
 
@@ -186,7 +211,18 @@ def test_notification_classification_preserves_history_retry_and_plain_text(monk
     notification = plugin.post_message.call_args.kwargs
     assert all(result.message in notification["text"] for result in results)
     assert ("rich_content" in notification) is rich_enabled
+    assert notification["notice_type"] == "signin"
+    assert notification["template_vars"] == {
+        "day": "2026-11-11",
+        "action": "签到",
+        "total": 2,
+        "executed": 2,
+        "succeeded": 0,
+        "login_only": 0,
+        "failed": 2,
+        "retry_count": 2,
+    }
     if rich_enabled:
-        assert [(block.title, block.text) for block in notification["rich_content"].blocks[3:-1]] == [
+        assert _parse_group_lines(notification["rich_content"].blocks[0].text) == [
             ("Cookie / Token / 登录状态异常", "失效站 ↻、未确认站 ↻"),
         ]

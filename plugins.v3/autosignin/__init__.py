@@ -12,13 +12,17 @@ from app.sdk.config import settings
 from app.sdk.events import eventmanager, Event
 from app.db.oper.site import SiteOper
 from app.adapters.network.browser import PlaywrightHelper
-from app.adapters.network.cloudflare import under_challenge
 from app.foundation.reflection import ModuleHelper
 from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
-from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import SiteResult, has_login_evidence, has_login_form, has_signin_evidence, merge_failure_messages
+from app.plugins.autosignin.notification import (
+    build_notification_content,
+    build_notification_types,
+    build_template_vars,
+)
+from app.plugins.autosignin.result import (SiteResult, has_login_evidence, has_login_form, has_signin_evidence,
+                                          is_challenge_page, merge_failure_messages)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -40,7 +44,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.15"
+    plugin_version = "3.0.19"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -194,6 +198,10 @@ class AutoSignIn(_PluginBase):
             "summary": "站点签到",
             "description": "使用站点域名签到站点",
         }]
+
+    def get_notification_types(self) -> List[Any]:
+        """声明签到和模拟登录两类通知，供宿主通知模板设置页展示和预览。"""
+        return build_notification_types()
 
     def get_service(self) -> List[Dict[str, Any]]:
         """
@@ -1815,20 +1823,25 @@ class AutoSignIn(_PluginBase):
                 else:
                     result_counts = f"确认登录成功: {sum(s.success for s in notify_status)} \n"
                 result_counts += f"登录或访问失败: {sum(not s.completed for s in notify_status)} \n"
-                # 只提交一份语义数据，由宿主选择渠道样式；开关关闭时沿用旧正文。
+                # 只提交一份语义数据，由宿主选择渠道样式；开关关闭时沿用旧正文，同时始终支持插件通知模板。
+                total_count = len(selected_site_ids) - len(reused_ids)
+                notice_type = "signin" if type_str == "签到" else "login"
+                template_vars = build_template_vars(today, type_str, notify_status, total_count, notify_retry)
                 rich_kwargs = {}
                 if self._rich_notify:
                     rich_kwargs["rich_content"] = build_notification_content(
-                        today, type_str, notify_status, len(selected_site_ids) - len(reused_ids), notify_retry,
+                        today, type_str, notify_status, total_count, notify_retry,
                         [site.get("id") for site, _ in notify_rows],
                     )
                 self.post_message(title=f"【站点自动{type_str}】",
                                   mtype=MessageType.SiteMessage,
-                                  text=f"全部{type_str}数量: {len(selected_site_ids) - len(reused_ids)} \n"
+                                  text=f"全部{type_str}数量: {total_count} \n"
                                        f"本次{type_str}数量: {len(notify_rows)} \n"
                                        f"下次{type_str}数量: {len(notify_retry)} \n"
                                        f"{result_counts}"
                                        f"{signin_message}",
+                                  notice_type=notice_type,
+                                  template_vars=template_vars,
                                   **rich_kwargs
                                   )
             if event and notify_rows:
@@ -1875,10 +1888,34 @@ class AutoSignIn(_PluginBase):
                 data={"signin_success": result.success, "login_success": result.logged_in},
             )
 
+    @staticmethod
+    def _site_request_ua(site_info: CommentedMap) -> str:
+        """按“站点配置 > 通用配置 > 默认值”解析站点请求 UA。"""
+        site_ua = str(site_info.get("ua") or "").strip()
+        configured = str(getattr(settings, "SITE_USER_AGENT", "") or "").strip()
+        default = str(getattr(settings, "USER_AGENT", "") or "").strip()
+        # 站点值等于宿主默认 UA 时视为未配置，与核心站点访问保持一致。
+        if site_ua and site_ua != default:
+            return site_ua
+        return configured or site_ua or default
+
+    @classmethod
+    def _with_site_ua(cls, site_info: CommentedMap) -> CommentedMap:
+        """为本次签到/登录补齐 UA，站点处理器统一读取该字段。"""
+        if not site_info:
+            return site_info
+        resolved = cls._site_request_ua(site_info)
+        if not resolved or str(site_info.get("ua") or "").strip() == resolved:
+            return site_info
+        copied = site_info.copy()
+        copied["ua"] = resolved
+        return copied
+
     def signin_site(self, site_info: CommentedMap) -> SiteResult:
         """
         优先执行专用或 Cookie 网页签到，缺少会话时才仅验证 API 登录。
         """
+        site_info = self._with_site_ua(site_info)
         site_module = self.__build_class(site_info.get("url"))
         # 开始记时
         start_time = datetime.now()
@@ -1981,14 +2018,14 @@ class AutoSignIn(_PluginBase):
                                    ).get_res(url=checkin_url)
                 if res is None:
                     return SiteResult(site, "签到失败，无法打开网站！", False)
-                if under_challenge(res.text):
+                if is_challenge_page(res.text):
                     return SiteResult(site, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真", False)
                 if res.status_code != 200:
                     return SiteResult(site, f"签到失败，状态码：{res.status_code}！", False)
                 page_source = res.text
             if not page_source:
                 return SiteResult(site, "签到失败，站点返回空页面", False)
-            if under_challenge(page_source):
+            if is_challenge_page(page_source):
                 return SiteResult(site, "签到失败，无法通过Cloudflare！", False)
             if not has_login_evidence(page_source):
                 return SiteResult(site, "签到失败，未识别到登录状态", False)
@@ -2006,6 +2043,7 @@ class AutoSignIn(_PluginBase):
         """
         模拟登录一个站点
         """
+        site_info = self._with_site_ua(site_info)
         site_module = self.__build_class(site_info.get("url"))
         # 开始记时
         start_time = datetime.now()
@@ -2117,14 +2155,14 @@ class AutoSignIn(_PluginBase):
                                    ).get_res(url=site_url)
                 if res is None:
                     return False, f"模拟登录失败，无法打开网站！"
-                if under_challenge(res.text):
+                if is_challenge_page(res.text):
                     return False, "模拟登录失败，站点被Cloudflare防护，请打开站点浏览器仿真"
                 if res.status_code != 200:
                     return False, f"模拟登录失败，状态码：{res.status_code}！"
                 page_source = res.text
             if not page_source:
                 return False, "模拟登录失败，站点返回空页面"
-            if under_challenge(page_source):
+            if is_challenge_page(page_source):
                 return False, "模拟登录失败，无法通过Cloudflare！"
             if not has_login_evidence(page_source):
                 if has_login_form(page_source):

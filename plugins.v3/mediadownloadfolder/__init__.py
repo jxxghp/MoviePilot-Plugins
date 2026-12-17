@@ -4,6 +4,7 @@ from typing import Any
 
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.event import ResourceDownloadEventData
+from app.schemas.file import FileURI
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import ChainEventType, MediaType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
@@ -18,6 +19,8 @@ from .paths import (
     directory_reference,
     parse_reference,
     resolve_directory,
+    storage_identity,
+    storage_label,
 )
 
 
@@ -27,12 +30,14 @@ class MediaDownloadFolder(_PluginBase):
     plugin_name = "媒体下载目录"
     plugin_desc = "按整理命名格式把同一影视作品的下载归入一个目录。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "cwd0204"
     author_url = "https://github.com/cwd0204"
     plugin_config_prefix = "mediadownloadfolder_"
     plugin_order = 50
     auth_level = 1
+    # 路径根引用完整保留实例 ID；不依赖首类型广播视图。
+    supports_storage_instances = True
 
     def __init__(self) -> None:
         """建立实例独立的配置状态，不启动后台任务。"""
@@ -85,8 +90,11 @@ class MediaDownloadFolder(_PluginBase):
         try:
             reference = parse_reference(selected)
             save_path = (data.options or {}).get("save_path")
-            if save_path is not None and str(save_path).strip() not in {"", reference.uri}:
-                return
+            if save_path is not None and str(save_path).strip():
+                requested = FileURI.from_uri(str(save_path).strip())
+                if (requested.path != reference.path
+                        or storage_identity(requested.storage) != storage_identity(reference.storage)):
+                    return
             directory = resolve_directory(selected, self._directories())
             naming = TransHandler.get_naming_dict(MetaInfo(""), media)
             folder = render_media_folder(self.chain.runtime_config.rename_format(media.type), naming)
@@ -140,7 +148,7 @@ class MediaDownloadFolder(_PluginBase):
                 except ValueError:
                     continue
                 items.append({
-                    "title": f"{directory.name or '未命名目录'} · {directory.storage or 'local'}:{directory.download_path}",
+                    "title": f"{directory.name or '未命名目录'} · {storage_label(directory.storage or 'local')}:{directory.download_path}",
                     "value": value,
                 })
         except (ValueError, RuntimeError, TypeError, OSError, SQLAlchemyError):

@@ -10,6 +10,7 @@ from app.schemas.file import FileURI
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import StorageSchema
 from app.sdk.media import MediaInfo
+from app.sdk.services import StorageHelper
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,10 @@ class DirectoryReference:
 def _safe_root(path: str, storage: str) -> str:
     """校验选中的绝对根路径，保留宿主支持的本地盘符和远端 POSIX 形式。"""
     if (
-        storage not in {item.value for item in StorageSchema}
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", storage)
+        or (len(storage) == 1 and storage.isascii() and storage.isalpha())
+        or (storage not in {item.value for item in StorageSchema}
+            and StorageHelper().get_storage(storage) is None)
         or not path
         or path != path.strip()
         or "\\" in path
@@ -43,6 +47,18 @@ def _safe_root(path: str, storage: str) -> str:
     if not parsed.is_absolute() or ".." in parsed.parts or (windows and storage != "local"):
         raise ValueError("下载目录必须是没有上级跳转的绝对路径")
     return parsed.as_posix()
+
+
+def storage_identity(storage: str) -> str:
+    """读取宿主当前绑定的身份；旧宿主没有 ID 时保留原来的类型引用。"""
+    configuration = StorageHelper().get_storage(storage)
+    return getattr(configuration, "id", None) or storage
+
+
+def storage_label(storage: str) -> str:
+    """展示宿主自定义账号名，未配置的旧类型保持可读原值。"""
+    configuration = StorageHelper().get_storage(storage)
+    return getattr(configuration, "name", None) or storage
 
 
 def directory_reference(directory: TransferDirectoryConf) -> str:
@@ -77,10 +93,11 @@ def parse_reference(value: str) -> DirectoryReference:
 def resolve_directory(value: str, directories: list[TransferDirectoryConf]) -> TransferDirectoryConf:
     """仅接受唯一匹配的原配置，删除、改名或改路径后要求重新选择。"""
     reference = parse_reference(value)
+    identity = storage_identity(reference.storage)
     matches = [
         directory for directory in directories
-        if (directory.name, directory.storage or "local", directory.download_path)
-        == (reference.name, reference.storage, reference.path)
+        if (directory.name, storage_identity(directory.storage or "local"), directory.download_path)
+        == (reference.name, identity, reference.path)
     ]
     if len(matches) != 1:
         raise ValueError("选中的下载目录已变化、删除或存在重复配置，请重新选择")

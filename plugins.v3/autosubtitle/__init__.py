@@ -28,6 +28,7 @@ from app.utils.system import SystemUtils
 
 
 class AutoSubtitle(_PluginBase):
+    """为本地整理完成的视频补全字幕，不把远端路径解释成本机文件。"""
     # 插件名称
     plugin_name = "自动字幕下载"
     # 插件描述
@@ -35,7 +36,7 @@ class AutoSubtitle(_PluginBase):
     # 插件图标
     # plugin_icon = "https://raw.githubusercontent.com/yubanmeiqin9048/MoviePilot-Plugins/main/icons/subtitle.png"
     # 插件版本
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     # 插件作者
     plugin_author = "yubanmeiqin9048"
     # 作者主页
@@ -46,8 +47,11 @@ class AutoSubtitle(_PluginBase):
     plugin_order = 2
     # 可使用的用户级别
     auth_level = 1
+    # 接收精确账号身份，再明确限制本机文件操作的边界。
+    supports_storage_instances = True
 
     def __init__(self) -> None:
+        """初始化字幕标记、限流锁与当前插件的下载去重状态。"""
         super().__init__()
         self._enabled = False
         # 文件名中的语言标识（仅用于检测已有字幕）
@@ -71,6 +75,7 @@ class AutoSubtitle(_PluginBase):
     # ------------------------------------------------------------------
 
     def init_plugin(self, config: dict | None = None) -> None:
+        """装配字幕搜索、语言、存放策略及可选调轴配置。"""
         if config:
             self._enabled = config.get("enabled", False) or False
             self._media_types = config.get("media_types") or ["电影"]
@@ -126,9 +131,11 @@ class AutoSubtitle(_PluginBase):
             self.__update_config()
 
     def get_state(self) -> bool:
+        """返回用户是否启用自动字幕下载。"""
         return self._enabled
 
     def get_api(self) -> list[dict[str, Any]]:
+        """保持无额外 HTTP 接口的插件契约。"""
         return []
 
     def get_page(self) -> list[dict]:
@@ -138,9 +145,11 @@ class AutoSubtitle(_PluginBase):
         return self.__build_page()
 
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
+        """返回宿主配置表单与默认值。"""
         return self.__build_form()
 
     def stop_service(self) -> None:
+        """本插件仅消费事件，没有额外常驻服务需要停止。"""
         pass
 
     # ------------------------------------------------------------------
@@ -179,6 +188,14 @@ class AutoSubtitle(_PluginBase):
         video_file = transferinfo.target_item
         if not video_file or not video_file.path:
             return
+        if getattr(video_file, "storage", "local") not in (None, "", "local"):
+            logger.debug("[AutoSubtitle] 目标不是本地存储，跳过字幕文件操作")
+            return
+        fileitem = transferinfo.fileitem
+        source_is_local = not fileitem or getattr(fileitem, "storage", "local") in (None, "", "local")
+        if getattr(self, "_save_path_strategy", "same") == "source" and not source_is_local:
+            logger.debug("[AutoSubtitle] 字幕源目录不是本地存储，跳过字幕文件操作")
+            return
         if not await AsyncPath(video_file.path).is_file():
             logger.debug(f"[AutoSubtitle] 目标视频文件不存在或不可访问，跳过: {video_file.path}")
             return
@@ -186,8 +203,7 @@ class AutoSubtitle(_PluginBase):
         logger.info(f"[AutoSubtitle] 开始处理: {video_file.name} ({mediainfo.type.value})")
 
         # 获取源目录（整理前的目录），用于"源目录"存放策略
-        fileitem = transferinfo.fileitem
-        source_dir = Path(fileitem.path).parent if fileitem and fileitem.path else None
+        source_dir = Path(fileitem.path).parent if source_is_local and fileitem and fileitem.path else None
 
         # 1. 检查已有字幕（直接扫描视频所在目录）
         missing_langs = await self.__check_missing_subtitles(video_file.path)
@@ -1050,6 +1066,7 @@ class AutoSubtitle(_PluginBase):
     # ------------------------------------------------------------------
 
     def __build_page(self) -> list[dict]:
+        """构建最近下载历史的宿主详情组件。"""
         history = self._load_history()
         if not history:
             return [
@@ -1151,6 +1168,7 @@ class AutoSubtitle(_PluginBase):
         return page
 
     def __build_form(self) -> tuple[list[dict], dict[str, Any]]:
+        """构建自动下载、语言与字幕存放策略表单。"""
         return [
             {
                 "component": "VForm",
@@ -1417,6 +1435,7 @@ class AutoSubtitle(_PluginBase):
     # ------------------------------------------------------------------
 
     def __update_config(self) -> None:
+        """保存当前已解析的用户配置，保留原有字段契约。"""
         self.update_config(
             {
                 "enabled": self._enabled,
