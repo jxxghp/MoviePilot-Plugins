@@ -1,4 +1,19 @@
 {
+  "EpisodeFill": {
+    "name": "智能元数据补全",
+    "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
+    "labels": "媒体库,刮削,Emby",
+    "version": "1.2.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png",
+    "author": "formqi",
+    "level": 1,
+    "system_version": ">=3.3.5,<4",
+    "history": {
+      "v1.2.0": "按媒体库或子目录补齐已有 NFO 缺失字段，支持手动试跑、定时检查、备份和单项刷新。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/episodefill/README.md",
+    "release": true
+  },
   "SimpleMovieCalendar": {
     "name": "简单观影日历",
     "description": "查看电影数字版、蓝光和国内电影流媒体上线时间，可手动添加到MP首页仪表盘方便查看。",

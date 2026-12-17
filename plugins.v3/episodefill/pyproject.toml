@@ -1,0 +1,7 @@
+[project]
+name = "moviepilot-plugin-episodefill"
+dynamic = ["version"]
+description = "为已有电影和电视剧分集 NFO 补齐缺失资料"
+requires-python = ">=3.14"
+# MoviePilot V3 主程序已声明 requests、beautifulsoup4 和 apscheduler。
+dependencies = []
