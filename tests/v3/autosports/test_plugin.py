@@ -3,6 +3,7 @@ AutoSports 插件回归与单元测试。
 """
 
 import copy
+import datetime
 import json
 from pathlib import Path
 import socket
@@ -74,7 +75,6 @@ def reset_autosports_class_state(monkeypatch: pytest.MonkeyPatch) -> None:
         if hasattr(AutoSports, attr_name):
             fresh_val = default_val.copy() if isinstance(default_val, dict) else default_val
             monkeypatch.setattr(AutoSports, attr_name, fresh_val)
-
 
 @pytest.fixture(autouse=True)
 def ensure_system_config_for_metainfo(monkeypatch: pytest.MonkeyPatch):
@@ -291,7 +291,7 @@ def test_plugin_metadata_and_default_form() -> None:
     """
     验证插件版本号、SDK 基类继承、默认表单字段与模块/API 暴露。
     """
-    assert AutoSports.plugin_version == "3.1.1"
+    assert AutoSports.plugin_version == "3.1.2"
     assert issubclass(AutoSports, _PluginBase)
     assert AutoSports.MEDIA_SOURCE == "autosports"
     assert AutoSports.MEDIA_SOURCE_NAME == "AutoSports"
@@ -299,14 +299,17 @@ def test_plugin_metadata_and_default_form() -> None:
     plugin = AutoSports()
     form_layout, default_model = plugin.get_form()
     assert default_model.get("lowest_pix") == "720"
+    assert default_model.get("recent_seasons") == 1
+    assert "only_current_season" not in default_model
     assert "lowest_px" not in default_model
 
-    # 表单中的单值字段应使用单行 VTextField，避免输入换行符
+    # 表单中的单值字段应使用单行 VTextField，且每行栅格占满 12 列的整数倍以保持左右协调
     field_types: dict[str, str] = {}
+    field_props: dict[str, dict] = {}
 
     def _collect_fields(node) -> None:
         """
-        递归收集表单配置里 model 对应的 Vuetify 组件类型。
+        递归收集表单配置里 model 对应的 Vuetify 组件类型与属性。
         """
         if isinstance(node, list):
             for item in node:
@@ -316,11 +319,25 @@ def test_plugin_metadata_and_default_form() -> None:
             model = props.get("model")
             if model and node.get("component"):
                 field_types[model] = node["component"]
+                field_props[model] = props
             _collect_fields(node.get("content"))
 
     _collect_fields(form_layout)
     assert field_types.get("football_apikey") == "VTextField"
     assert field_types.get("max_download") == "VTextField"
+    assert field_types.get("recent_seasons") == "VSelect"
+    assert [item["value"] for item in field_props["recent_seasons"]["items"]] == [1, 2, 3]
+
+    top_rows = [item for item in form_layout[0]["content"] if item.get("component") == "VRow"]
+    assert top_rows
+    for row in top_rows:
+        col_spans = [
+            (col.get("props") or {}).get("md", (col.get("props") or {}).get("cols", 12))
+            for col in (row.get("content") or [])
+            if col.get("component") == "VCol"
+        ]
+        assert col_spans
+        assert sum(col_spans) % 12 == 0
 
     api_paths = {item["path"] for item in plugin.get_api()}
     assert {"/delete_history", "/history_page"} <= api_paths
@@ -1285,6 +1302,7 @@ def test_check_resilience_null_description_trailing_comma_bad_regex_fhd(monkeypa
     valid_site = _valid_builtin_sportscult_indexer(site_id=9)
     _install_fake_sites_helper(monkeypatch, indexsites=[valid_site], indexers=[valid_site])
     plugin, state = _create_isolated_plugin(monkeypatch)
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 4, 20)))
     plugin._football_apikey = "fake-key"  # pylint: disable=protected-access
     plugin._teams_info = "Barcelona"  # pylint: disable=protected-access
     plugin._include = "[bad-regex, Barcelona"  # pylint: disable=protected-access
@@ -1436,3 +1454,400 @@ def test_recognition_offline_ucl_playoffs_homepage_and_cache_ttl(monkeypatch: py
     assert fetch_count[0] == 1
     assert ucl_recognized is not None
     assert "Knockout Phase Playoffs 1st Leg" in ucl_recognized.en_name
+
+
+def test_extract_split_date_and_copa_del_rey_season_and_ro32(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    验证拆分日期提取、国王杯与西超杯跨年赛季推算、RO32 轮次解析及已入库对阵后缀清理。
+
+    :param monkeypatch: pytest 猴子补丁夹具
+    :param tmp_path: pytest 临时目录夹具
+    """
+    assert AutoSports.extract_date("Copa Del Rey 2026 Real Zaragoza vs FC Barcelona 15 12 720pEN60fp") == (2026, 12, 15)
+    assert AutoSports.extract_date("LaLiga 2026 Barcelona vs Celta Vigo 05 12 720pEN60fps ESPNP") == (2026, 12, 5)
+    assert AutoSports.extract_date("LaLiga 2026-27 Barcelona vs Real Madrid 05 12") is None
+    assert AutoSports.extract_date("Spanish Copa del Rey 2012 2013 Semifinal Barcelona vs Atletico Madrid") is None
+
+    plugin, _ = _create_isolated_plugin(monkeypatch)
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 12, 17)))
+
+    zaragoza_cases = [
+        ("Copa Del Rey Real Zaragoza vs Barcelona 15 12 2026 1080p50 Premier Sports EN", 0),
+        ("Copa Del Rey 2026 Real Zaragoza vs FC Barcelona 15 12 720pEN60fp", 0),
+        ("Copa Del Rey Round of 32 Real Zaragoza vs FC Barcelona 15 12 2026", 1),
+        ("Copa Del Rey RO32 2026 12 15 Zaragoza vs FC Barcelona 1920x1080i SatFeed", 1),
+        ("Copa del Rey 2026 Real Zaragoza vs FC Barcelona 15 12 720p60fps EN ESPNP", 0),
+    ]
+    for title_str, expected_ep in zaragoza_cases:
+        meta = MetaInfo(title=title_str)
+        meta.org_string = title_str
+        media = plugin.recognize_competition_mediainfo(meta_info=meta)
+        assert media is not None
+        recognized, episode = plugin.recognized_match_metainfo(media, meta)
+        assert recognized is not None
+        assert recognized.begin_season == 2026
+        assert "26-27赛季" in recognized.cn_name
+        assert recognized.begin_episode == expected_ep
+        if expected_ep == 1:
+            assert "三十二强赛" in recognized.cn_name
+        assert episode is not None and episode.air_date == "2026-12-15"
+
+    # 小写 Copa del Rey 必须能被剥离，不污染主队名
+    lower_cdr_meta = MetaInfo(title="Copa del Rey Real Zaragoza vs Barcelona 15 12 2026 1080p50 Premier Sports EN")
+    lower_cdr_meta.org_string = "Copa del Rey Real Zaragoza vs Barcelona 15 12 2026 1080p50 Premier Sports EN"
+    lower_cdr_media = plugin.recognize_competition_mediainfo(meta_info=lower_cdr_meta)
+    lower_recognized, _ = plugin.recognized_match_metainfo(lower_cdr_media, lower_cdr_meta)
+    assert lower_recognized is not None
+    assert lower_recognized.subtitle == "Real Zaragoza vs Barcelona"
+
+    # 无月日的裸年份：12 月归当年新赛季，1 月归上一年开幕赛季
+    bare_cdr = MetaInfo(title="Copa del Rey 2026 Real Zaragoza vs FC Barcelona")
+    bare_cdr.org_string = "Copa del Rey 2026 Real Zaragoza vs FC Barcelona"
+    cdr_media = plugin.recognize_competition_mediainfo(meta_info=bare_cdr)
+    rec_dec, _ = plugin.recognized_match_metainfo(cdr_media, bare_cdr)
+    assert rec_dec is not None and rec_dec.begin_season == 2026
+
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 1, 15)))
+    bare_cdr_jan = MetaInfo(title="Copa del Rey 2026 Real Zaragoza vs FC Barcelona")
+    bare_cdr_jan.org_string = "Copa del Rey 2026 Real Zaragoza vs FC Barcelona"
+    rec_jan, _ = plugin.recognized_match_metainfo(cdr_media, bare_cdr_jan)
+    assert rec_jan is not None and rec_jan.begin_season == 2025
+
+    bare_sc = MetaInfo(title="Spanish Super Cup 2026 Barcelona vs Real Madrid")
+    bare_sc.org_string = "Spanish Super Cup 2026 Barcelona vs Real Madrid"
+    sc_media = plugin.recognize_competition_mediainfo(meta_info=bare_sc)
+    rec_sc, _ = plugin.recognized_match_metainfo(sc_media, bare_sc)
+    assert rec_sc is not None and rec_sc.begin_season == 2025
+
+    # 单文件映射覆盖 org_string 时，monitor 仍应保留原文件名携带的完整比赛日期
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 12, 17)))
+    monkeypatch.setattr(
+        plugin,
+        "process_data",
+        lambda key, value=None: "西班牙国王杯 - 26-27赛季 - 三十二强赛 - Real Zaragoza vs FC Barcelona",
+    )
+    src_ts = tmp_path / "Copa Del Rey Round of 32 Real Zaragoza vs FC Barcelona 15.12.2026.ts"
+    src_ts.write_bytes(b"")
+    parsed_meta, parsed_media, parsed_ep = plugin._parse_file_metadata(str(src_ts))  # pylint: disable=protected-access
+    assert parsed_media is not None
+    assert parsed_meta is not None
+    assert parsed_meta.begin_season == 2026
+    assert parsed_meta.begin_episode == 1
+    assert parsed_ep is not None and parsed_ep.air_date == "2026-12-15"
+
+    # 已入库文件剥离 WEB-DL 等后缀，且 NFO 可用时优先采用 NFO 对阵标题
+    saved_dir = tmp_path / "西班牙国王杯 (1903)" / "Season 2026 (2026)"
+    saved_dir.mkdir(parents=True)
+    saved_file = saved_dir / "西班牙国王杯 - S2026E01 - 26-27赛季 - 三十二强赛 - Real Zaragoza vs FC Barcelona WEB-DL.ts"
+    saved_file.write_bytes(b"")
+    saved_only_meta = MetaInfo(title=saved_file.name)
+    saved_only_meta.org_string = saved_file.name
+    saved_only_meta.name = "西班牙国王杯"
+    parsed_saved, _ = plugin.recognized_saved_match_metainfo(saved_only_meta)
+    assert parsed_saved is not None
+    assert parsed_saved.subtitle == "Real Zaragoza vs FC Barcelona"
+
+    saved_nfo = saved_dir / f"{saved_file.stem}.nfo"
+    saved_nfo.write_text(
+        "<episodedetails><title>26-27赛季 - 三十二强赛 - Real Zaragoza vs FC Barcelona</title></episodedetails>",
+        encoding="utf-8",
+    )
+    nfo_meta, _, _ = plugin._parse_file_metadata(str(saved_file), saved=True)  # pylint: disable=protected-access
+    assert nfo_meta is not None
+    assert nfo_meta.subtitle == "Real Zaragoza vs FC Barcelona"
+
+
+def test_check_skips_old_seasons_with_rollover_grace_and_recent_seasons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证自动下载按 recent_seasons（1/2/3 个赛季）过滤往期赛季、跨赛季 30 天宽限及参数归一化。
+
+    :param monkeypatch: pytest 猴子补丁夹具
+    """
+    valid_site = _valid_builtin_sportscult_indexer(site_id=19)
+    _install_fake_sites_helper(monkeypatch, indexsites=[valid_site], indexers=[valid_site])
+    plugin, _ = _create_isolated_plugin(monkeypatch)
+    plugin._football_apikey = "fake-key"  # pylint: disable=protected-access
+    plugin._teams_info = "Barcelona"  # pylint: disable=protected-access
+    plugin._action = "download"  # pylint: disable=protected-access
+    plugin._sync_all = False  # pylint: disable=protected-access
+    plugin._filter = False  # pylint: disable=protected-access
+    plugin._max_download = 0  # pylint: disable=protected-access
+
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 12, 17)))
+    monkeypatch.setattr(plugin, "_exists_match", lambda use_cache=True: {})
+    monkeypatch.setattr(plugin, "post_message", MagicMock())
+
+    online_calls: list[str] = []
+
+    class _RejectOnlineRequest:
+        """
+        记录在线赛程请求，确保过旧联赛赛季在请求 API 前已被跳过。
+        """
+
+        def __init__(self, *args, **kwargs) -> None:
+            """
+            忽略初始化参数。
+            """
+
+        @staticmethod
+        def get_res(url: str, **kwargs):
+            """
+            记录并拦截在线 API 调用。
+
+            :param url: 请求地址
+            :param kwargs: 额外请求参数
+            :return: None
+            """
+            online_calls.append(url)
+            return None
+
+    monkeypatch.setattr(recognition_mod, "RequestUtils", _RejectOnlineRequest)
+
+    old_and_current_titles = [
+        "Spanish Copa del Rey 2012 2013 Semifinal Barcelona vs Atletico Madrid PDTV x264 HUN POTZ",
+        "La Liga Matchday 1 Valencia vs Barcelona 17 08 2024",
+        "Copa del Rey 2026 04 18 Barcelona vs Real Madrid Final 1080p",
+        "Copa Del Rey RO32 2026 12 15 Zaragoza vs FC Barcelona 1920x1080i SatFeed",
+    ]
+    contexts = []
+    for title in old_and_current_titles:
+        t = _make_sportscult_torrent(title=title, site=19, site_name="SportsCult", seeders=12)
+        m = MetaInfo(title=title)
+        m.org_string = title
+        contexts.append(Context(torrent_info=t, meta_info=m))
+
+    monkeypatch.setattr(
+        search_mod,
+        "SearchChain",
+        lambda: SimpleNamespace(search_by_title=lambda *a, **kw: list(contexts)),
+    )
+    downloaded: list[str] = []
+    monkeypatch.setattr(
+        plugin,
+        "_download",
+        lambda torrent, paused, metainfo=None: downloaded.append(torrent.title) or (False, f"h-{len(downloaded)}"),
+    )
+
+    plugin.check()
+    assert downloaded == ["Copa Del Rey RO32 2026 12 15 Zaragoza vs FC Barcelona 1920x1080i SatFeed"]
+    assert online_calls == []
+
+    # 最近一赛季时的跨赛季 30 天宽限：2026-07-10 允许 2026-06-25（15 天前），拦截 2026-05-01（70 天前）
+    assert plugin._is_season_allowed(2025, (2026, 6, 25), today=datetime.date(2026, 7, 10)) is True  # pylint: disable=protected-access
+    assert plugin._is_season_allowed(2025, (2026, 5, 1), today=datetime.date(2026, 7, 10)) is False  # pylint: disable=protected-access
+
+    # 最近两赛季（2026 与 2025）放行 2025 赛季国王杯，继续跳过 2024 与 2012
+    plugin._recent_seasons = 2  # pylint: disable=protected-access
+    downloaded.clear()
+    plugin.check()
+    assert "Copa del Rey 2026 04 18 Barcelona vs Real Madrid Final 1080p" in downloaded
+    assert "Spanish Copa del Rey 2012 2013 Semifinal Barcelona vs Atletico Madrid PDTV x264 HUN POTZ" not in downloaded
+    assert "La Liga Matchday 1 Valencia vs Barcelona 17 08 2024" not in downloaded
+
+    # 最近三赛季（2026/2025/2024）允许 2024，拦截 2023 及更早赛季
+    plugin._recent_seasons = 3  # pylint: disable=protected-access
+    assert plugin._is_season_allowed(2024, (2024, 8, 17), today=datetime.date(2026, 12, 17)) is True  # pylint: disable=protected-access
+    assert plugin._is_season_allowed(2023, (2024, 5, 1), today=datetime.date(2026, 12, 17)) is False  # pylint: disable=protected-access
+    assert plugin._is_season_allowed(2012, None, today=datetime.date(2026, 12, 17)) is False  # pylint: disable=protected-access
+
+    for invalid_value in (None, 0, 5, "bad"):
+        plugin.init_plugin({"enabled": False, "football_apikey": "k", "recent_seasons": invalid_value})
+        assert plugin._recent_seasons == 1  # pylint: disable=protected-access
+    for raw_value, expected in ((2, 2), (3, 3), ("2", 2)):
+        plugin.init_plugin({"enabled": False, "football_apikey": "k", "recent_seasons": raw_value})
+        assert plugin._recent_seasons == expected  # pylint: disable=protected-access
+
+
+def test_check_deduplicates_zaragoza_across_runs_and_skips_unknown_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证多种子同批择优、未识别轮次完全跳过、跨轮次 E00->E01 衔接、已入库查重及相似队名防误并。
+
+    :param monkeypatch: pytest 猴子补丁夹具
+    """
+    valid_site = _valid_builtin_sportscult_indexer(site_id=29)
+    _install_fake_sites_helper(monkeypatch, indexsites=[valid_site], indexers=[valid_site])
+    plugin, state = _create_isolated_plugin(monkeypatch)
+    plugin._football_apikey = "fake-key"  # pylint: disable=protected-access
+    plugin._teams_info = "Barcelona"  # pylint: disable=protected-access
+    plugin._action = "download"  # pylint: disable=protected-access
+    plugin._sync_all = False  # pylint: disable=protected-access
+    plugin._filter = False  # pylint: disable=protected-access
+    plugin._start_paused = False  # pylint: disable=protected-access
+    plugin._max_download = 0  # pylint: disable=protected-access
+
+    monkeypatch.setattr(AutoSports, "_today", staticmethod(lambda: datetime.date(2026, 12, 17)))
+    monkeypatch.setattr(plugin, "post_message", MagicMock())
+
+    # 1. 同批存在 5 个不同标题的萨拉戈萨比赛时，仅下载 1 个明确轮次的高画质种子（RO32 1080p）且不暂停
+    t1 = "Copa Del Rey Real Zaragoza vs Barcelona 15 12 2026 1080p50 Premier Sports EN"
+    t2 = "Copa Del Rey 2026 Real Zaragoza vs FC Barcelona 15 12 720pEN60fp"
+    t3 = "Copa Del Rey RO32 2026 12 15 Zaragoza vs FC Barcelona 1920x1080i SatFeed"
+    t4 = "Copa Del Rey Round of 32 Real Zaragoza vs FC Barcelona 15 12 2026"
+    t5 = "Copa del Rey 2026 Real Zaragoza vs FC Barcelona 15 12 720p60fps EN ESPNP"
+
+    def _ctx(title_str: str, *, seeders: int = 10, pix: str | None = None) -> Context:
+        """
+        构造测试搜索上下文。
+        """
+        torrent = _make_sportscult_torrent(title=title_str, site=29, site_name="SportsCult", seeders=seeders)
+        meta = MetaInfo(title=title_str)
+        meta.org_string = title_str
+        if pix:
+            meta.resource_pix = pix
+        return Context(torrent_info=torrent, meta_info=meta)
+
+    batch_all = [
+        _ctx(t1, seeders=15, pix="1080p"),
+        _ctx(t2, seeders=20, pix="720p"),
+        _ctx(t3, seeders=8, pix="1080i"),
+        _ctx(t4, seeders=12),
+        _ctx(t5, seeders=18, pix="720p"),
+    ]
+    monkeypatch.setattr(plugin, "_exists_match", lambda use_cache=True: {})
+    monkeypatch.setattr(
+        search_mod,
+        "SearchChain",
+        lambda: SimpleNamespace(search_by_title=lambda *a, **kw: list(batch_all)),
+    )
+    downloads: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        plugin,
+        "_download",
+        lambda torrent, paused, metainfo=None: downloads.append((torrent.title, paused)) or (False, f"h-{len(downloads)}"),
+    )
+
+    plugin.check()
+    assert downloads == [(t3, False)]
+    assert len(state["data"]["history"]) == 1
+    assert state["data"]["history"][0]["roundinfo"] == "S2026 E01"
+    assert state["data"]["history"][0]["match_date"] == "2026-12-15"
+
+    # 2. 按日志时间线跨轮次重放：无轮次 E00 完全不添加下载 -> E01 到来下载 1 次 -> 后续全部跳过
+    state["data"]["history"] = []
+    downloads.clear()
+
+    current_batch: list[Context] = []
+    monkeypatch.setattr(
+        search_mod,
+        "SearchChain",
+        lambda: SimpleNamespace(search_by_title=lambda *a, **kw: list(current_batch)),
+    )
+
+    # Round 1 & 2: 仅出现无轮次 t1 / t2 -> 完全不添加下载，也不污染 history
+    current_batch = [_ctx(t1, seeders=15, pix="1080p")]
+    plugin.check()
+    assert downloads == []
+    assert state["data"]["history"] == []
+
+    current_batch = [_ctx(t1, seeders=15, pix="1080p"), _ctx(t2, seeders=20, pix="720p")]
+    plugin.check()
+    assert downloads == []
+    assert state["data"]["history"] == []
+
+    # Round 3: 明确 RO32 / Round of 32 (t3, t4) 出现 -> 仅下载 t3 1 个且不暂停
+    current_batch = [
+        _ctx(t1, seeders=15, pix="1080p"),
+        _ctx(t2, seeders=20, pix="720p"),
+        _ctx(t3, seeders=8, pix="1080i"),
+        _ctx(t4, seeders=12),
+    ]
+    plugin.check()
+    assert downloads == [(t3, False)]
+    assert len(state["data"]["history"]) == 1
+
+    # Round 4: 后续再出现另一无轮次 t5 -> 不添加下载，也不重复下 t4
+    downloads.clear()
+    current_batch.append(_ctx(t5, seeders=18, pix="720p"))
+    plugin.check()
+    assert downloads == []
+
+    # 3. 历史已清空且媒体库已有 S2026E01 萨拉戈萨与 S2026E04 半决赛首回合：
+    #    无轮次 t5 / semi_no_round 与已入库 t4 均跳过，明确轮次的半决赛次回合 semi_leg2 正常下载
+    state["data"]["history"] = []
+    monkeypatch.setattr(
+        plugin,
+        "_exists_match",
+        lambda use_cache=True: {
+            "西班牙国王杯": {
+                2026: [
+                    (1, frozenset({"real zaragoza", "fc barcelona"})),
+                    (4, frozenset({"club atletico de madrid", "fc barcelona"})),
+                ]
+            }
+        },
+    )
+    downloads.clear()
+    semi_no_round = _ctx("Copa del Rey 2027 Atletico Madrid vs FC Barcelona 11 03 1080p")
+    semi_leg2 = _ctx("Copa del Rey 2027 Atletico Madrid vs FC Barcelona Semi Final 2nd Leg 11 03 1080p")
+    current_batch = [_ctx(t4, seeders=12), _ctx(t5, seeders=18, pix="720p"), semi_no_round, semi_leg2]
+    plugin.check()
+    assert downloads == [(semi_leg2.torrent_info.title, False)]
+
+    # 直接核对 is_match_in_vault 对已整理单回合 E00 与半决赛双回合 E04 的查重语义
+    exist_map = {
+        "西班牙国王杯": {
+            2026: [
+                (1, frozenset({"real zaragoza", "fc barcelona"})),
+                (4, frozenset({"club atletico de madrid", "fc barcelona"})),
+            ]
+        }
+    }
+    media_cdr = plugin.recognize_competition_mediainfo(meta_info=_ctx(t5).meta_info)
+    rec_t5, _ = plugin.recognized_match_metainfo(media_cdr, _ctx(t5).meta_info)
+    rec_semi0, _ = plugin.recognized_match_metainfo(media_cdr, semi_no_round.meta_info)
+    multi_legs = plugin._get_multi_leg_episodes(plugin._get_competition_offline_info("西班牙国王杯"))  # pylint: disable=protected-access
+    assert AutoSports.is_match_in_vault(exist_map, rec_t5, allow_unknown_episode=True, multi_leg_episodes=multi_legs) is True
+    assert AutoSports.is_match_in_vault(exist_map, rec_semi0, allow_unknown_episode=True, multi_leg_episodes=multi_legs) is False
+
+    # 4. 对阵等价不能误合并不相关球队；且同对阵两场间隔 >1 天的 E00 比赛在 find_best 中互不顶替
+    pair_rm_fcb = AutoSports._extract_matchup_pair("Real Madrid CF vs FC Barcelona")  # pylint: disable=protected-access
+    pair_esp_rm = AutoSports._extract_matchup_pair("RCD Espanyol de Barcelona vs Real Madrid CF")  # pylint: disable=protected-access
+    pair_atm_sev = AutoSports._extract_matchup_pair("Club Atlético de Madrid vs Sevilla FC")  # pylint: disable=protected-access
+    assert AutoSports._matchup_pairs_equal(pair_rm_fcb, pair_esp_rm) is False  # pylint: disable=protected-access
+    assert AutoSports._matchup_pairs_equal(pair_rm_fcb, pair_atm_sev) is False  # pylint: disable=protected-access
+
+    media_cup = MediaInfo(title="西班牙国王杯", year="2026")
+    meta_leg1 = MetaInfo(title="西班牙国王杯")
+    meta_leg1.title = "西班牙国王杯"
+    meta_leg1.subtitle = "Club Atlético de Madrid vs FC Barcelona"
+    meta_leg1.begin_season = 2026
+    meta_leg1.begin_episode = 0
+    meta_leg1.set_season(2026)
+    meta_leg1.set_episode(0)
+
+    meta_leg2 = copy.deepcopy(meta_leg1)
+    best_list: list[Matchinfo] = []
+    AutoSports.find_best(
+        force_en=False,
+        lowest_pix=720,
+        matchesinfo=best_list,
+        new_matchinfo=Matchinfo(
+            _make_sportscult_torrent(title="leg1", seeders=5),
+            media_cup,
+            meta_leg1,
+            "en",
+            1080,
+            match_date=(2027, 2, 11),
+        ),
+    )
+    AutoSports.find_best(
+        force_en=False,
+        lowest_pix=720,
+        matchesinfo=best_list,
+        new_matchinfo=Matchinfo(
+            _make_sportscult_torrent(title="leg2", seeders=20),
+            media_cup,
+            meta_leg2,
+            "en",
+            1080,
+            match_date=(2027, 3, 11),
+        ),
+    )
+    assert len(best_list) == 2

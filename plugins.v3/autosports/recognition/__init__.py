@@ -34,6 +34,190 @@ class Recognition:
 
     """AutoSports recognition 相关方法。"""
 
+    # 跨赛季初期保留上一赛季的宽限天数（用于处理 7 月上旬开赛/延迟发布的上赛季比赛）
+    _SEASON_ROLLOVER_GRACE_DAYS = 30
+
+    @staticmethod
+    def _today() -> datetime.date:
+        """
+        返回当前本地日期，便于在单元测试中固定“今天”的时间基准。
+
+        :return: 当前日期对象
+        """
+        return datetime.date.today()
+
+    @classmethod
+    def _get_current_season(cls, today: Optional[datetime.date] = None) -> int:
+        """
+        按每年 7 月作为赛季切换月计算当前足球赛季起始年份。
+
+        :param today: 可选参考日期，省略时取系统当天
+        :return: 当前赛季起始年份（如 2026 年 12 月返回 2026，2026 年 5 月返回 2025）
+        """
+        ref_date = today or cls._today()
+        return ref_date.year - 1 if ref_date.month < 7 else ref_date.year
+
+    @staticmethod
+    def _has_season_range(text: str) -> bool:
+        """
+        判断文本中是否包含跨年赛季区间写法（如 ``2012 2013`` 或 ``2026-27``）。
+
+        :param text: 待检查标题或文件名文本
+        :return: 命中连续两年或 ``YYYY-YY`` 跨年赛季区间时返回 True
+        """
+        if not text:
+            return False
+        for matched in re.finditer(
+            r"(?<![A-Za-z\d])((?:19|20)\d{2})[\s._/\-]+((?:19|20)\d{2})(?![A-Za-z\d])",
+            text,
+        ):
+            if int(matched.group(2)) == int(matched.group(1)) + 1:
+                return True
+        for matched in re.finditer(
+            r"(?<![A-Za-z\d])((?:19|20)\d{2})[-/](\d{2})(?![A-Za-z\d])",
+            text,
+        ):
+            if int(matched.group(2)) == (int(matched.group(1)) + 1) % 100:
+                return True
+        return False
+
+    @classmethod
+    def _extract_explicit_season(cls, text: str, today: Optional[datetime.date] = None) -> Optional[int]:
+        """
+        从标题或已整理文件名中提取显式声明的赛季起始年份（不包含仅单年份）。
+
+        :param text: 待解析的原始标题或文件名文本
+        :param today: 用于推断两位年份世纪前缀的参考日期
+        :return: 识别到的赛季起始年份，未命中时返回 None
+        """
+        if not text:
+            return None
+        ref_date = today or cls._today()
+        # 1. 四位跨年赛季区间（如 2012 2013、2025/2026、2025.2026）
+        for matched in re.finditer(
+            r"(?<![A-Za-z\d])((?:19|20)\d{2})[\s._/\-]+((?:19|20)\d{2})(?![A-Za-z\d])",
+            text,
+        ):
+            start_year = int(matched.group(1))
+            if int(matched.group(2)) == start_year + 1:
+                return start_year
+
+        # 2. 四位+两位跨年区间（如 2026-27、2026/27）
+        for matched in re.finditer(
+            r"(?<![A-Za-z\d])((?:19|20)\d{2})[-/](\d{2})(?![A-Za-z\d])",
+            text,
+        ):
+            start_year = int(matched.group(1))
+            if int(matched.group(2)) == (start_year + 1) % 100:
+                return start_year
+
+        # 3. 两位跨年赛季写法（如 26-27赛季、Season 26-27）
+        century = (ref_date.year // 100) * 100
+        for pattern in (
+            r"(?<!\d)(\d{2})[-/](\d{2})\s*赛季",
+            r"(?i)(?<![A-Za-z\d])Season[\s._]+(\d{2})[-/](\d{2})(?![A-Za-z\d])",
+        ):
+            for matched in re.finditer(pattern, text):
+                start_short = int(matched.group(1))
+                end_short = int(matched.group(2))
+                if end_short != (start_short + 1) % 100:
+                    continue
+                candidate = century + start_short
+                if candidate > ref_date.year + 1:
+                    candidate -= 100
+                return candidate
+
+        # 4. 已整理季集标记（如 S2026E01）
+        season_ep_match = re.search(
+            r"(?i)(?<![A-Za-z\d])S((?:19|20)\d{2})E\d+(?![A-Za-z\d])",
+            text,
+        )
+        if season_ep_match:
+            return int(season_ep_match.group(1))
+
+        return None
+
+    @staticmethod
+    def _dates_within_days(date_a: Optional[tuple], date_b: Optional[tuple], max_days: int = 1) -> bool:
+        """
+        判断两个 ``(年, 月, 日)`` 三元组是否落在允许的天数偏差内。
+
+        :param date_a: 第一个比赛日期
+        :param date_b: 第二个比赛日期
+        :param max_days: 允许的最大日差，默认 1 天（覆盖跨零点或时区差）
+        :return: 日期均合法且间隔不超过阈值时返回 True
+        """
+        if not date_a or not date_b:
+            return False
+        try:
+            return abs((datetime.date(*date_a) - datetime.date(*date_b)).days) <= max_days
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _parse_iso_date(value: object) -> Optional[tuple]:
+        """
+        将 ``datetime``、``date`` 或 ISO 日期字符串统一解析为 ``(年, 月, 日)``。
+
+        :param value: 待解析的日期或字符串对象
+        :return: 合法的 ``(年, 月, 日)`` 三元组，否则返回 None
+        """
+        if isinstance(value, datetime.datetime):
+            return value.year, value.month, value.day
+        if isinstance(value, datetime.date):
+            return value.year, value.month, value.day
+        if not value:
+            return None
+        matched = re.match(r"^\s*((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})", str(value))
+        if not matched:
+            return None
+        try:
+            parsed = datetime.date(int(matched.group(1)), int(matched.group(2)), int(matched.group(3)))
+            return parsed.year, parsed.month, parsed.day
+        except ValueError:
+            return None
+
+    def _resolve_match_season_and_date(
+        self,
+        match_mediainfo: MediaInfo,
+        metainfo: MetaBase,
+        org_str: Optional[str] = None,
+        fallback_date: Optional[tuple] = None,
+    ) -> tuple[Optional[int], Optional[tuple]]:
+        """
+        只读推算单场比赛所属赛季起始年份及完整比赛日期，不修改入参对象。
+
+        优先级：完整比赛日期 > 显式跨年/季集赛季写法 > 裸年份结合 7 月赛季切换规则。
+
+        :param match_mediainfo: 已识别的赛事信息
+        :param metainfo: 标题解析元数据
+        :param org_str: 可选原始标题覆盖文本
+        :param fallback_date: 原文件名中保留的备用比赛日期
+        :return: ``(赛季起始年份, (年, 月, 日) 或 None)``；无法判断时年份返回 None
+        """
+        raw_str = getattr(metainfo, "org_string", "") if org_str is None else org_str
+        raw_str = raw_str or ""
+        today = self._today()
+        match_date = self.extract_date(raw_str) or fallback_date
+        if match_date is not None:
+            return (match_date[0] - 1 if match_date[1] < 7 else match_date[0]), match_date
+
+        explicit_season = self._extract_explicit_season(raw_str, today=today)
+        if explicit_season is not None:
+            return explicit_season, None
+
+        season_name = getattr(metainfo, "year", None)
+        if not season_name:
+            return None, None
+        try:
+            season = int(season_name)
+        except (TypeError, ValueError):
+            return None, None
+        # 无完整日期也无跨年范围时，1-6 月视为上一年度开幕的赛季，7-12 月视为当年新赛季
+        if season == today.year and today.month < 7:
+            season -= 1
+        return season, None
+
     def _competition_logo(self, competition_name: str = "") -> str:
         """
         返回赛事 logo 地址，用于插件数据页展示。
@@ -539,9 +723,19 @@ class Recognition:
             logger.warning(f'未匹配到相关比赛，请检查输入信息，competition_name: {competition_name}，season: {season}, home_team: {home_team}, away_team: {away_team}')
             return None
 
-    def recognized_match_metainfo(self, match_mediainfo: MediaInfo, metainfo: MetaBase) -> (MetaBase | None, TmdbEpisode | None) :
+    def recognized_match_metainfo(
+        self,
+        match_mediainfo: MediaInfo,
+        metainfo: MetaBase,
+        fallback_date: Optional[tuple] = None,
+    ) -> (MetaBase | None, TmdbEpisode | None):
         """
           根据给定的规则刮削单场比赛信息
+
+          :param match_mediainfo: 已识别的赛事媒体信息
+          :param metainfo: 待刮削的种子或文件元数据
+          :param fallback_date: 原文件名预先提取的比赛日期（用于缓存覆盖后补齐日期）
+          :return: ``(单场 MetaVideo, 单集 TmdbEpisode)``；识别失败时返回 ``(None, None)``
         """
         match_metainfo = deepcopy(metainfo)
         episode_metainfo = TmdbEpisode()
@@ -549,55 +743,30 @@ class Recognition:
         competition_cn_name = match_mediainfo.title
 
         org_str = metainfo.org_string
-        # 标题里的完整比赛日期，用于推算赛季并消歧同队多场比赛
-        match_date = self.extract_date(org_str)
-        season_from_date = match_date is not None
+        # 解析赛季及标题里的完整比赛日期（用于推算赛季并消歧同队多场比赛）
+        season, match_date = self._resolve_match_season_and_date(
+            match_mediainfo,
+            metainfo,
+            org_str=org_str,
+            fallback_date=fallback_date,
+        )
         # 获取赛季信息
         try:
-            season_name = metainfo.year
-            if season_from_date:
-                # 有完整日期时以日期为准：七月之后属于当年开始的赛季
-                season = match_date[0] - 1 if match_date[1] < 7 else match_date[0]
-            elif not season_name:
+            if season is None:
                 logger.warning("未获取到比赛日期")
                 logger.warning("未成功匹配到赛季信息，跳过")
                 return None, None
-            else:
-                season = int(season_name)
-
-            # 赛季数修正（仅依据标题年份推算的赛季需要修正，日期推算的更准确）
-            season_spaced_str = re.sub(r"[._/]+", " ", org_str or "")
-            if not season_from_date and any(
-                season_str in org_str or season_str.replace(".", " ") in season_spaced_str
-                for season_str in
-                [
-                    str(season - 1) + "." + str(season),
-                    str(season - 1) + "/" + str(season)
-                ]):
-                # 适配特殊格式的西甲比赛
-                season -= 1
-                match_mediainfo.season = season
-            if (not season_from_date and match_mediainfo.title in ["西班牙超级杯", "西班牙国王杯"]
-                and season == datetime.date.today().year):
-                # 杯赛特殊处理
-                season -= 1
-                match_mediainfo.season = season
-            if not season_from_date and season == datetime.date.today().year \
-                    and datetime.date.today().month < 8:
-                # 联赛前九月视为上一个赛季
-                season -= 1
-                match_mediainfo.season = season
 
             # 年份信息回填赛事元数据
             metainfo.year = str(season)
 
             season_shortname = season % 100
             # 解析赛季信息
-            season_cn_name = f"{season_shortname:02d}-{(season_shortname + 1):02d}赛季"
-            season_en_name = f"Season {season_shortname:02d}-{(season_shortname + 1):02d}"
+            season_cn_name = f"{season_shortname:02d}-{(season_shortname + 1) % 100:02d}赛季"
+            season_en_name = f"Season {season_shortname:02d}-{(season_shortname + 1) % 100:02d}"
             match_mediainfo.season = int(metainfo.year)
             logger.info(f"成功匹配到赛季信息：{season_cn_name}")
-        except AttributeError:
+        except (AttributeError, ValueError, TypeError):
             logger.warn("未成功匹配到赛季信息，跳过")
             return None, None
 
@@ -631,31 +800,36 @@ class Recognition:
             home_team: list[str] = re.findall(r'\D+', matchup.group(1))
             away_team: list[str] =  re.findall(r'\D+', matchup.group(2))
 
-            # 组装名称中的非法字符排除器
+            # 组装名称中的非法字符排除器（按长度倒序且不区分大小写，避免大小写差异遗漏）
             illegal_fix = []
             # 各赛事名
             for competition_parse in self._competitions_parses:
                 illegal_fix.extend(competition_parse.get("names") or [])
             # 赛事阶段标识
-            illegal_fix.extend(["League Phase", "st leg", "st Leg", "WEB", "STAN"])
+            illegal_fix.extend(["League Phase", "st leg", "WEB", "STAN"])
+            illegal_fix = sorted({item for item in illegal_fix if item}, key=len, reverse=True)
 
             # 处理主队名：去掉多余的前后缀
             home_team = [home_team_str_i.strip(" -&'") for home_team_str_i in home_team]
             for p in illegal_fix:
+                p_folded = p.casefold()
                 for i, home_team_str_i in enumerate(home_team):
-                    if home_team_str_i.startswith(p):
+                    item_folded = home_team_str_i.casefold()
+                    if item_folded.startswith(p_folded):
                         home_team[i] = home_team_str_i[len(p):]
-                    elif home_team_str_i.endswith(p):
+                    elif item_folded.endswith(p_folded):
                         home_team[i] = home_team_str_i[:-len(p)]
             home_team = [home_team_str_i.strip(" -&'") for home_team_str_i in home_team]
 
             # 处理客队名：去掉多余的前后缀
             away_team = [away_team_str_i.strip(" -&'") for away_team_str_i in away_team]
             for p in illegal_fix:
+                p_folded = p.casefold()
                 for i, away_team_str_i in enumerate(away_team):
-                    if away_team_str_i.startswith(p):
+                    item_folded = away_team_str_i.casefold()
+                    if item_folded.startswith(p_folded):
                         away_team[i] = away_team_str_i[len(p):]
-                    elif away_team_str_i.endswith(p):
+                    elif item_folded.endswith(p_folded):
                         away_team[i] = away_team_str_i[:-len(p)]
             away_team = [away_team_str_i.strip(" -&'") for away_team_str_i in away_team]
 
@@ -752,12 +926,12 @@ class Recognition:
             self._match_crests.clear()
         self._match_crests[matchmake_cn_name] = (home_crest, away_crest)
 
-        # 刮削比赛信息
+        # 刮削比赛信息（传入字符串形式的 round_info，确保 0 轮次也能清理标题预解析残留的 end_episode / _explicit_episodes）
         match_metainfo.cn_name = " - ".join([season_cn_name, round_cn_name, matchmake_cn_name])
         match_metainfo.en_name = " - ".join([season_en_name, round_en_name, matchmake_en_name])
         match_metainfo.type = MediaType.TV
         match_metainfo.set_season(season)
-        match_metainfo.set_episode(round_info)
+        match_metainfo.set_episode(str(round_info))
         match_metainfo.subtitle = matchmake_cn_name
         match_metainfo.title = competition_cn_name
         match_metainfo.title_year = f"{competition_cn_name} ({season_cn_name})"
@@ -770,12 +944,15 @@ class Recognition:
         elif any(pix_alia in org_str for pix_alia in ['2k', '2K', '1440p']):
             match_metainfo.resource_pix = '1440p'
 
-        # 刮削集信息
-        match_date = raw_matchdata.get('utcDate')
-        if match_date:
-            match_date_utc = datetime.datetime.fromisoformat(match_date.replace("Z", "+00:00"))
-            match_date = match_date_utc.astimezone(tz=None)
-        episode_metainfo.air_date = match_date
+        # 刮削集信息（在线优先取 utcDate，离线或无 utcDate 时保留标题日期供历史查重使用）
+        utc_date_raw = raw_matchdata.get('utcDate')
+        if utc_date_raw:
+            match_date_utc = datetime.datetime.fromisoformat(utc_date_raw.replace("Z", "+00:00"))
+            episode_metainfo.air_date = match_date_utc.astimezone(tz=None)
+        elif match_date:
+            episode_metainfo.air_date = datetime.date(*match_date).isoformat()
+        else:
+            episode_metainfo.air_date = None
         episode_metainfo.episode_number = round_info
         episode_metainfo.name = match_metainfo.cn_name
         episode_metainfo.overview = match_metainfo.cn_name
@@ -866,6 +1043,28 @@ class Recognition:
                         return year, month, day
                     except ValueError:
                         break
+
+        # 拆分日期兜底：针对 `赛事 年份 A vs B 日 月`（且不存在跨年赛季区间）
+        if not Recognition._has_season_range(s):
+            vs_match = re.search(r"(?<![A-Za-z])(?:vs\.?|v\.s\.?)(?![A-Za-z])", s, re.IGNORECASE)
+            if vs_match:
+                year_matches = re.findall(
+                    r"(?<![A-Za-z\d])((?:19|20)\d{2})(?![A-Za-z\d])",
+                    s[:vs_match.start()],
+                )
+                if year_matches:
+                    split_year = int(year_matches[-1])
+                    for dm_match in re.finditer(
+                        r"(?<![A-Za-z\d])(0[1-9]|[12]\d|3[01])[\s._/\-](0[1-9]|1[0-2])(?![A-Za-z\d])",
+                        s[vs_match.end():],
+                    ):
+                        split_day = int(dm_match.group(1))
+                        split_month = int(dm_match.group(2))
+                        try:
+                            datetime.date(split_year, split_month, split_day)
+                            return split_year, split_month, split_day
+                        except ValueError:
+                            continue
         return None
 
     @staticmethod
@@ -938,7 +1137,18 @@ class Recognition:
         if matchup:
             home_part = matchup.group(1).split(" - ")[-1].strip()
             away_part = re.sub(r"\bS\d+E\d+\b.*$", "", matchup.group(2), flags=re.I).strip()
-            away_part = re.sub(r"\b(?:480|720|1080|1440|2160)[pi]\b.*$", "", away_part, flags=re.I).strip()
+            away_part = re.sub(r"\b(?:480|576|720|1080|1440|2160)[pi]\b.*$", "", away_part, flags=re.I).strip()
+            away_part = re.sub(
+                r"(?:\s+|(?<=[\s._\-]))(?:"
+                r"WEB(?:[\s._-]*DL|[\s._-]*Rip)?|WEBRip|HDTV|PDTV|SDTV|SATRip|SatFeed|"
+                r"BluRay|BDRip|BRRip|REMUX|DVDRip|4K|2K|UHD|FHD|HDR10?|HLG|DV|"
+                r"x26[45]|H\.?\s*26[45]|HEVC|AVC|AAC[\d.]*|DDP?[\d.]*|AC3|DTS|FLAC|"
+                r"DUAL|MULTI|\d{2,3}fps|ts|mkv|mp4|avi|mov"
+                r")\b.*$",
+                "",
+                away_part,
+                flags=re.I,
+            ).strip(" .-_")
             if home_part and away_part:
                 subtitle = f"{home_part} vs {away_part}"
         match_metainfo.subtitle = subtitle

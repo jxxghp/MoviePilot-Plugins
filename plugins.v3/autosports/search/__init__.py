@@ -1,6 +1,7 @@
 import base64
 import datetime
 import json
+import math
 import re
 import time
 import traceback
@@ -18,6 +19,24 @@ from app.sdk.utilities import StringUtils
 
 from app.plugins.autosports.search.indexer import build_sportscult_indexer
 from app.plugins.autosports.search.models import Matchinfo
+
+
+# 已整理文件名末尾可能残留在客队名后的压制/媒体后缀词
+_MATCHUP_TAIL_NOISE = frozenset({
+    "dl", "rip", "web", "webdl", "webrip", "hdtv", "pdtv", "sdtv", "satrip",
+    "satfeed", "bluray", "bdrip", "brrip", "remux", "dvdrip", "hdr", "hdr10",
+    "hlg", "dv", "hevc", "avc", "x264", "x265", "h264", "h265", "aac", "ddp",
+    "ac3", "dts", "flac", "dual", "multi", "ts", "mkv", "mp4", "avi", "mov",
+    "4k", "2k", "uhd", "fhd", "hd", "sd", "2160p", "1440p", "1080p", "1080i",
+    "720p", "576i", "576p", "480p",
+})
+
+# 比较两支球队是否为同一支队伍时可忽略的常见俱乐部前缀、后缀与虚词
+_TEAM_NAME_AFFIXES = frozenset({
+    "fc", "cf", "cd", "ud", "rc", "rcd", "sd", "ad", "ca", "sc", "ac", "as",
+    "ss", "ssc", "sv", "kv", "fk", "sk", "bk", "club", "de", "del", "la", "el",
+    "real", "sporting", "balompie", "futbol", "football", "calcio", "sad",
+})
 
 
 class Search:
@@ -254,9 +273,34 @@ class Search:
                 if not gotten_match_mediainfo:
                     # 如果未识别成功，跳过
                     continue
-                gotten_match_metainfo, _ = self.recognized_match_metainfo(gotten_match_mediainfo, gotten_metainfo)
+                preview_season, preview_date = self._resolve_match_season_and_date(
+                    gotten_match_mediainfo,
+                    gotten_metainfo,
+                )
+                if preview_season is not None and not self._is_season_allowed(preview_season, preview_date):
+                    logger.info(
+                        f"跳过非目标赛季比赛（识别赛季：{preview_season}，当前赛季：{self._get_current_season()}，"
+                        f"允许最近 {self._recent_seasons} 个赛季）：{title}"
+                    )
+                    continue
+                gotten_match_metainfo, gotten_episode_metainfo = self.recognized_match_metainfo(
+                    gotten_match_mediainfo,
+                    gotten_metainfo,
+                )
                 if not gotten_match_metainfo:
                     # 如果未识别成功，跳过
+                    continue
+                resolved_date = preview_date or self._parse_iso_date(
+                    getattr(gotten_episode_metainfo, "air_date", None)
+                )
+                if not self._is_season_allowed(getattr(gotten_match_metainfo, "begin_season", None), resolved_date):
+                    logger.info(
+                        f"跳过非目标赛季比赛（识别赛季：{getattr(gotten_match_metainfo, 'begin_season', None)}，"
+                        f"当前赛季：{self._get_current_season()}，允许最近 {self._recent_seasons} 个赛季）：{title}"
+                    )
+                    continue
+                if not getattr(gotten_match_metainfo, "begin_episode", None) or gotten_match_metainfo.episode == "E00":
+                    logger.warning(f"种子 {title} 未识别到轮次，跳过添加下载")
                     continue
 
                 filter_groups = self.systemconfig.get(SystemConfigKey.SubscribeFilterRuleGroups)
@@ -277,8 +321,28 @@ class Search:
                         logger.info(f"{title} 不匹配过滤规则")
                         continue
 
+                offline_info = self._get_competition_offline_info(gotten_match_mediainfo.title)
+                multi_leg_episodes = self._get_multi_leg_episodes(offline_info)
+                if self._is_match_in_history(
+                    history,
+                    gotten_match_metainfo,
+                    match_date=resolved_date,
+                    multi_leg_episodes=multi_leg_episodes,
+                ):
+                    logger.info(
+                        f"处理搜索到的种子时，发现 {gotten_match_metainfo.title_year} "
+                        f"{gotten_match_metainfo.season_episode} ({gotten_match_metainfo.subtitle}) "
+                        f"已存在下载记录，跳过"
+                    )
+                    continue
+
                 # 判断媒体库是否已存在该场比赛
-                is_in = self.is_match_in_vault(exist_matches, gotten_match_metainfo)
+                is_in = self.is_match_in_vault(
+                    exist_matches,
+                    gotten_match_metainfo,
+                    allow_unknown_episode=bool(offline_info),
+                    multi_leg_episodes=multi_leg_episodes,
+                )
                 if is_in:
                     logger.info(
                         f'处理搜索到的种子时，发现 '
@@ -290,7 +354,12 @@ class Search:
                         f'{gotten_match_metainfo.title_year} {gotten_match_metainfo.season_episode} 未入库，继续处理')
 
                 # 判断新搜索到的种子是否比之前的种子更好
-                gotten_matchinfo = self.Matchinfo(gotten_torrentinfo, gotten_match_mediainfo, gotten_match_metainfo)
+                gotten_matchinfo = self.Matchinfo(
+                    gotten_torrentinfo,
+                    gotten_match_mediainfo,
+                    gotten_match_metainfo,
+                    match_date=resolved_date,
+                )
                 gotten_matchinfo.language = self.recognize_language(gotten_match_metainfo)
                 gotten_matchinfo.pix = self._parse_pix(gotten_metainfo.resource_pix)
                 self.find_best(force_en=self._force_en, lowest_pix=self._lowest_pix, matchesinfo=matchesinfo,
@@ -311,12 +380,11 @@ class Search:
             title = torrentinfo.title
             # 下载或订阅
             if self._action == "download":
-                if match_metainfo.episode == 'E00':
-                    logger.warning(f"种子 {torrentinfo.title} 未识别到轮次，将以暂停状态添加该种")
-                    is_existed, torrent_hash = self._download(torrentinfo, True, metainfo=match_metainfo)
+                if not getattr(match_metainfo, "begin_episode", None) or match_metainfo.episode == 'E00':
+                    logger.warning(f"种子 {torrentinfo.title} 未识别到轮次，跳过添加下载")
+                    continue
                 # 添加下载
-                else:
-                    is_existed, torrent_hash = self._download(torrentinfo, self._start_paused, metainfo=match_metainfo)
+                is_existed, torrent_hash = self._download(torrentinfo, self._start_paused, metainfo=match_metainfo)
                 if not torrent_hash:
                     logger.warning(f'{title} 下载失败')
                     processed_num += 1
@@ -340,6 +408,12 @@ class Search:
                         "roundinfo": match_metainfo.season_episode,
                         "round_cn_name": round_display,
                         "matchmake": match_metainfo.subtitle,
+                        "match_date": (
+                            f"{final_matchinfo.match_date[0]:04d}-"
+                            f"{final_matchinfo.match_date[1]:02d}-"
+                            f"{final_matchinfo.match_date[2]:02d}"
+                            if final_matchinfo.match_date else ""
+                        ),
                         "home_crest": home_crest,
                         "away_crest": away_crest,
                         "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -646,23 +720,192 @@ class Search:
         parts = re.split(r"\s+vs\s+", str(subtitle), maxsplit=1, flags=re.IGNORECASE)
         if len(parts) != 2:
             return None
-        home_norm = cls.normalize_team_name(parts[0])
-        away_norm = cls.normalize_team_name(parts[1])
-        if home_norm and away_norm:
-            return frozenset((home_norm, away_norm))
-        return None
+        cleaned_sides = []
+        for raw_side in parts:
+            tokens = cls.normalize_team_name(raw_side).split()
+            while tokens and tokens[-1] in _MATCHUP_TAIL_NOISE:
+                tokens.pop()
+            if not tokens:
+                return None
+            cleaned_sides.append(" ".join(tokens))
+        return frozenset(cleaned_sides)
+
+    @classmethod
+    def _canonical_team_key(cls, team_name: str) -> str:
+        """
+        提取球队名的核心比对键，忽略常见的 ``FC``、``CF``、``Real`` 等俱乐部前后缀词。
+
+        :param team_name: 球队名称文本
+        :return: 归一化后的核心比对字符串
+        """
+        tokens = cls.normalize_team_name(team_name).split()
+        while tokens and tokens[-1] in _MATCHUP_TAIL_NOISE:
+            tokens.pop()
+        core = [token for token in tokens if token not in _TEAM_NAME_AFFIXES]
+        return " ".join(core or tokens)
+
+    @classmethod
+    def _matchup_pairs_equal(cls, pair_a: Optional[frozenset], pair_b: Optional[frozenset]) -> bool:
+        """
+        判断两组对阵集合是否指向同一组对阵双方（如 ``Zaragoza`` 与 ``Real Zaragoza``）。
+
+        :param pair_a: 对阵集合 A
+        :param pair_b: 对阵集合 B
+        :return: 双方核心队名集合等价时返回 True
+        """
+        if pair_a is None or pair_b is None:
+            return False
+        if pair_a == pair_b:
+            return True
+        return {cls._canonical_team_key(t) for t in pair_a} == {cls._canonical_team_key(t) for t in pair_b}
+
+    def _get_competition_offline_info(self, competition_title: str) -> dict:
+        """
+        按赛事中文名查询离线赛制配置。
+
+        :param competition_title: 赛事中文名称
+        :return: 离线配置字典，未配置时返回空字典
+        """
+        if not competition_title:
+            return {}
+        for competition_parse in self._competitions_parses:
+            if competition_parse.get("title") == competition_title:
+                offline_info = competition_parse.get("offline_info")
+                return offline_info if isinstance(offline_info, dict) else {}
+        return {}
+
+    @staticmethod
+    def _get_multi_leg_episodes(offline_info: Optional[dict]) -> set[int]:
+        """
+        计算离线杯赛中存在主客场双回合的集数编号集合（仅包含半决赛及以上双回合轮次）。
+
+        :param offline_info: 赛事离线配置字典
+        :return: 需要区分首/次回合的集数集合
+        """
+        if not isinstance(offline_info, dict) or not offline_info:
+            return set()
+        single_start = int(offline_info.get("knockout_single") or 0)
+        double_start = int(offline_info.get("knockout_double") or 0)
+        if single_start <= 0 or double_start < 4 or double_start > single_start:
+            return set()
+        episodes: set[int] = set()
+        team_count = double_start
+        while team_count >= 4:
+            ep = int(math.log2(single_start / double_start)) + 1 + int(math.log2(double_start / team_count)) * 2
+            episodes.add(ep)
+            episodes.add(ep + 1)
+            team_count //= 2
+        return episodes
+
+    def _is_season_allowed(
+        self,
+        season: Optional[int],
+        match_date: Optional[tuple] = None,
+        today: Optional[datetime.date] = None,
+    ) -> bool:
+        """
+        判断比赛所属赛季是否落在 ``recent_seasons``（最近 1/2/3 个赛季）范围内。
+
+        选择最近 1 个赛季时，在 7 月跨赛季初期按 ``_SEASON_ROLLOVER_GRACE_DAYS``
+        为刚结束的上一赛季保留 30 天宽限；选择 2 或 3 个赛季时直接放行对应最近几个赛季。
+
+        :param season: 识别到的赛季起始年份
+        :param match_date: 可选完整比赛日期 ``(年, 月, 日)``
+        :param today: 可选参考当天日期
+        :return: 允许进入下载候选流程时返回 True
+        """
+        if season is None:
+            return True
+        recent_seasons = getattr(self, "_recent_seasons", 1)
+        if recent_seasons not in (1, 2, 3):
+            recent_seasons = 1
+        ref_date = today or self._today()
+        current_season = self._get_current_season(ref_date)
+        min_season = current_season - (recent_seasons - 1)
+        if season >= min_season:
+            return True
+        if recent_seasons == 1 and season == current_season - 1 and match_date is not None:
+            grace_days = getattr(self, "_SEASON_ROLLOVER_GRACE_DAYS", 30)
+            try:
+                days_ago = (ref_date - datetime.date(*match_date)).days
+                return 0 <= days_ago <= grace_days
+            except (TypeError, ValueError):
+                return False
+        return False
+
+    def _is_match_in_history(
+        self,
+        history: List[dict],
+        metainfo: MetaBase,
+        match_date: Optional[tuple] = None,
+        multi_leg_episodes: Optional[set[int]] = None,
+    ) -> bool:
+        """
+        检查同一场对阵的比赛是否已存在于插件下载历史记录中，并允许无轮次记录升级到明确轮次。
+
+        :param history: 历史下载记录列表
+        :param metainfo: 待校验的比赛元数据
+        :param match_date: 当前种子解析出的比赛日期
+        :param multi_leg_episodes: 离线杯赛的双回合集数集合
+        :return: 应当跳过本次下载时返回 True
+        """
+        wanted_comp = getattr(metainfo, "title", None)
+        wanted_season = getattr(metainfo, "begin_season", None)
+        wanted_begin_ep = getattr(metainfo, "begin_episode", None)
+        if wanted_begin_ep is not None:
+            wanted_ep = wanted_begin_ep
+        else:
+            episode_list = getattr(metainfo, "episode_list", None) or []
+            wanted_ep = episode_list[0] if episode_list else 0
+        wanted_pair = self._extract_matchup_pair(getattr(metainfo, "subtitle", None))
+        if not history or not wanted_comp or not wanted_season or wanted_pair is None:
+            return False
+
+        multi_legs = multi_leg_episodes or set()
+        for item in history:
+            if item.get("competition_name") != wanted_comp:
+                continue
+            round_match = re.search(r"S(\d+)\s*E(\d+)", str(item.get("roundinfo") or ""), re.IGNORECASE)
+            if not round_match:
+                continue
+            item_season = int(round_match.group(1))
+            item_ep = int(round_match.group(2))
+            if item_season != wanted_season:
+                continue
+            item_pair = self._extract_matchup_pair(item.get("matchmake"))
+            if not self._matchup_pairs_equal(item_pair, wanted_pair):
+                continue
+
+            if wanted_ep > 0 and item_ep > 0:
+                if item_ep == wanted_ep:
+                    return True
+            elif wanted_ep == 0:
+                item_date = self._parse_iso_date(item.get("match_date")) or self.extract_date(
+                    str(item.get("torrent_title") or "")
+                )
+                if match_date is not None and item_date is not None:
+                    if self._dates_within_days(match_date, item_date, 1):
+                        return True
+                elif item_ep == 0 or item_ep not in multi_legs:
+                    return True
+            # 若历史里仅有 E00 而新种子已明确识别具体轮次（wanted_ep > 0），放行一次由后续入库查重兜底
+        return False
 
     @classmethod
     def is_match_in_vault(
         cls,
         exist_matches: Dict[str, Dict[int, list]] = None,
         gotten_match_metainfo: MetaVideo = None,
+        allow_unknown_episode: bool = False,
+        multi_leg_episodes: Optional[set[int]] = None,
     ) -> bool:
         """
-        判断目标比赛是否已在本地媒体库中入库，支持同轮不同对阵精确区分。
+        判断目标比赛是否已在本地媒体库中入库，支持同轮不同对阵与离线单回合去重精确区分。
 
         :param exist_matches: 已入库比赛索引映射
         :param gotten_match_metainfo: 待查重的比赛元数据
+        :param allow_unknown_episode: 未识别轮次时是否允许按同赛季同对阵匹配已入库单回合比赛
+        :param multi_leg_episodes: 双回合集数集合（避免首回合入库误跳过次回合）
         :return: 已入库返回 True，否则返回 False
         """
         logger.debug("开始判断该场比赛是否已入库")
@@ -675,18 +918,38 @@ class Search:
         if not exist_episodes:
             return False
         wanted_pair = cls._extract_matchup_pair(getattr(gotten_match_metainfo, "subtitle", None))
-        wanted_episodes = (
-            gotten_match_metainfo.episode_list
-            or ([gotten_match_metainfo.begin_episode] if gotten_match_metainfo.begin_episode else [])
-        )
+        if getattr(gotten_match_metainfo, "begin_episode", None) == 0 and not getattr(
+            gotten_match_metainfo, "end_episode", None
+        ):
+            wanted_episodes = []
+        else:
+            raw_episodes = (
+                gotten_match_metainfo.episode_list
+                or ([gotten_match_metainfo.begin_episode] if gotten_match_metainfo.begin_episode else [])
+            )
+            wanted_episodes = [ep for ep in raw_episodes if ep]
         if not wanted_episodes:
+            if allow_unknown_episode and wanted_pair is not None:
+                multi_legs = multi_leg_episodes or set()
+                for item in exist_episodes:
+                    if isinstance(item, tuple) and len(item) == 2:
+                        saved_ep, saved_pair = item
+                        if (
+                            saved_ep
+                            and saved_ep not in multi_legs
+                            and saved_pair is not None
+                            and cls._matchup_pairs_equal(saved_pair, wanted_pair)
+                        ):
+                            return True
             return False
         for ep in wanted_episodes:
             matched_ep = False
             for item in exist_episodes:
                 if isinstance(item, tuple) and len(item) == 2:
                     saved_ep, saved_pair = item
-                    if saved_ep == ep and (wanted_pair is None or saved_pair == wanted_pair):
+                    if saved_ep == ep and (
+                        wanted_pair is None or cls._matchup_pairs_equal(saved_pair, wanted_pair)
+                    ):
                         matched_ep = True
                         break
                 elif item == ep:
@@ -750,18 +1013,57 @@ class Search:
             logger.info(f"不满足约束条件（清晰度 {new_matchinfo.pix}p 低于 {lowest_pix}p），跳过：{new_matchinfo.torrentinfo.title}")
             return
 
+        new_season = getattr(new_matchinfo.metainfo, "begin_season", None)
+        new_begin_ep = getattr(new_matchinfo.metainfo, "begin_episode", None)
+        if new_begin_ep is not None:
+            new_ep = new_begin_ep
+        else:
+            new_ep_list = getattr(new_matchinfo.metainfo, "episode_list", None) or []
+            new_ep = new_ep_list[0] if new_ep_list else 0
         new_pair = cls._extract_matchup_pair(getattr(new_matchinfo.metainfo, "subtitle", None))
         # 判断之前是否已搜索到同一场比赛的种子
         for i, old_matchinfo in enumerate(matchesinfo):
             if new_matchinfo.metainfo.title != old_matchinfo.metainfo.title:
                 # 如果赛事不匹配，直接跳过
                 continue
-            if new_matchinfo.metainfo.season_episode != old_matchinfo.metainfo.season_episode:
+            old_season = getattr(old_matchinfo.metainfo, "begin_season", None)
+            if new_season != old_season:
                 continue
             old_pair = cls._extract_matchup_pair(getattr(old_matchinfo.metainfo, "subtitle", None))
-            if new_pair is not None and old_pair is not None and new_pair != old_pair:
+            if new_pair is not None and old_pair is not None and not cls._matchup_pairs_equal(new_pair, old_pair):
                 # 同一赛事同一轮次下的不同对阵比赛独立保留，互不顶替
                 continue
+            old_begin_ep = getattr(old_matchinfo.metainfo, "begin_episode", None)
+            if old_begin_ep is not None:
+                old_ep = old_begin_ep
+            else:
+                old_ep_list = getattr(old_matchinfo.metainfo, "episode_list", None) or []
+                old_ep = old_ep_list[0] if old_ep_list else 0
+            if new_ep > 0 and old_ep > 0:
+                if new_ep != old_ep:
+                    continue
+            else:
+                if new_pair is None or old_pair is None:
+                    if new_ep != old_ep:
+                        continue
+                elif new_matchinfo.match_date and old_matchinfo.match_date:
+                    if not cls._dates_within_days(new_matchinfo.match_date, old_matchinfo.match_date, 1):
+                        continue
+
+            if new_ep > 0 and old_ep == 0:
+                matchesinfo[i] = new_matchinfo
+                logger.info(
+                    f"新种子 ({new_matchinfo.torrentinfo.title}) 已成功识别具体轮次，"
+                    f"替换未识别轮次的候选种子 ({old_matchinfo.torrentinfo.title})"
+                )
+                return
+            if new_ep == 0 and old_ep > 0:
+                logger.info(
+                    f"新种子 ({new_matchinfo.torrentinfo.title}) 未识别到轮次，"
+                    f"保留已识别轮次的候选种子 ({old_matchinfo.torrentinfo.title})"
+                )
+                return
+
             if new_matchinfo.language == "en" and old_matchinfo.language != "en":
                 matchesinfo[i] = new_matchinfo
                 logger.info(

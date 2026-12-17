@@ -199,8 +199,9 @@ class Monitor:
         if not match_filemeta.name:
             logger.warning(f"{Path(filepath).name} 无法根据文件名识别有效信息")
             return None, None, None
-        # 提取文件名
+        # 提取文件名及原文件可能携带的比赛日期
         filepath_name = match_filemeta.title
+        original_date = self.extract_date(match_filemeta.org_string or "") if not saved else None
         if not saved:
             # 在缓存中查找文件名到种子名的映射关系
             cache_result = self.process_data(filepath_name)
@@ -222,11 +223,16 @@ class Monitor:
             match_filemeta, match_episode_info = self.recognized_saved_match_metainfo(metainfo=match_filemeta)
             if match_filemeta:
                 match_filemeta.title = match_mediainfo.title
-                if not match_filemeta.subtitle:
-                    match_filemeta.subtitle = self._read_subtitle_from_nfo(Path(filepath).with_suffix(".nfo"))
+                # 若同目录 NFO 写有标准对阵，优先使用以剥除文件名中残留的压制或分组后缀
+                nfo_subtitle = self._read_subtitle_from_nfo(Path(filepath).with_suffix(".nfo"))
+                if nfo_subtitle:
+                    match_filemeta.subtitle = nfo_subtitle
         else:
-            match_filemeta, match_episode_info = self.recognized_match_metainfo(match_mediainfo=match_mediainfo,
-                                                                              metainfo=match_filemeta)
+            match_filemeta, match_episode_info = self.recognized_match_metainfo(
+                match_mediainfo=match_mediainfo,
+                metainfo=match_filemeta,
+                fallback_date=original_date,
+            )
         return match_filemeta, match_mediainfo, match_episode_info
 
     def _exists_match(self, use_cache: bool = True) -> Dict[str, Dict[int, list]]:

@@ -49,7 +49,7 @@ class AutoSports(Recognition, Search, Monitor, Ui, _PluginBase):
     plugin_icon = "https://raw.githubusercontent.com/Sinterdial/MoviePilot-Plugins/main/icons/autosports.png"
 
     # 插件版本
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
 
     # 插件作者
     plugin_author = "Sinterdial"
@@ -96,6 +96,12 @@ class AutoSports(Recognition, Search, Monitor, Ui, _PluginBase):
 
     # 内置搜索是否也应用宿主过滤规则（默认关闭，本站种子直接放行）
     _filter_builtin_search: bool = False
+
+    # 允许的最近赛季范围选项（1/2/3 个赛季）
+    _ALLOWED_RECENT_SEASONS = (1, 2, 3)
+
+    # 自动下载时允许的最近赛季数（默认仅最近 1 个赛季；跨赛季初期保留 30 天宽限）
+    _recent_seasons: int = 1
 
     _force_en: bool = False
 
@@ -193,28 +199,28 @@ class AutoSports(Recognition, Search, Monitor, Ui, _PluginBase):
 
     knockout_parse = {  # 杯赛 -> 参赛球队数映射表
         # Round of 32
-        r"\br32\b|\bround\s+of\s+32\b": 32,
+        r"\bro?32\b|\b(?:round\s+of|last)\s+32\b|(?<!\d)1/16[\s-]*finals?\b": 32,
 
         # Round of 16
-        r"\br16\b|\bround\s+of\s+16\b": 16,
+        r"\bro?16\b|\b(?:round\s+of|last)\s+16\b|(?<!\d)1/8[\s-]*finals?\b": 16,
 
         # Quarter Final
-        r"\bquarter[\s-]?final\b|\bqf\b": 8,
+        r"\bquarter[\s-]?finals?\b|\bqf\b|\bro?8\b|\b(?:round\s+of|last)\s+8\b|(?<!\d)1/4[\s-]*finals?\b": 8,
 
         # Semi Final
-        r"\bsemi[\s-]?final\b|\bsf\b": 4,
+        r"\bsemi[\s-]?finals?\b|\bsf\b|(?<!\d)1/2[\s-]*finals?\b": 4,
 
         # Final
         r"\bfinal\b": 2,
 
         # Round of 32
-        r"\b三十二强赛\b": 32,
+        r"\b(?:三十二|32)强赛?\b": 32,
 
         # Round of 16
-        r"\b十六强赛\b": 16,
+        r"\b(?:十六|16)强赛?\b": 16,
 
         # Quarter Final
-        r"\b八强赛\b": 8,
+        r"\b(?:八|8)强赛?\b": 8,
 
         # Semi Final
         r"\b半决赛\b": 4,
@@ -292,6 +298,8 @@ class AutoSports(Recognition, Search, Monitor, Ui, _PluginBase):
             self._lowest_pix = self._to_int(config.get("lowest_pix"), 720)
             self._filter = bool(config.get("filter"))
             self._filter_builtin_search = bool(config.get("filter_builtin_search"))
+            recent_seasons = self._to_int(config.get("recent_seasons"), 1)
+            self._recent_seasons = recent_seasons if recent_seasons in self._ALLOWED_RECENT_SEASONS else 1
             self._clear = bool(config.get("clear"))
             self._action = config.get("action") or "download"
             self._save_path = str(config.get("save_path") or "").strip()
@@ -529,6 +537,7 @@ class AutoSports(Recognition, Search, Monitor, Ui, _PluginBase):
             "proxy": self._proxy,
             "filter": self._filter,
             "filter_builtin_search": self._filter_builtin_search,
+            "recent_seasons": self._recent_seasons,
             "clear": self._clear,
             "action": self._action,
             "save_path": self._save_path,
