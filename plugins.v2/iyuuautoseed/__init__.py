@@ -14,6 +14,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from lxml import etree
 from ruamel.yaml import CommentedMap
+from torrentool.api import Torrent
 
 from app.core.config import settings
 from app.core.event import eventmanager
@@ -45,7 +46,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.37"
+    plugin_version = "2.38"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1886,6 +1887,7 @@ class IYUUAutoSeed(_PluginBase):
             # 本次辅种成功的种子
             success_torrents = []
 
+            source_files = None
             for seed in seed_torrents:
                 if not seed:
                     continue
@@ -1904,9 +1906,21 @@ class IYUUAutoSeed(_PluginBase):
                     logger.debug(f"种子 {seed.get('info_hash')} 辅种失败且暂不重试，跳过 ...")
                     self.__skip("等待重试")
                     continue
-                # 添加任务 如果配置了主辅分离使用辅种下载器
+                # 同一原种只查一次。主辅分离时文件清单必须从原下载器读取。
+                target = auto_service or service
+                if self._reuse_save_path and service.type == target.type == "qbittorrent" and source_files is None:
+                    try:
+                        files = service.instance.get_files(current_hash)
+                        source_files = {f["name"]: f["size"] for f in files or []}
+                    except Exception as err:
+                        logger.warning(f"读取原种 {current_hash} 文件清单失败：{err}")
+                        source_files = {}
+                    if not source_files:
+                        self.__skip("原种文件清单不可用")
+                        break
                 success = self.__download_torrent(seed=seed,
-                                                  service=auto_service or service,
+                                                  service=target,
+                                                  source_files=source_files,
                                                   save_path=save_paths.get(current_hash),
                                                   save_category=save_category.get(current_hash))
                 if success:
@@ -2094,7 +2108,8 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as err:
             logger.debug(f"{name} 移除临时标签失败：{err}")
 
-    def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str):
+    def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str,
+                           source_files: Optional[Dict[str, int]] = None):
         """
         下载种子
         torrent: {
@@ -2270,6 +2285,22 @@ class IYUUAutoSeed(_PluginBase):
                                          context=self.__failure_context(
                                              seed, candidate_urls[-1] if candidate_urls else ""))
             return False
+        # 核对最终提交的种子（包括站点重打包的候选）。允许单集复用整季的子集，
+        # 但每个文件都必须能按完整相对路径和字节数匹配；内容仍交给 qB 校验。
+        if source_files is not None:
+            try:
+                candidate_files = Torrent.from_string(content).files
+                matches = candidate_files and all(
+                    source_files.get(f.name.replace(os.sep, "/")) == f.length for f in candidate_files
+                )
+            except Exception as err:
+                logger.warning(f"解析辅种 {target_hash} 文件清单失败：{err}")
+                matches = False
+            if not matches:
+                logger.info(f"辅种 {target_hash} 文件清单与原种不匹配，跳过本次添加")
+                self.__skip("辅种文件清单不匹配")
+                return False
+
         # 添加下载，辅种任务默认暂停
         logger.info(f"{site_info.get('name')} 开始添加下载任务，种子：{seed.get('torrent_id')} ...")
         download_id, added = self.__download(service=service,
