@@ -896,3 +896,56 @@ def test_site_hash_missing_from_downloader_is_still_added(reseed):
     assert getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv") is True
     assert plugin.exist == 0
     assert plugin._success_caches[SEED_HASH] == {"expire": 0.0, "tries": 0}
+
+
+@pytest.mark.parametrize("files, allowed", [
+    ([{"name": "Show/01.mp4", "size": 2}], False),
+    ([{"name": "Other/01.mp4", "size": 1}], False),
+    (None, False),
+    ([{"name": "Show/01.mp4", "size": 1}, {"name": "Show/02.mp4", "size": 2}], True),
+])
+def test_reuse_checks_episode_against_source_pack(reseed, files, allowed):
+    """同路径不同长度不能写入整季目录；匹配的子集仍暂停添加并校验。"""
+    plugin, qb = reseed.plugin, reseed.service.instance
+    info = b"d5:filesld6:lengthi1e4:pathl6:01.mp4eee4:name4:Showe"
+    reseed.seed["info_hash"] = hashlib.sha1(info).hexdigest()
+    reseed.torrent.download_torrent.return_value = (None, b"d4:info" + info + b"e", None, None, None)
+    qb.get_files.return_value = files
+    plugin.iyuu_helper.get_seed_info = Mock(return_value=(
+        {"source": {"torrent": [reseed.seed]}}, "", 0))
+    plugin._IYUUAutoSeed__precheck_sites = Mock()
+    plugin._IYUUAutoSeed__save_history = Mock()
+    plugin._IYUUAutoSeed__seed_torrents(
+        [{"hash": "source", "save_path": "/data", "category": "tv"}], reseed.service, set())
+    if allowed:
+        assert qb.add_torrent.call_args.kwargs["is_paused"] is True
+        qb.recheck_torrents.assert_called_once_with(ids=["added-hash"])
+    else:
+        qb.add_torrent.assert_not_called()
+        qb.recheck_torrents.assert_not_called()
+        plugin._IYUUAutoSeed__save_history.assert_not_called()
+        assert not plugin._permanent_error_caches
+    qb.get_files.assert_called_once_with("source")
+
+
+def test_repacked_candidate_checked_before_add(reseed):
+    """目标 hash 不同的站点重打包种子也要检查实际文件。"""
+    reseed.seed["info_hash"] = "a" * 40
+    result = getattr(reseed.plugin, DOWNLOAD_TORRENT)(
+        reseed.seed, reseed.service, "/data", "tv", source_files={"test.iso": 2})
+    assert result is False
+    reseed.service.instance.add_torrent.assert_not_called()
+    assert reseed.plugin._skip_reasons["辅种文件清单不匹配"] == 1
+
+
+def test_reuse_disabled_does_not_query_source_files(reseed):
+    plugin, qb = reseed.plugin, reseed.service.instance
+    plugin._reuse_save_path = False
+    plugin.iyuu_helper.get_seed_info = Mock(return_value=(
+        {"source": {"torrent": [reseed.seed]}}, "", 0))
+    plugin._IYUUAutoSeed__precheck_sites = Mock()
+    plugin._IYUUAutoSeed__save_history = Mock()
+    plugin._IYUUAutoSeed__seed_torrents(
+        [{"hash": "source", "save_path": "/data", "category": "tv"}], reseed.service, set())
+    qb.get_files.assert_not_called()
+    qb.add_torrent.assert_called_once()
