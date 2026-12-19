@@ -32,7 +32,7 @@ class CloudflareSpeedTest(_PluginBase):
     # 插件图标
     plugin_icon = "cloudflare.jpg"
     # 插件版本
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -316,10 +316,12 @@ class CloudflareSpeedTest(_PluginBase):
                 logger.warn(f"获取CloudflareSpeedTest版本失败，存在可执行版本，继续运行")
                 return True, None
             elif self._version:
+                release_version = self._version
                 logger.error(f"获取CloudflareSpeedTest版本失败，获取上次运行版本{self._version}，开始安装")
                 install_flag = True
             else:
-                release_version = "v2.2.2"
+                # 默认版本须使用 cfst_* 资产名（v2.2.2 及更早为 CloudflareST_*，按当前文件名下载必然 404）
+                release_version = "v2.3.4"
                 self._version = release_version
                 logger.error(f"获取CloudflareSpeedTest版本失败，获取默认版本{release_version}，开始安装")
                 install_flag = True
