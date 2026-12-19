@@ -11,9 +11,11 @@ from bs4 import BeautifulSoup
 
 def generic(text):
     """识别空标题或纯集号占位符。"""
-    return not text or bool(
+    return not (text or "").strip() or bool(
         re.fullmatch(
-            r"(?:第\s*\d+\s*[集话期]|(?:episode|ep|e|s\d+e)?\s*\d+)", text.strip(), re.I
+            r"(?:第\s*\d+\s*[集话期]|(?:episode|ep|e|s\d+e)?\s*\d+)",
+            text.strip(),
+            re.IGNORECASE,
         )
     )
 
@@ -223,7 +225,7 @@ class Guide:
 def picture(url):
     """限制剧照来源、类型及大小。"""
     if not re.fullmatch(
-        r"https://(?:pic\d+\.iqiyipic\.com|media\.themoviedb\.org|tvzn-episode-images-1344514045\.cos\.ap-guangzhou\.myqcloud\.com)/[a-zA-Z0-9_./-]+\.jpg",
+        r"https://(?:pic\d+\.iqiyipic\.com|media\.themoviedb\.org|image\.tmdb\.org|tvzn-episode-images-1344514045\.cos\.ap-guangzhou\.myqcloud\.com)/[a-zA-Z0-9_./-]+\.jpg",
         url,
     ):
         return None
