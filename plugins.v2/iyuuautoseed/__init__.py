@@ -64,6 +64,7 @@ class IYUUAutoSeed(_PluginBase):
     # 开关
     _enabled = False
     _cron = None
+    _dead_protect_hours = 6
     _skipverify = False
     _onlyonce = False
     _token = None
@@ -209,6 +210,7 @@ class IYUUAutoSeed(_PluginBase):
             self._skipverify = config.get("skipverify")
             self._onlyonce = config.get("onlyonce")
             self._cron = config.get("cron")
+            self._dead_protect_hours = float(config.get("dead_seed_protect_hours")) if config.get("dead_seed_protect_hours") else 6
             self._token = config.get("token")
             self._downloaders = config.get("downloaders")
             self._auto_downloader = config.get("auto_downloader")
@@ -278,8 +280,11 @@ class IYUUAutoSeed(_PluginBase):
 
             # 追加种子校验服务
             self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
-            # 追加死辅种巡检服务：本地文件缺失的自添加辅种定期清理
-            self._scheduler.add_job(self.__clean_dead_cross_seeds, 'interval', hours=6)
+            # 追加死辅种巡检服务：本地文件缺失的自添加辅种定期清理；周期复用用户配置的执行周期
+            if self._cron:
+                self._scheduler.add_job(self.__clean_dead_cross_seeds, CronTrigger.from_crontab(self._cron))
+            else:
+                self._scheduler.add_job(self.__clean_dead_cross_seeds, 'interval', hours=6)
             # 启动服务
             self._scheduler.print_jobs()
             self._scheduler.start()
@@ -478,6 +483,23 @@ class IYUUAutoSeed(_PluginBase):
                                             'model': 'cron',
                                             'label': '执行周期',
                                             'placeholder': '0 0 0 ? *'
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
+                                            'model': 'dead_seed_protect_hours',
+                                            'label': '死辅种清理保护期(小时)',
+                                            'placeholder': '默认6，添加不足该时长的辅种不清理'
                                         }
                                     }
                                 ]
@@ -785,6 +807,7 @@ class IYUUAutoSeed(_PluginBase):
             "auto_start": False,
             "reuse_save_path": True,
             "cron": "",
+            "dead_seed_protect_hours": 6,
             "token": "",
             "downloaders": [],
             "auto_downloader": "",
@@ -806,6 +829,7 @@ class IYUUAutoSeed(_PluginBase):
             "onlyonce": self._onlyonce,
             "clearcache": self._clearcache,
             "cron": self._cron,
+            "dead_seed_protect_hours": self._dead_protect_hours,
             "token": self._token,
             "downloaders": self._downloaders,
             "auto_downloader": self._auto_downloader,
@@ -1816,7 +1840,7 @@ class IYUUAutoSeed(_PluginBase):
         seed_labels = {label.strip() for label in self._labelsafterseed.split(",") if label.strip()}
         if not seed_labels:
             return
-        protect_seconds = 6 * 3600
+        protect_seconds = float(self._dead_protect_hours or 6) * 3600
         now = time.time()
         services = self.service_infos
         if not services:
