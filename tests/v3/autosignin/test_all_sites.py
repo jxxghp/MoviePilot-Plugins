@@ -94,3 +94,37 @@ def test_explicit_selection_stays_limited(plugin, monkeypatch):
         get_indexers=lambda: [{"id": 1, "name": "站点一"}, {"id": 2, "name": "站点二"}]))
     plugin._AutoSignIn__do(datetime.today(), "签到", [1])
     assert [call.args[0]["id"] for call in plugin.signin_site.call_args_list] == [1]
+
+
+def _db_site(site_id, name):
+    """构造站点库中的站点记录，字段与宿主站点模型一致。"""
+    return SimpleNamespace(
+        id=site_id, name=name, domain="ptsbao.club", url="https://ptsbao.club/",
+        cookie="cookie", ua="ua", apikey=None, token=None, proxy=False,
+        render=False, timeout=60, public=False,
+    )
+
+
+@pytest.mark.parametrize("type_str, method", [("签到", "signin_site"), ("登录", "login_site")])
+def test_selected_site_without_indexer_runs_from_db(plugin, monkeypatch, type_str, method):
+    """勾选了没有内置索引定义的站点时，从站点库补齐参与执行，不再静默跳过。"""
+    monkeypatch.setattr("app.plugins.autosignin.SitesHelper", lambda: SimpleNamespace(
+        get_indexers=lambda: [{"id": 1, "name": "站点一"}]))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", lambda: SimpleNamespace(
+        list_order_by_pri=lambda: [SimpleNamespace(id=1, name="站点一"), _db_site(8, "烧包乐园")]))
+    plugin._AutoSignIn__do(datetime.today(), type_str, [1, 8])
+    calls = {call.args[0]["id"]: call.args[0] for call in getattr(plugin, method).call_args_list}
+    assert set(calls) == {1, 8}
+    assert calls[8]["name"] == "烧包乐园"
+    assert calls[8]["url"] == "https://ptsbao.club/"
+    assert calls[8]["cookie"] == "cookie"
+
+
+def test_all_includes_db_site_without_indexer(plugin, monkeypatch):
+    """全选时同样纳入站点库中没有内置索引定义的站点。"""
+    monkeypatch.setattr("app.plugins.autosignin.SitesHelper", lambda: SimpleNamespace(
+        get_indexers=lambda: [{"id": 1, "name": "站点一"}]))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", lambda: SimpleNamespace(
+        list_order_by_pri=lambda: [SimpleNamespace(id=1, name="站点一"), _db_site(8, "烧包乐园")]))
+    plugin._AutoSignIn__do(datetime.today(), "签到", ["all"])
+    assert Counter(call.args[0]["id"] for call in plugin.signin_site.call_args_list) == Counter([1, 8, "custom"])

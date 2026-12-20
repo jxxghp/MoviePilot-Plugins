@@ -44,7 +44,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.20"
+    plugin_version = "3.0.21"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -664,6 +664,37 @@ class AutoSignIn(_PluginBase):
         if custom_sites_config and custom_sites_config.get("enabled"):
             custom_sites = custom_sites_config.get("sites")
         return custom_sites
+
+    @staticmethod
+    def __db_sites(known_ids: set, wanted_ids: Optional[list] = None) -> List[dict]:
+        """从站点库补齐没有内置索引定义的站点，字段与索引站点保持一致。
+
+        wanted_ids 为 None 时返回站点库中全部未被 known_ids 覆盖的站点
+        （全选场景）；否则只返回其中被勾选的站点。
+        """
+        sites = []
+        for site in SiteOper().list_order_by_pri():
+            site_id = getattr(site, "id", None)
+            if site_id in known_ids:
+                continue
+            if wanted_ids is not None and site_id not in wanted_ids:
+                continue
+            if getattr(site, "public", None):
+                continue
+            sites.append({
+                "id": site_id,
+                "name": getattr(site, "name", None),
+                "domain": getattr(site, "domain", None),
+                "url": getattr(site, "url", None),
+                "cookie": getattr(site, "cookie", None),
+                "ua": getattr(site, "ua", None),
+                "apikey": getattr(site, "apikey", None),
+                "token": getattr(site, "token", None),
+                "proxy": getattr(site, "proxy", None),
+                "render": getattr(site, "render", None),
+                "timeout": getattr(site, "timeout", None),
+            })
+        return sites
 
     def get_page(self) -> List[dict]:
         """
@@ -1632,9 +1663,25 @@ class AutoSignIn(_PluginBase):
         builtin_sites = [site for site in SitesHelper().get_indexers() if not site.get("public")]
         builtin_site_ids = {site.get("id") for site in builtin_sites}
         all_sites = builtin_sites + self.__custom_sites()
+        # 配置页的站点选项来自站点库，其中没有内置索引定义的站点
+        # （如烧包乐园）不在 get_indexers() 返回中；按已选 ID 从站点库
+        # 补齐这类站点，否则勾选了也会被静默跳过、详情页只显示未记录。
+        # 全选时补齐站点库中全部未被索引覆盖的站点。
+        known_ids = {site.get("id") for site in all_sites}
+        if do_sites and self._ALL_SITES not in do_sites:
+            missing_ids = [site_id for site_id in do_sites if site_id not in known_ids]
+        else:
+            missing_ids = None
+        if missing_ids is None or missing_ids:
+            all_sites += self.__db_sites(known_ids=known_ids, wanted_ids=missing_ids)
         # 过滤掉没有选中的站点
         if do_sites and self._ALL_SITES not in do_sites:
-            do_sites = [site for site in all_sites if site.get("id") in do_sites]
+            selected_ids = list(do_sites)
+            do_sites = [site for site in all_sites if site.get("id") in selected_ids]
+            found_ids = {site.get("id") for site in do_sites}
+            skipped_ids = [site_id for site_id in selected_ids if site_id not in found_ids]
+            if skipped_ids:
+                logger.warn(f"已选站点 {skipped_ids} 不在站点库与自定义站点中，本轮{type_str}跳过")
         else:
             do_sites = all_sites
 
