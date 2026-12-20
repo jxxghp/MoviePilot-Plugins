@@ -278,6 +278,8 @@ class IYUUAutoSeed(_PluginBase):
 
             # 追加种子校验服务
             self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
+            # 追加死辅种巡检服务：本地文件缺失的自添加辅种定期清理
+            self._scheduler.add_job(self.__clean_dead_cross_seeds, 'interval', hours=6)
             # 启动服务
             self._scheduler.print_jobs()
             self._scheduler.start()
@@ -1797,6 +1799,46 @@ class IYUUAutoSeed(_PluginBase):
         else:
             logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
             self._recheck_torrents[downloader] = []
+
+    def __clean_dead_cross_seeds(self):
+        """
+        周期巡检死辅种：本插件添加的辅种若本地文件已缺失，删除任务（保留文件）。
+        背景：辅种沿用原种保存路径共享文件，原种被其它插件/手动连文件删除后，
+        辅种可能长期停留在 stalledUP（无 peer 读盘故 qB 不报 missingFiles）或 stoppedDL，
+        校验队列只关注 progress/state 不查盘，无法发现此类死种，导致堆积与虚假做种数。
+        安全边界：仅处理带辅种标签、添加超过保护期（6h，覆盖校验窗口与重启自愈）且
+        本地 stat 确认文件缺失的任务；删除保留文件（共享文件可能仍被其它任务使用）。
+        注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
+        运行态 recheck 会触发重新下载。
+        """
+        if not self._enabled or not self._labelsafterseed:
+            return
+        seed_labels = {label.strip() for label in self._labelsafterseed.split(",") if label.strip()}
+        if not seed_labels:
+            return
+        protect_seconds = 6 * 3600
+        now = time.time()
+        for service in self.service_info.values():
+            downloader_obj = service.instance
+            if not downloader_obj:
+                continue
+            torrents, _ = downloader_obj.get_torrents(tags=list(seed_labels))
+            if not torrents:
+                continue
+            dead_ids = []
+            for torrent in torrents:
+                labels = set(self.__get_label(torrent=torrent, dl_type=service.type) or [])
+                if not labels.intersection(seed_labels):
+                    continue
+                added_on = torrent.get("added_on") or 0
+                if now - added_on < protect_seconds:
+                    continue
+                content_path = torrent.get("content_path") or ""
+                if content_path and not os.path.exists(content_path):
+                    dead_ids.append(self.__get_hash(torrent=torrent, dl_type=service.type))
+            if dead_ids:
+                downloader_obj.delete_torrents(delete_file=False, ids=dead_ids)
+                logger.info(f"清理本地文件缺失的死辅种 {len(dead_ids)} 个（保留文件）：{dead_ids}")
 
     def __iyuu_recoverable(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
         """
