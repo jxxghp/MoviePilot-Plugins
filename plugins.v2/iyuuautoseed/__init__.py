@@ -65,6 +65,7 @@ class IYUUAutoSeed(_PluginBase):
     _enabled = False
     _cron = None
     _dead_protect_hours = 6
+    _dead_seed_clean = False
     _skipverify = False
     _onlyonce = False
     _token = None
@@ -211,6 +212,7 @@ class IYUUAutoSeed(_PluginBase):
             self._onlyonce = config.get("onlyonce")
             self._cron = config.get("cron")
             self._dead_protect_hours = float(config.get("dead_seed_protect_hours")) if config.get("dead_seed_protect_hours") else 6
+            self._dead_seed_clean = config.get("dead_seed_clean")
             self._token = config.get("token")
             self._downloaders = config.get("downloaders")
             self._auto_downloader = config.get("auto_downloader")
@@ -280,11 +282,12 @@ class IYUUAutoSeed(_PluginBase):
 
             # 追加种子校验服务
             self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
-            # 追加死辅种巡检服务：本地文件缺失的自添加辅种定期清理；周期复用用户配置的执行周期
-            if self._cron:
-                self._scheduler.add_job(self.__clean_dead_cross_seeds, CronTrigger.from_crontab(self._cron))
-            else:
-                self._scheduler.add_job(self.__clean_dead_cross_seeds, 'interval', hours=6)
+            # 追加死辅种巡检服务：开关启用时注册；周期复用用户配置的执行周期
+            if self._dead_seed_clean:
+                if self._cron:
+                    self._scheduler.add_job(self.__clean_dead_cross_seeds, CronTrigger.from_crontab(self._cron))
+                else:
+                    self._scheduler.add_job(self.__clean_dead_cross_seeds, 'interval', hours=6)
             # 启动服务
             self._scheduler.print_jobs()
             self._scheduler.start()
@@ -483,6 +486,22 @@ class IYUUAutoSeed(_PluginBase):
                                             'model': 'cron',
                                             'label': '执行周期',
                                             'placeholder': '0 0 0 ? *'
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'dead_seed_clean',
+                                            'label': '清理本地文件缺失的死辅种(保留文件)'
                                         }
                                     }
                                 ]
@@ -808,6 +827,7 @@ class IYUUAutoSeed(_PluginBase):
             "reuse_save_path": True,
             "cron": "",
             "dead_seed_protect_hours": 6,
+            "dead_seed_clean": False,
             "token": "",
             "downloaders": [],
             "auto_downloader": "",
@@ -830,6 +850,7 @@ class IYUUAutoSeed(_PluginBase):
             "clearcache": self._clearcache,
             "cron": self._cron,
             "dead_seed_protect_hours": self._dead_protect_hours,
+            "dead_seed_clean": self._dead_seed_clean,
             "token": self._token,
             "downloaders": self._downloaders,
             "auto_downloader": self._auto_downloader,
@@ -1835,7 +1856,7 @@ class IYUUAutoSeed(_PluginBase):
         注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
         运行态 recheck 会触发重新下载。
         """
-        if not self._enabled or not self._labelsafterseed:
+        if not self._enabled or not self._labelsafterseed or not self._dead_seed_clean:
             return
         seed_labels = {label.strip() for label in self._labelsafterseed.split(",") if label.strip()}
         if not seed_labels:
