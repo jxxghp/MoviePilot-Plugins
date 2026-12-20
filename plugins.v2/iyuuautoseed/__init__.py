@@ -1818,7 +1818,10 @@ class IYUUAutoSeed(_PluginBase):
             return
         protect_seconds = 6 * 3600
         now = time.time()
-        for service in self.service_info.values():
+        services = self.service_infos
+        if not services:
+            return
+        for service in services.values():
             downloader_obj = service.instance
             if not downloader_obj:
                 continue
