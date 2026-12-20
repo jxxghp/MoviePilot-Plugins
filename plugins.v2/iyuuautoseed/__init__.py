@@ -1851,7 +1851,7 @@ class IYUUAutoSeed(_PluginBase):
         背景：辅种沿用原种保存路径共享文件，原种被其它插件/手动连文件删除后，
         辅种可能长期停留在 stalledUP（无 peer 读盘故 qB 不报 missingFiles）或 stoppedDL，
         校验队列只关注 progress/state 不查盘，无法发现此类死种，导致堆积与虚假做种数。
-        安全边界：仅处理带辅种标签、添加超过保护期（6h，覆盖校验窗口与重启自愈）且
+        安全边界：仅处理带辅种标签、添加超过保护期（默认6h、可配置，覆盖校验窗口与重启自愈）且
         本地 stat 确认文件缺失的任务；删除保留文件（共享文件可能仍被其它任务使用）。
         注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
         运行态 recheck 会触发重新下载。
