@@ -40,7 +40,7 @@ def exclusive(base):
         _running.release()
 
 
-FIELDS = "Path,Overview,ProviderIds,DateCreated,LockedFields,LockData,ImageTags,SeriesName,PremiereDate"
+FIELDS = "Path,Overview,ProviderIds,DateCreated,LockedFields,LockData,ImageTags,SeriesName,PremiereDate,ProductionYear,OriginalTitle"
 
 
 def atomic(path, data, mode=0o600):
@@ -248,6 +248,10 @@ def exclusive_write(path, data):
         Path(name).unlink(missing_ok=True)
 
 
+class ThumbnailWriteError(OSError):
+    """剧照写入失败，正文可能已提交。"""
+
+
 def commit(base, api, x, f, raw, changes, image, video, server="", before_refresh=None):
     """二次核对锁定和编号，保留原件及写后摘要。"""
     latest = api(Ids=x["Id"], Fields=FIELDS)[0]
@@ -294,13 +298,13 @@ def commit(base, api, x, f, raw, changes, image, video, server="", before_refres
     if image:
         try:
             exclusive_write(thumb, image)
-        except OSError:
+        except OSError as err:
             info["thumb"] = ""
             if edits or raw is None:
                 save(backup / "restore.json", info)
                 if before_refresh:
                     before_refresh()
-            raise
+            raise ThumbnailWriteError from err
     (backup / "pending.json").replace(backup / "restore.json")
     if before_refresh:
         before_refresh()
@@ -418,18 +422,72 @@ def scope_id(server, roots):
 
 def due(base, scope):
     state = read(base / f"queue-{scope}.json")
-    return any(0 < j["due"] <= time.time() for j in state.get("jobs", {}).values())
+    return any(j["due"] <= time.time() for j in state.get("jobs", {}).values())
 
 
-def retry(job, now):
+def retry(job, now, reason="暂无匹配资料", missing=(), item=None):
+    """短期按首次缺项计时，后续按周复查。"""
     first = job.get("first", now)
-    count = job.get("count", 0)
-    delay = (6, 24, 72)
-    return {
-        "first": first,
-        "count": count + 1,
-        "due": first + delay[count] * 3600 if count < len(delay) else 0,
-    }
+    n = job.get("count", 0)
+    item = item or {}
+    show = str(item.get("SeriesId") or item.get("Id") or job.get("group", ""))
+    recent = False
+    aired = meta.date(item.get("PremiereDate")) or meta.date(item.get("DateCreated"))
+    if aired:
+        recent = (
+            abs(
+                (
+                    dt.datetime.fromtimestamp(now, dt.UTC).date()
+                    - dt.date.fromisoformat(aired)
+                ).days
+            )
+            <= 14
+        )
+    if reason in (
+        "剧照写入失败",
+        "网络异常",
+        "来源限流",
+        "来源冷却",
+        "来源响应异常",
+        "刷新失败",
+    ):
+        due = now + min(21600, 900 * 2 ** min(n, 5))
+    elif reason in ("编号或文件异常", "分集编号不符", "暂不可访问") or (
+        reason == "暂无独立标题" and n >= 2 and not recent
+    ):
+        due = now + 604800
+    elif n < 3:
+        due = max(now + 3600, first + (6, 24, 72)[n] * 3600)
+    elif recent and now - first < 14 * 86400:
+        due = now + 86400
+    else:
+        due = now + 604800
+    return dict(  # noqa: C408
+        first=first,
+        count=n + 1,
+        due=due,
+        reason=reason,
+        missing=sorted(missing) or job.get("missing", []),
+        group=show,
+        name=item.get("SeriesName") or item.get("Name") or job.get("name", ""),
+        aired=aired or job.get("aired", ""),
+    )
+
+
+def history(base, stats):
+    """累计正式提交的条目次数，试跑、刷新和恢复不算补全。"""
+    path = base / "totals.json"
+    data = read(path)
+    day = stats["day"]
+    days = data.setdefault("days", {})
+    days[day] = days.get(day, 0) + stats["matched"]
+    data["total"] = data.get("total", 0) + stats["matched"]
+    data["days"] = {k: days[k] for k in sorted(days)[-31:]}
+    for name, values in stats.get("sources", {}).items():
+        dest = data.setdefault("sources", {}).setdefault(name, {})
+        for k, v in values.items():
+            dest[k] = dest.get(k, 0) + v
+    save(path, data)
 
 
 def run(base, config, available, roots, server, stop):
@@ -437,6 +495,10 @@ def run(base, config, available, roots, server, stop):
     base.mkdir(parents=True, exist_ok=True)
     with exclusive(base):
         stats = {
+            "day": dt.datetime.now(ZoneInfo(str(config.get("zone") or "Asia/Shanghai")))
+            .date()
+            .isoformat(),
+            "kind": config.get("kind", "manual"),
             "phase": "检查中",
             "scanned": 0,
             "matched": 0,
@@ -460,6 +522,8 @@ def run(base, config, available, roots, server, stop):
             stats["eta"] = None
             report(base, stats)
             record(base, summary(stats))
+            if not config["dry"] and config.get("kind") != "restore":
+                history(base, stats)
 
 
 def scan(base, cfg, available, roots, server, stop, stats):
@@ -475,6 +539,10 @@ def scan(base, cfg, available, roots, server, stop, stats):
     queue_file = base / f"queue-{scope}.json"
     state = read(queue_file)
     jobs = state.setdefault("jobs", {})
+    stats["pending"] = len(jobs)
+    ignored = state.setdefault("ignored", {})
+    catalog = meta.Catalog(base / "catalog", kind in ("retry", "manual"))
+    stats["sources"] = catalog.counts
     start = time.time()
     changed = {}
     instance = digest(str(server.get("host", "")).encode())[:24]
@@ -484,8 +552,8 @@ def scan(base, cfg, available, roots, server, stop, stats):
         raise ValueError("未找到对应 Emby 库，请检查挂载路径")
 
     def persist():
-        stats["pending"] = len(jobs)
         if not dry:
+            stats["pending"] = len(jobs)
             save(queue_file, state)
 
     def mark(x):
@@ -511,7 +579,15 @@ def scan(base, cfg, available, roots, server, stop, stats):
     visited = set()
     shows = {}
     seasons = OrderedDict()
-    wanted = {k for k, j in jobs.items() if kind == "retry" or 0 < j["due"] <= start}
+    group = cfg.get("_group")
+    wanted = {
+        k
+        for k, j in jobs.items()
+        if (not group or j.get("group") == group)
+        and (kind == "retry" or j["due"] <= start)
+    }
+    paths = {Path(v) for v in cfg.get("_paths", [])} if kind == "transfer" else set()
+    remaining = paths.copy()
     restricted = kind in ("retry", "due")
     if restricted and not wanted:
         persist()
@@ -520,7 +596,9 @@ def scan(base, cfg, available, roots, server, stop, stats):
     today = dt.datetime.now(zone).date()
     days = int(cfg.get("days") or 0)
     cutoff = today - dt.timedelta(days=min(days, 365000)) if days else None
-    if kind == "transfer":
+    if kind == "transfer" and paths:
+        cutoff = None
+    if kind == "transfer" and not paths:
         cutoff = today - dt.timedelta(days=2)
     elif kind == "scheduled" and cfg.get("incremental", True) and state.get("last"):
         cursor = dt.datetime.fromtimestamp(state["last"], zone).date() - dt.timedelta(
@@ -531,6 +609,8 @@ def scan(base, cfg, available, roots, server, stop, stats):
     for lib, remote, local, root in mapped:
         if stop():
             return {}
+        if paths and not any(v.is_relative_to(root) for v in remaining):
+            continue
         query = {
             "ParentId": lib["ItemId"],
             "Recursive": "true",
@@ -561,6 +641,18 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     continue
                 if x.get("Type") != query["IncludeItemTypes"]:
                     continue
+                group_id = str(x.get("SeriesId") or ident)
+                if group_id in ignored and not jobs.get(ident, {}).get("refresh"):
+                    continue
+                if paths:
+                    if not remaining:
+                        break
+                    raw_path = Path(x.get("Path") or "")
+                    if (
+                        not raw_path.is_relative_to(remote)
+                        or local / raw_path.relative_to(remote) not in remaining
+                    ):
+                        continue
                 created = meta.date(x.get("DateCreated"))
                 if cutoff and not restricted:
                     if not created:
@@ -580,6 +672,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 video = translate(x.get("Path", ""), remote, local, root)
                 if not video:
                     continue
+                remaining.discard(video)
                 visited.add(ident)
                 stats["scanned"] += 1
                 if stats["scanned"] % 100 == 0:
@@ -593,7 +686,9 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     info = None
                 if not info:
                     if ident in jobs:
-                        jobs[ident].update(retry(jobs[ident], start))
+                        jobs[ident].update(
+                            retry(jobs[ident], start, "编号或文件异常", item=x)
+                        )
                     stats["skipped"] += 1
                     log(f"#{ident} 跳过：文件、锁定或编号检查未通过")
                     continue
@@ -607,19 +702,31 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 candidates.append(
                     (x, video, (f, digest(raw) if raw is not None else None, missing))
                 )
+    if paths:
+        cfg["_unseen"] = [
+            str(v) for v in remaining if any(v.is_relative_to(r) for r in roots)
+        ]
     if restricted:
         for ident in wanted - visited:
-            jobs[ident].update(retry(jobs[ident], start))
+            jobs[ident].update(retry(jobs[ident], start, "暂不可访问"))
             log(f"#{ident} 暂不可访问，延后重试")
     stats.update(total=len(candidates), phase="补全中")
     report(base, stats)
-    began = time.monotonic()
+    began = last_report = time.monotonic()
     key = cfg.get("_key", "")
     for i, (x, video, info) in enumerate(candidates):
-        if stop() or limit and len(changed) >= limit:
+        if stop():
+            break
+        if limit and len(changed) >= limit:
+            if kind == "transfer":
+                cfg["_deferred"] = [str(v) for _, v, _ in candidates[i:]]
             break
         ident = x["Id"]
         job = jobs.get(ident, {})
+        reason = "暂无匹配资料"
+        labels = {}
+        missing = set()
+        errors = len(catalog.events)
         name = x.get("SeriesName") or x.get("Name") or video.stem
         tag = f"{name} #{ident}"
         if x["Type"] == "Episode":
@@ -634,12 +741,20 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     raise ValueError("身份变化")
                 if not dry:
                     refresh(api, ident)
-                    if job.get("remaining"):
-                        jobs[ident] = retry({}, start)
-                    else:
-                        jobs.pop(ident, None)
+                    jobs.pop(ident, None)
                 log(tag + (" 试跑：待刷新" if dry else " 已补发刷新"))
-                continue
+                if dry or not job.get("remaining"):
+                    continue
+                # 正文已提交，补发刷新后重新核对文件，只补仍缺的字段。
+                job = {}
+                info = inspect(x, video, cfg.get("create", False))
+                if not info:
+                    raise ValueError("文件变化")
+                f, raw, missing = info
+                missing.intersection_update(fields)
+                if not missing:
+                    continue
+                info = (f, digest(raw) if raw is not None else None, missing)
             f, expected, missing = info
             if f.is_symlink() or f.resolve() != f:
                 raise ValueError("路径变化")
@@ -647,7 +762,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
             if expected is not None and digest(raw) != expected:
                 raise ValueError("文件变化")
             if x["Type"] == "Movie":
-                values, labels = meta.movie(x, missing, key)
+                values, labels = meta.movie(x, missing, key, catalog)
             else:
                 sid = x.get("SeriesId", "")
                 season = x["ParentIndexNumber"]
@@ -670,15 +785,25 @@ def scan(base, cfg, available, roots, server, stop, stats):
                         seasons[sid, season] = meta.Season(
                             shows[sid], season, key, int(cfg.get("workers", 2))
                         )
+                        seasons[sid, season].catalog = catalog
                         if len(seasons) > 32:
                             seasons.popitem(last=False)
                     values, labels = seasons[sid, season].resolve(x, missing)
+                    reason = seasons[sid, season].reason or reason
+            if len(catalog.events) > errors and reason != "分集编号不符":
+                reason = catalog.events[-1]
             if stop():
                 break
             if not values:
-                jobs[ident] = retry(job, start)
+                jobs[ident] = retry(job, start, reason, missing - set(labels), x)
                 stats["skipped"] += 1
-                log(tag + " 暂无匹配资料")
+                log(
+                    tag
+                    + " "
+                    + reason
+                    + " · "
+                    + "/".join(meta.LABELS[k] for k in sorted(missing))
+                )
                 continue
             image = values.pop("image", None)
             if not dry:
@@ -695,7 +820,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     partial(mark, x),
                 )
             if missing - set(labels):
-                jobs[ident] = retry(job, start)
+                jobs[ident] = retry(job, start, reason, missing - set(labels), x)
             else:
                 jobs.pop(ident, None)
             changed[ident] = values
@@ -714,13 +839,35 @@ def scan(base, cfg, available, roots, server, stop, stats):
             log(tag + (" 试跑 " if dry else " 已提交 ") + "；".join(changes))
         except Exception as exc:  # noqa: BLE001 - 单条来源异常不应打断整库
             stats["failed"] += 1
+            image_error = isinstance(exc, ThumbnailWriteError)
+            if image_error:
+                labels.pop("image", None)
+                log(tag + " 剧照写入失败")
             if jobs.get(ident, {}).get("refresh"):
-                jobs[ident].update(retry(job, start))
+                jobs[ident].update(
+                    retry(
+                        job,
+                        start,
+                        "剧照写入失败" if image_error else "刷新失败",
+                        missing - set(labels),
+                        x,
+                    )
+                )
                 if info and missing - set(labels):
                     jobs[ident]["remaining"] = True
                 log(tag + " 已写入，刷新待重试 " + type(exc).__name__)
             else:
-                jobs[ident] = retry(job, start)
+                jobs[ident] = retry(
+                    job,
+                    start,
+                    "剧照写入失败"
+                    if image_error
+                    else "编号或文件异常"
+                    if isinstance(exc, (ValueError, OSError))
+                    else "处理失败",
+                    missing,
+                    x,
+                )
                 log(tag + " 处理失败 " + type(exc).__name__)
         finally:
             stats["done"] = i + 1
@@ -734,7 +881,13 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 or jobs.get(ident, {}).get("refresh")
             ):
                 persist()
-            report(base, stats)
+            if (
+                i % 20 == 0
+                or time.monotonic() - last_report >= 2
+                or i + 1 == len(candidates)
+            ):
+                report(base, stats)
+                last_report = time.monotonic()
     else:
         if kind in ("scheduled", "full") and not stop() and not target:
             state["last"] = start

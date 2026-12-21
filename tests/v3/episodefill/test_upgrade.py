@@ -5,6 +5,7 @@ from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 
 import pytest
+import requests
 from app.plugins.episodefill import EpisodeFill, engine, library, metadata, sources
 
 
@@ -142,7 +143,7 @@ def test_retry_schedule():
         job = engine.retry(job, now)
         assert job["due"] == 1000 + hours * 3600
         now = job["due"]
-    assert engine.retry(job, now)["due"] == 0
+    assert engine.retry(job, now)["due"] == now + 7 * 86400
 
 
 def test_fallback(demo, monkeypatch):
@@ -189,10 +190,10 @@ def test_api_scope(demo, monkeypatch):
     request = Mock()
     request.return_value.__enter__ = Mock(return_value=response)
     request.return_value.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(metadata.requests, "get", request)
+    monkeypatch.setattr(requests, "request", request)
     season = metadata.Season({"ProviderIds": {"Tmdb": "42"}}, 1, "fake")
     assert season.resolve(x, {"title"})[0] == {"title": "第一天"}
-    assert request.call_args.args[0] == "https://api.themoviedb.org/3/tv/42/season/1"
+    assert request.call_args.args[1] == "https://api.themoviedb.org/3/tv/42/season/1"
     assert request.call_args.kwargs["allow_redirects"] is False
     x["ProviderIds"] = {"Tmdb": "21"}
     assert season.resolve(x, {"date"})[0] == {}
@@ -200,7 +201,7 @@ def test_api_scope(demo, monkeypatch):
 
 def test_pages(monkeypatch):
     session = Mock()
-    monkeypatch.setattr(library.requests, "Session", lambda: session)
+    monkeypatch.setattr(library, "RequestUtils", lambda **kw: session)
     session.request.return_value.status_code = 200
     session.request.return_value.json.side_effect = [
         {"Items": [{"Id": str(i)}], "TotalRecordCount": 3} for i in range(3)
@@ -294,7 +295,7 @@ def test_no_following_redirect(monkeypatch):
     fake = Mock()
     fake.return_value.__enter__ = Mock(return_value=Mock(status_code=302))
     fake.return_value.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(metadata.requests, "get", fake)
+    monkeypatch.setattr(requests, "request", fake)
     assert not metadata.official({"ProviderIds": {"Tmdb": "1"}}, None, "fake")
     fake.assert_called_once()
     assert not fake.call_args.kwargs["allow_redirects"]
@@ -318,3 +319,365 @@ def test_stop_and_no_creation(demo, tmp_path):
     assert not side.exists()
     assert not (tmp_path / "backup").exists()
     assert not list(tmp_path.glob("queue*.json"))
+
+
+def plugin(tmp_path, monkeypatch, cfg=None):
+    obj = object.__new__(EpisodeFill)
+    root = tmp_path / "shows"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        obj, "options", lambda: ({str(root): "剧集"}, {"home": {"host": "test"}})
+    )
+    monkeypatch.setattr(obj, "get_data_path", lambda: tmp_path)
+    monkeypatch.setattr(obj, "update_config", Mock())
+    obj.init_plugin({"libraries": [str(root)], "enabled": True, **(cfg or {})})
+    return obj
+
+
+def test_scheduler_contract(tmp_path, monkeypatch):
+    p = plugin(tmp_path, monkeypatch, {"fullcron": "0 5 * * sun"})
+    run = Mock(return_value={})
+    monkeypatch.setattr(engine, "run", run)
+    for s in p.get_service():
+        if s["id"] == "EpisodeFillQueue":
+            continue
+        s["func"](**s.get("func_kwargs", {}))
+        assert run.call_args.args[1]["kind"] == s["id"].removeprefix("EpisodeFill")
+        assert "kind" not in s.get("kwargs", {})
+    assert run.call_count == 2
+
+
+@pytest.mark.parametrize("preset,days,auto", [("recent", 14, True), ("all", 0, False)])
+def test_presets(tmp_path, monkeypatch, preset, days, auto):
+    p = plugin(tmp_path, monkeypatch, {"preset": preset})
+    assert (
+        p.cfg["days"] == days and p.cfg["incremental"] == auto and p.cfg["auto"] == auto
+    )
+    assert p.cfg["preset"] == "custom" and p.cfg["dry"]
+    form, defaults = p.get_form()
+    assert (
+        defaults["libraries"] == [str(tmp_path / "shows")]
+        and defaults["server"] == "home"
+    )
+    assert "高级设置" in str(form)
+
+
+def test_transfer_batch(tmp_path, monkeypatch):
+    p = plugin(tmp_path, monkeypatch, {"auto": True})
+    paths = [str(tmp_path / "shows" / f"{n}.mkv") for n in [1, 2, 1]]
+    for path in paths:
+        p.on_transfer(
+            Mock(
+                event_data={
+                    "transferinfo": {"target_item": {"path": path, "type": "file"}}
+                }
+            )
+        )
+    p.arrival = 1
+    call = Mock(return_value=True)
+    monkeypatch.setattr(p, "execute", call)
+    p.tick()
+    assert set(call.call_args.kwargs["cfg"]["_paths"]) == set(paths)
+    assert not p.transfers
+
+
+def test_targeted_transfer(demo):
+    run, side, _, _ = demo
+    assert not run(kind="transfer", _paths=[str(side.with_name("other.mkv"))])
+    assert run(kind="transfer", _paths=[str(side.with_suffix(".mkv"))])
+
+
+def test_season_traditional(demo, monkeypatch):
+    _, _, item, _ = demo
+    item.update(Name="第1集", Overview="")
+
+    def api(show, num, key, language):
+        return {
+            1: (
+                "第1集",
+                "這是具備足夠長度的一段中文簡介，描述真實的劇情發展。",
+                "",
+                "",
+                "20",
+            )
+            if language == "zh-TW"
+            else ("初见", "", "", "", "20")
+        }
+
+    monkeypatch.setattr(metadata, "official", api)
+    s = metadata.Season({"ProviderIds": {"Tmdb": "1"}}, 1, "key")
+    data, labels = s.resolve(item, {"title", "plot"})
+    assert data["title"] == "初见" and "剧情发展" in data["plot"]
+    assert labels == {"title": "TMDB API", "plot": "TMDB 繁中"}
+
+
+def test_alias_simplification():
+    assert "电视剧" in sources.aliases({"Name": "電視劇", "OriginalTitle": "Drama"})
+
+
+def test_catalog(tmp_path, monkeypatch):
+    from app.plugins.episodefill import catalog
+
+    clock = Mock(return_value=123456)
+    monkeypatch.setattr(catalog.time, "time", clock)
+    fetch = Mock(return_value={1: ["a", "b", ""]})
+    c = catalog.Catalog(tmp_path)
+    c.get("a", "1", fetch)
+    other = catalog.Catalog(tmp_path)
+    assert other.get("a", "1", fetch) == fetch.return_value
+    assert fetch.call_count == 1
+    clock.return_value += 15000
+    other.get("a", "1", fetch)
+    assert fetch.call_count == 2
+    bad = Mock(side_effect=TimeoutError)
+    for _ in range(4):
+        c.get("b", "1", bad)
+    assert bad.call_count == 3 and c.counts["b"]["paused"] == 1
+    clock.return_value += 901
+    assert c.get("b", "1", fetch) == fetch.return_value
+
+
+def test_queue_retry_tiers():
+    now = dt.datetime.now(dt.UTC).timestamp()
+    j = {"count": 3, "first": now - 4 * 86400}
+    new = {"PremiereDate": dt.datetime.now(dt.UTC).date().isoformat()}
+    assert engine.retry(j, now, item=new)["due"] == now + 86400
+    assert engine.retry(j, now, "分集编号不符", item=new)["due"] == now + 604800
+    assert engine.retry({}, now, "网络异常")["due"] == now + 900
+
+
+def test_group_actions(tmp_path, monkeypatch):
+    p = plugin(tmp_path, monkeypatch)
+    q = p.context()[-1]
+    engine.save(
+        q,
+        {
+            "jobs": {
+                "2": {"group": "3", "name": "甲", "due": 1},
+                "4": {"group": "5", "name": "乙", "due": 1, "refresh": True},
+            }
+        },
+    )
+    assert "甲" in str(p.get_page())
+    assert not p.api_group("5", "ignore").success
+    assert p.api_group("3", "ignore").success
+    assert list(engine.read(q)["jobs"]) == ["4"]
+    assert p.api_group("3", "resume").success and not engine.read(q)["ignored"]
+
+
+def test_one_group_and_dry_stats(demo, tmp_path):
+    run, _, item, _ = demo
+    run(dry=True)
+    assert not (tmp_path / "totals.json").exists()
+    q = tmp_path / ("queue-" + engine.scope_id({}, [tmp_path / "shows"]) + ".json")
+    engine.save(q, {"jobs": {item["Id"]: {"group": "3", "due": 0}}})
+    assert engine.due(tmp_path, engine.scope_id({}, [tmp_path / "shows"]))
+    assert not run(kind="retry", _group="4")
+    assert run(kind="retry", _group="3")
+    assert engine.read(tmp_path / "totals.json")["total"] == 1
+
+
+def test_approval_and_connectivity(tmp_path, monkeypatch):
+    p = plugin(tmp_path, monkeypatch)
+    assert not p.api_prepare("123").success
+    assert not p.api_restore("123").success
+    monkeypatch.setattr(
+        engine,
+        "client",
+        lambda _: lambda path: [{"CollectionType": "tvshows", "Locations": ["/shows"]}],
+    )
+    monkeypatch.setattr(metadata, "check_api", lambda _: True)
+    assert p.api_check().success
+
+
+def test_external_proxy(monkeypatch):
+    proxy = {"https": "http://localhost:12345"}
+    monkeypatch.setattr(sources, "settings", Mock(PROXY=proxy))
+    fake = Mock()
+    resp = Mock(status_code=200)
+    resp.iter_content.return_value = [b"<html></html>"]
+    resp.json.return_value = {"images": {"abc": 1}}
+    resp.raw.read.return_value = b"\xff\xd8" + b"x" * 3200 + b"\xff\xd9"
+    fake.return_value.__enter__ = Mock(return_value=resp)
+    fake.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(requests, "request", fake)
+    assert metadata.check_api("fake")
+    metadata.official({"ProviderIds": {"Tmdb": "123"}}, 1, "fake")
+    sources.page("https://www.tvzn.com/")
+    sources.picture("https://image.tmdb.org/t/p/w780/aa.jpg")
+    assert fake.call_count == 4
+    assert all(
+        c.kwargs["proxies"] == proxy and not c.kwargs["allow_redirects"]
+        for c in fake.call_args_list
+    )
+    assert all(not c.kwargs["params"] for c in fake.call_args_list[2:])
+    with pytest.raises(ValueError):
+        sources.external_get(
+            "https://example.invalid", params={"api_key": "fake"}, timeout=1
+        )
+    sources.settings.PROXY = None
+    sources.page("https://www.tvzn.com/")
+    assert fake.call_args.kwargs["proxies"] is None
+
+
+def test_proxy_failure_never_retries_direct(monkeypatch):
+    get = Mock(side_effect=requests.exceptions.ProxyError)
+    monkeypatch.setattr(requests, "request", get)
+    monkeypatch.setattr(
+        sources, "settings", Mock(PROXY={"https": "http://localhost:12345"})
+    )
+    with pytest.raises(requests.exceptions.ProxyError):
+        sources.page("https://www.tvzn.com/")
+    assert (
+        get.call_count == 1
+        and get.call_args.kwargs["proxies"] == sources.settings.PROXY
+    )
+
+
+def test_emby_uses_mp_default(monkeypatch):
+    factory = Mock()
+    monkeypatch.setattr(library, "RequestUtils", factory)
+    client = library.client({"host": "https://example.invalid", "apikey": "fake"})
+    r = factory.return_value.request
+    r.return_value.status_code = 200
+    r.return_value.json.return_value = []
+    client("Library/VirtualFolders")
+    client("Items/1/Refresh", "POST")
+    factory.assert_called_once_with(verify=True)
+    for call in r.call_args_list:
+        assert "proxies" not in call.kwargs and not call.kwargs["allow_redirects"]
+        assert call.kwargs["headers"]["X-Emby-Token"] == "fake"
+    assert len(r.call_args_list) == 2
+
+
+def test_id_conflict_stops_fallback(demo, monkeypatch):
+    run, side, item, api = demo
+    item["Name"] = "第1集"
+    before = side.read_bytes()
+    call = api.side_effect
+
+    def series(*args, **kw):
+        if kw.get("IncludeItemTypes") == "Series":
+            return [{"Id": "3", "Name": "示例", "ProviderIds": {"Tmdb": "42"}}]
+        return call(*args, **kw)
+
+    api.side_effect = series
+    monkeypatch.setattr(
+        metadata, "official", lambda *_: {1: ("错位标题", "", "", "", "999")}
+    )
+    fallback = Mock(return_value={1: ("无编号标题", "", "")})
+    for name in ("iqiyi", "tmdb", "Guide"):
+        monkeypatch.setattr(sources, name, fallback)
+    assert not run(fields=["title", "plot"], _key="fake")
+    fallback.assert_not_called()
+    assert side.read_bytes() == before
+    assert (
+        engine.read(next(side.parents[1].glob("queue-*.json")))["jobs"]["2"]["reason"]
+        == "分集编号不符"
+    )
+
+
+@pytest.mark.parametrize("lang", ["zh-TW", "zh-HK"])
+def test_plot_normalized_before_count(demo, monkeypatch, lang):
+    _, _, item, _ = demo
+    item["Overview"] = ""
+    plot = "這是所有集數重複使用的一段整季介紹，沒有單集劇情。"
+
+    def official(*args):
+        return (
+            {1: ("", plot, "", "", "20"), 2: ("", plot, "", "", "21")}
+            if args[-1] == lang
+            else {}
+        )
+
+    monkeypatch.setattr(metadata, "official", official)
+    for name in ("iqiyi", "tmdb", "Guide"):
+        monkeypatch.setattr(sources, name, lambda *_: {})
+    season = metadata.Season({"Name": "示例", "ProviderIds": {"Tmdb": "42"}}, 1, "fake")
+    assert season.resolve(item, {"plot"}) == ({}, {})
+
+
+def test_image_retry_after_partial_write(demo, tmp_path, monkeypatch):
+    run, side, item, api = demo
+    item["ImageTags"] = {}
+    call = api.side_effect
+
+    def series(*args, **kw):
+        if kw.get("IncludeItemTypes") == "Series":
+            return [{"Id": "3", "Name": "示例", "ProviderIds": {"Tmdb": "42"}}]
+        return call(*args, **kw)
+
+    api.side_effect = series
+
+    def resolve(self, x, missing):
+        values = {"title": "初见", "image": b"pic"}
+        return {k: values[k] for k in missing}, dict.fromkeys(missing, "测试")
+
+    monkeypatch.setattr(metadata.Season, "resolve", resolve)
+    with monkeypatch.context() as mp:
+        mp.setattr(engine, "exclusive_write", Mock(side_effect=OSError("disk")))
+        assert not run(fields=["title", "image"])
+    q = next(tmp_path.glob("queue-*.json"))
+    job = engine.read(q)["jobs"]["2"]
+    assert job["remaining"] and job["missing"] == ["image"]
+    assert job["reason"] == "剧照写入失败"
+    after = side.stat().st_mtime_ns
+    run(kind="retry", fields=["title", "image"])
+    assert side.with_name("E01-thumb.jpg").read_bytes() == b"pic"
+    assert after == side.stat().st_mtime_ns
+    assert not engine.read(q)["jobs"]
+
+
+def test_dry_queue_count(demo, tmp_path):
+    run, side, _, _ = demo
+    q = tmp_path / ("queue-" + engine.scope_id({}, [side.parent]) + ".json")
+    engine.save(q, {"jobs": {"2": {"due": 0, "group": "3"}}})
+    before = q.read_bytes()
+    assert run(kind="retry", dry=True, fields=["title"])
+    assert engine.read(tmp_path / "progress.json")["pending"] == 1
+    assert q.read_bytes() == before
+
+
+def test_transfer_limit_requeues(demo, tmp_path, monkeypatch):
+    _, side, item, api = demo
+    p = plugin(
+        tmp_path,
+        monkeypatch,
+        {"limit": 1, "fields": ["title"], "dry": False, "retry": False},
+    )
+    rows = []
+    for n in range(1, 7):
+        video = side.with_name(f"E{n:02}.mkv")
+        video.touch()
+        video.with_suffix(".nfo").write_bytes(side.read_bytes())
+        rows.append({**item, "Id": str(n), "Path": "/shows/" + video.name})
+        p.transfers[str(video)] = 0
+    call = api.side_effect
+
+    def batch(*args, **kw):
+        if kw.get("stream"):
+            return rows
+        if "Ids" in kw:
+            return [rows[int(kw["Ids"]) - 1]]
+        return call(*args, **kw)
+
+    api.side_effect = batch
+    for n in range(1, 7):
+        p.arrival = 1
+        p.tick()
+        assert len(p.transfers) == 6 - n
+        assert ET.parse(side.with_name(f"E{n:02}.nfo")).findtext("title") == "初见"
+
+
+def test_image_failure_has_separate_stats(demo, monkeypatch):
+    _, _, item, _ = demo
+    season = metadata.Season({"Name": "示例", "ProviderIds": {"Tmdb": "42"}}, 1, "fake")
+    monkeypatch.setattr(metadata, "official", lambda *_: {1: ("", "", "url", "", "20")})
+    for name in ("iqiyi", "tmdb", "Guide"):
+        monkeypatch.setattr(sources, name, lambda *_: {})
+    monkeypatch.setattr(
+        sources, "picture", Mock(side_effect=requests.Timeout("private"))
+    )
+    assert season.resolve(item, {"image"}) == ({}, {})
+    assert season.reason == "网络异常"
+    assert season.catalog.counts["TMDB API剧照"]["errors"] == 1

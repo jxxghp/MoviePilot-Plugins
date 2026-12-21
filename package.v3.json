@@ -3,12 +3,13 @@
     "name": "智能元数据补全",
     "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
     "labels": "媒体库,刮削,Emby",
-    "version": "1.3.0",
+    "version": "1.4.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png",
     "author": "formqi",
     "level": 1,
     "system_version": ">=3.3.5,<4",
     "history": {
+      "v1.4.0": "修复定时增量检查，新增繁中资料回退、分组重试、配置检测和七天统计。",
       "v1.3.0": "支持整理后延迟补刮、增量分页、按字段补全、失败重试、进度与备份恢复，优先使用 Emby 和 TMDB API。",
       "v1.2.0": "按媒体库或子目录补齐已有 NFO 缺失字段，支持手动试跑、定时检查、备份和单项刷新。"
     },

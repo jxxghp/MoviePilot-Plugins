@@ -1,7 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import requests
+from app.sdk.network import RequestUtils
 
 
 def directories(config):
@@ -70,8 +70,8 @@ def client(config):
         raise ValueError("Emby 地址无效")
     if not host.endswith("/emby"):
         host += "/emby"
-    session = requests.Session()
-    session.trust_env = False
+    # 与 MP 的 Emby 模块一致，交给宿主默认网络策略处理。
+    session = RequestUtils(verify=True)
 
     def request(path="Items", method="GET", **params):
         """执行 Emby 单项刷新或读取结构化数据。"""
@@ -81,8 +81,11 @@ def client(config):
             params=params,
             headers={"X-Emby-Token": config["apikey"]},
             timeout=35,
+            raise_exception=True,
             allow_redirects=False,
         )
+        if r is None:
+            raise ValueError("MP 网络策略未放行 Emby")
         if not 200 <= r.status_code < 300:
             raise ValueError("Emby " + str(r.status_code))
         if method == "GET":

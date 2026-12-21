@@ -5,8 +5,31 @@ import re
 import time
 from urllib.parse import quote
 
-import requests
+from app.sdk.config import settings
+from app.sdk.network import RequestUtils
+from app.sdk.utilities import convert
 from bs4 import BeautifulSoup
+
+
+def external_get(url, *, timeout, stream=False, params=None):
+    """每次读取宿主代理；不跟随跳转，不在代理失败后改为直连。"""
+    if (
+        params
+        and "api_key" in params
+        and not url.startswith("https://api.themoviedb.org/3/")
+    ):
+        raise ValueError("不允许向该来源传递密钥")
+    response = RequestUtils(proxies=settings.PROXY, verify=True).get_res(
+        url,
+        params=params,
+        raise_exception=True,
+        timeout=timeout,
+        stream=stream,
+        allow_redirects=False,
+    )
+    if response is None:
+        raise ValueError("MP 网络策略未放行")
+    return response
 
 
 def generic(text):
@@ -35,9 +58,7 @@ def page(url):
 
     def fetch(address):
         """限制单次响应大小，防止意外加载过大页面。"""
-        with requests.get(
-            address, timeout=(4, 10), allow_redirects=False, stream=True
-        ) as response:
+        with external_get(address, timeout=(4, 10), stream=True) as response:
             data = bytearray()
             for chunk in response.iter_content(65536):
                 data.extend(chunk)
@@ -70,13 +91,30 @@ def page(url):
     return BeautifulSoup(data, "html.parser")
 
 
+def aliases(series):
+    """只使用媒体库已经关联的名称，保留季号及版本差异。"""
+    result = []
+    for name in (
+        series.get("Name"),
+        series.get("OriginalTitle"),
+        *(series.get("AlternateTitles") or []),
+    ):
+        if isinstance(name, str) and name.strip():
+            for v in [name.strip(), convert(name.strip(), "zh-hans")]:
+                if v not in result:
+                    result.append(v)
+    return result[:5]
+
+
 def tmdb(series, season):
     """核对剧名和季号后解析各集资料。"""
     sid = series["ProviderIds"]["Tmdb"]
     if not str(sid).isdigit():
         return {}
     soup = page(f"https://www.themoviedb.org/tv/{sid}/season/{season}?language=zh-CN")
-    if not soup.title or not soup.title.text.startswith(series["Name"] + ":"):
+    if not soup.title or not any(
+        soup.title.text.startswith(name + ":") for name in aliases(series)
+    ):
         return {}
     data = {}
     for row in soup.select("div.episode"):
@@ -107,8 +145,15 @@ def iqiyi(series, season):
     if not re.fullmatch(r"https?://www\.iqiyi\.com/a_\w+\.html", url):
         return {}
     soup = page(url.replace("http:", "https:"))
-    name = series["Name"]
-    if not soup.title or not soup.title.text.startswith(name + "-"):
+    name = next(
+        (
+            n
+            for n in aliases(series)
+            if soup.title and soup.title.text.startswith(n + "-")
+        ),
+        None,
+    )
+    if not name:
         return {}
     data = {}
     html = str(soup)
@@ -133,13 +178,17 @@ class Guide:
     def __init__(self, series, season):
         """核验剧集身份后缓存目录链接。"""
         self.links = {}
-        self.name = name = series["Name"]
-        if season != 1 or not re.fullmatch("[一-鿿]{2,20}", name):
+        names = [v for v in aliases(series) if re.fullmatch("[一-鿿]{2,20}", v)]
+        if season != 1 or not names:
             return
         sid = series["ProviderIds"].get("Tmdb")
         if not sid:
             return
-        s = page(self.base + "/search.aspx?keyword=" + quote(name))
+        for name in names[:2]:
+            s = page(self.base + "/search.aspx?keyword=" + quote(name))
+            if any(a.get_text(strip=True) == name for a in s.select("a[href]")):
+                break
+        self.name = name
         roots = {
             a["href"]
             for a in s.select("a[href]")
@@ -152,7 +201,9 @@ class Guide:
         text = s.get_text(strip=True)
         if not s.title or not s.title.text.startswith(name + "剧情介绍"):
             return
-        year = re.search(r"\((\d{4})\)", series.get("Path", ""))
+        year = re.search(r"\((\d{4})\)", series.get("Path", "")) or re.fullmatch(
+            r"(\d{4})", str(series.get("ProductionYear", ""))
+        )
         cast = {
             a["Name"]
             for a in series.get("People", [])
@@ -229,9 +280,9 @@ def picture(url):
         url,
     ):
         return None
-    with requests.get(url, stream=True, timeout=8, allow_redirects=False) as r:
+    with external_get(url, stream=True, timeout=8) as r:
         if r.status_code != 200:
-            return None
+            raise ValueError("HTTP " + str(r.status_code))
         data = r.raw.read(5_000_001)
         if (
             3000 < len(data) <= 5_000_000
@@ -239,3 +290,4 @@ def picture(url):
             and data.endswith(b"\xff\xd9")
         ):
             return data
+        raise ValueError("剧照格式或大小异常")

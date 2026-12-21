@@ -1,7 +1,7 @@
 import time
 from collections import deque
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import ClassVar
 
 from app.schemas import Response
@@ -12,7 +12,7 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from apscheduler.triggers.cron import CronTrigger
 
-from . import engine
+from . import dashboard, engine
 from .library import directories, scopes
 from .metadata import LABELS
 
@@ -23,13 +23,14 @@ class EpisodeFill(_PluginBase):
     plugin_name = "智能元数据补全"
     plugin_desc = "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "formqi"
     author_url = "https://github.com/formqi/moviepilot-plugins"
     plugin_config_prefix = "episodefill_"
     plugin_order = 10
     user_level = 1
     defaults: ClassVar[dict] = {
+        "preset": "custom",
         "enabled": False,
         "dry": True,
         "once": False,
@@ -71,7 +72,22 @@ class EpisodeFill(_PluginBase):
         self.stop_service()
         self.cancel = Event()
         self.cfg = {**self.defaults, **(config or {})}
+        self.cfg["libraries"] = self.cfg["libraries"] or []
         self.arrival = 0
+        self.arrival_lock = Lock()
+        self.transfers = {}
+        self.fallback = False
+        self.confirm_restore = None
+        if self.cfg.get("preset") in ("recent", "all"):
+            recent = self.cfg["preset"] == "recent"
+            self.cfg.update(
+                incremental=recent,
+                auto=recent,
+                days=14 if recent else 0,
+                retry=True,
+                preset="custom",
+            )
+            self.update_config(self.cfg)
         if self.cfg["once"] or self.cfg["restore"]:
             kind = "restore" if self.cfg["restore"] else "manual"
             self.cfg["restore"] = False
@@ -120,6 +136,17 @@ class EpisodeFill(_PluginBase):
             n = len(
                 engine.run(data_dir, cfg, available, roots, servers[key], stop.is_set)
             )
+            if kind == "transfer" and (cfg.get("_unseen") or cfg.get("_deferred")):
+                with self.arrival_lock:
+                    # 达到本轮上限的文件已被 Emby 识别，不消耗未入库重试次数。
+                    for path in cfg.get("_deferred", []):
+                        self.transfers.setdefault(path, 0)
+                    for path in cfg.get("_unseen", []):
+                        tries = cfg.get("_paths", {}).get(path, 0)
+                        if tries < 3:
+                            self.transfers.setdefault(path, tries + 1)
+                    if self.transfers and not self.arrival:
+                        self.arrival = time.time() + 300
             logger.info(f"智能元数据补全完成，匹配 {n} 项")
             if cfg["notify"] and not stop.is_set():
                 self.post_message(
@@ -141,11 +168,7 @@ class EpisodeFill(_PluginBase):
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer(self, event):
         """集中处理连续入库事件，等待媒体服务器完成识别。"""
-        if (
-            not getattr(self, "cfg", {}).get("auto")
-            or not self.get_state()
-            or self.arrival
-        ):
+        if not getattr(self, "cfg", {}).get("auto") or not self.get_state():
             return
         transfer = (event.event_data or {}).get("transferinfo")
         target = (
@@ -161,17 +184,46 @@ class EpisodeFill(_PluginBase):
         if storage and storage != "local":
             return
         delay = str(self.cfg.get("delay") or 5)
-        self.arrival = time.time() + 60 * (
-            min(120, max(1, int(delay))) if delay.isdigit() else 5
+        path = (
+            target.get("path")
+            if isinstance(target, dict)
+            else getattr(target, "path", None)
         )
+        typ = (
+            target.get("type")
+            if isinstance(target, dict)
+            else getattr(target, "type", None)
+        )
+        with self.arrival_lock:
+            if (
+                path
+                and Path(path).is_absolute()
+                and typ != "dir"
+                and len(self.transfers) < 500
+            ):
+                self.transfers[str(Path(path).resolve())] = 0
+            else:
+                self.fallback = True
+            if not self.arrival:
+                self.arrival = time.time() + 60 * (
+                    min(120, max(1, int(delay))) if delay.isdigit() else 5
+                )
 
     def tick(self):
-        """一分钟合并检查，冲突时保留入库请求。"""
-        if self.arrival and time.time() >= self.arrival:
-            previous = self.arrival
-            self.arrival = 0
-            if not self.execute("transfer") and not self.arrival:
-                self.arrival = max(previous, time.time() + 300)
+        """取走已累积的文件，检查期间新入库的事件留给下一轮。"""
+        with self.arrival_lock:
+            ready = self.arrival and time.time() >= self.arrival
+            if ready:
+                paths, fallback = self.transfers, self.fallback
+                self.arrival, self.transfers, self.fallback = 0, {}, False
+        if ready:
+            cfg = {**self.cfg, "_paths": {} if fallback else paths}
+            if not self.execute("transfer", cfg=cfg):
+                with self.arrival_lock:
+                    self.transfers.update(paths)
+                    self.fallback |= fallback
+                    if not self.arrival:
+                        self.arrival = time.time() + 300
         if self.cfg["retry"] and not self.cfg["dry"]:
             self.execute("due")
 
@@ -198,7 +250,7 @@ class EpisodeFill(_PluginBase):
                     "name": name,
                     "trigger": trigger,
                     "func": self.execute,
-                    "kwargs": {"kind": key},
+                    "func_kwargs": {"kind": key},
                 }
             )
         if self.cfg["auto"] or self.cfg["retry"] and not self.cfg["dry"]:
@@ -355,8 +407,51 @@ class EpisodeFill(_PluginBase):
                 "text": "媒体库与文件夹取并集。只扫子目录时请清空媒体库选择。立即运行保存后自动复位，不受天数限制。仅试跑不会写入。周日用 sun。默认仅处理已有 NFO。创建和恢复需要关闭试跑。恢复本插件创建的文件时会撤销创建。",
             },
         ]
-        return [{"component": "VForm", "content": fields}], {
+        # 主页面按使用顺序排列，低频选项收在高级设置。
+        (
+            switches_row,
+            arrivals,
+            retries,
+            selection,
+            retention,
+            restore,
+            library,
+            folders,
+            schedule,
+            limits,
+            target,
+            notice,
+        ) = fields
+        basic = [switches_row, library, folders, schedule, target]
+        basic.insert(
+            1,
+            row(
+                field(
+                    "VSelect",
+                    "preset",
+                    "保存时应用预设（不改变试跑和启用开关）",
+                    items=[
+                        {"title": "保留当前设置", "value": "custom"},
+                        {
+                            "title": "新剧优先 · 近 14 天、入库检查、增量",
+                            "value": "recent",
+                        },
+                        {"title": "全库补全 · 定时全扫", "value": "all"},
+                    ],
+                )
+            ),
+        )
+        basic.append(
+            dashboard.panels(
+                "高级设置 · 字段、入库、重试与备份",
+                [arrivals, retries, selection, limits, retention, restore],
+            )
+        )
+        basic.extend([notice, dashboard.button("检测已保存的配置", "check")])
+        result = {"component": "VForm", "content": basic}
+        return [result], {
             **self.defaults,
+            "libraries": list(available) if len(available) == 1 else [],
             "server": next(iter(servers)) if len(servers) == 1 else "",
         }
 
@@ -388,6 +483,121 @@ class EpisodeFill(_PluginBase):
         ).start()
         return Response(success=True, message="已提交重试")
 
+    def context(self):
+        """重新校验当前服务器和范围，禁止跨范围操作。"""
+        available, servers = self.options()
+        roots = scopes(self.cfg["libraries"], self.cfg["folders"] or "", available)
+        name = self.cfg.get("server") or (
+            next(iter(servers)) if len(servers) == 1 else ""
+        )
+        if name not in servers:
+            raise ValueError("请选择 Emby 服务")
+        server = servers[name]
+        queue = self.get_data_path() / (
+            "queue-" + engine.scope_id(server, roots) + ".json"
+        )
+        return server, roots, available, queue
+
+    def api_check(self):
+        """只读核对已保存的库映射、调度规则与 TMDB 授权。"""
+        try:
+            server, roots, available, _ = self.context()
+            for k in ("cron", "fullcron"):
+                if self.cfg[k]:
+                    CronTrigger.from_crontab(self.cfg[k], timezone=settings.TZ)
+            folders = engine.client(server)("Library/VirtualFolders")
+            mapped = list(engine.bindings(folders, available, roots))
+            if {m[3] for m in mapped} != set(roots):
+                return Response(
+                    success=False, message="存在未映射的媒体库，请检查挂载路径"
+                )
+        except Exception:  # noqa: BLE001 - 对外隐藏请求异常中的认证信息
+            return Response(success=False, message="请核对已保存的服务、目录与 Cron")
+        try:
+            ok = engine.meta.check_api(getattr(settings, "TMDB_API_KEY", ""))
+        except Exception:  # noqa: BLE001 - 对外隐藏请求异常中的认证信息
+            ok = False
+        return Response(
+            success=ok,
+            message=f"Emby 已连接，{len(roots)} 个目录已匹配。"
+            + ("外部资料使用 MP 代理。" if settings.PROXY else "MP 未配置代理。")
+            + ("TMDB 可用" if ok else "请检查 TMDB 密钥及代理"),
+        )
+
+    def api_group(self, group: str, action: str):
+        """对当前队列中的单部作品重试、忽略或解除忽略。"""
+        try:
+            if not group.isdigit():
+                raise ValueError
+            _, _, _, q = self.context()
+            with engine.exclusive(self.get_data_path()):
+                state = engine.read(q)
+                jobs = state.get("jobs", {})
+                ignored = state.setdefault("ignored", {})
+                ids = [k for k, j in jobs.items() if j.get("group") == group]
+                if action == "resume" and group in ignored:
+                    ignored.pop(group)
+                elif not ids:
+                    raise ValueError
+                elif action == "ignore" and not any(
+                    jobs[k].get("refresh") for k in ids
+                ):
+                    ignored[group] = jobs[ids[0]].get("name") or group
+                    for k in ids:
+                        jobs.pop(k)
+                elif action != "retry":
+                    raise ValueError
+                if action != "retry":
+                    engine.save(q, state)
+            if action == "retry":
+                Thread(
+                    target=self.execute,
+                    args=("retry", self.cancel, {**self.cfg, "_group": group}),
+                    daemon=True,
+                ).start()
+            return Response(
+                success=True,
+                message={
+                    "retry": "已提交单独重试",
+                    "ignore": "已忽略，可在详情页恢复",
+                    "resume": "已启用，下次全量检查重新评估",
+                }[action],
+            )
+        except BlockingIOError:
+            return Response(success=False, message="任务进行中，请稍后再试")
+        except (ValueError, OSError):
+            return Response(success=False, message="范围或队列已变化，请刷新")
+
+    def api_prepare(self, token: str):
+        """只选中备份，不在详情页单击直接改写文件。"""
+        if self.cfg.get("dry"):
+            return Response(success=False, message="请先在设置中关闭试跑")
+        if not token.isdigit() or not any(
+            i["value"] == token for i in self.backup_items()
+        ):
+            return Response(success=False, message="备份已变化")
+        self.confirm_restore = (token, time.monotonic() + 120)
+        return Response(
+            success=True, message="请在两分钟内重新打开详情页，核对文件并确认恢复"
+        )
+
+    def api_restore(self, token: str):
+        """二次确认后调用已有的文件和身份校验流程。"""
+        pair, self.confirm_restore = self.confirm_restore, None
+        if (
+            not pair
+            or pair[0] != token
+            or time.monotonic() > pair[1]
+            or self.cfg.get("dry")
+        ):
+            return Response(success=False, message="请重新选择备份")
+        Thread(
+            target=self.execute,
+            args=("restore", self.cancel, {**self.cfg, "backup": token}),
+            daemon=True,
+        ).start()
+        return Response(success=True, message="已提交恢复，请查看执行记录")
+
     def get_api(self):
         return [
             {
@@ -399,6 +609,10 @@ class EpisodeFill(_PluginBase):
                 "response_model": Response,
             }
             for key, fn, name in (
+                ("check", self.api_check, "检查配置"),
+                ("group/{group}/{action}", self.api_group, "单剧管理"),
+                ("prepare/{token}", self.api_prepare, "预选恢复"),
+                ("restore/{token}", self.api_restore, "确认恢复"),
                 ("stop", self.api_stop, "停止补刮"),
                 ("retry", self.api_retry, "重试缺项"),
             )
@@ -451,6 +665,51 @@ class EpisodeFill(_PluginBase):
                         ("retry", "重试缺项", "primary"),
                     )
                 ],
+            }
+        )
+        try:
+            _, _, _, q = self.context()
+            queue = engine.read(q)
+        except (ValueError, OSError):
+            queue = {}
+        result.extend(
+            dashboard.view(engine.read(base / "totals.json"), queue, str(settings.TZ))
+        )
+        choices = self.backup_items()[:20]
+        if choices:
+            pending = self.confirm_restore
+            if pending and pending[1] >= time.monotonic():
+                for choice in choices:
+                    if pending[0] == choice["value"]:
+                        result.append(
+                            dashboard.block(
+                                "核对后恢复 · " + choice["title"],
+                                [
+                                    dashboard.button(
+                                        "确认恢复", "restore/" + pending[0], "error"
+                                    )
+                                ],
+                            )
+                        )
+            result.append(
+                dashboard.panels(
+                    "最近备份 · 选择后需二次确认",
+                    [
+                        dashboard.button(i["title"], "prepare/" + i["value"])
+                        for i in choices
+                    ],
+                )
+            )
+        result.append(dashboard.button("检测配置", "check"))
+        result.append(
+            {
+                "component": "VBtn",
+                "props": {
+                    "href": "https://github.com/formqi/moviepilot-plugins#readme",
+                    "target": "_blank",
+                    "variant": "text",
+                },
+                "text": "使用说明与更新记录",
             }
         )
         path = base / "history.log"
