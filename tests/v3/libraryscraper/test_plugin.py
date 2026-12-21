@@ -297,3 +297,90 @@ def test_recursive_chain_skips_season_named_trickplay_directory(tmp_path, monkey
         storage="local", type="dir", path=str(tmp_path) + "/", name=tmp_path.name,
     ), overwrite=True)
     assert processed == [tmp_path, normal]
+
+
+@pytest.mark.parametrize(
+    "seasons,expected",
+    (
+        ("S01", [1]),
+        ("S01-S03", [1, 2, 3]),
+        ("S01-03", [1, 2, 3]),
+        ("S03-S01", []),
+        ("S01-S99", []),
+        (None, []),
+        ("unknown", []),
+    ),
+)
+def test_parse_season_range_expands_recorded_seasons(seasons, expected) -> None:
+    """整理记录的季范围必须安全展开，非法或过宽的范围不生效。"""
+    assert LibraryScraper._LibraryScraper__parse_season_range(seasons) == expected
+
+
+def test_resolve_episode_groups_prefers_latest_successful_record(monkeypatch) -> None:
+    """同一季取最近一次成功整理且带剧集组的记录，忽略失败记录。"""
+    from types import SimpleNamespace
+
+    class FakeOper:
+        def get_by(self, **kwargs):
+            assert kwargs == {
+                "media_source": MediaSource.TMDB,
+                "media_id": "39379",
+                "mtype": MediaType.TV.value,
+            }
+            return [
+                SimpleNamespace(id=1, date="2026-12-15 21:35:10", seasons="S01",
+                                episode_group="gOld", status=True),
+                SimpleNamespace(id=2, date="2026-12-16 21:35:10", seasons="S01",
+                                episode_group="gNew", status=True),
+                SimpleNamespace(id=3, date="2026-12-18 21:35:10", seasons="S02",
+                                episode_group="gFail", status=False),
+                SimpleNamespace(id=4, date="2026-12-17 21:35:10", seasons="S02-S03",
+                                episode_group="gRange", status=True),
+            ]
+
+    monkeypatch.setattr(libraryscraper, "TransferHistoryOper", FakeOper)
+    plugin = object.__new__(LibraryScraper)
+    mediainfo = SimpleNamespace(
+        type=MediaType.TV, media_source=MediaSource.TMDB, media_id="39379",
+    )
+
+    groups = plugin._LibraryScraper__resolve_episode_groups(mediainfo)
+
+    assert groups == {1: "gNew", 2: "gRange", 3: "gRange"}
+
+
+def test_recursive_chain_applies_recorded_episode_group_per_season(tmp_path, monkeypatch) -> None:
+    """季目录与集文件刮削临时套用该季剧集组，没有记录的季保持原值。"""
+    from types import SimpleNamespace
+
+    chain = object.__new__(libraryscraper._LibraryScrapingChain)
+    chain.runtime_config = SimpleNamespace(season_zero_names=("Specials",))
+    seen = []
+
+    def host_scrape(self, fileitem, **kwargs):
+        seen.append((Path(fileitem.path), kwargs["mediainfo"].episode_group))
+        return True, "完成"
+
+    monkeypatch.setattr(libraryscraper.ScrapingChain, "scrape_metadata", host_scrape)
+    mediainfo = SimpleNamespace(
+        type=MediaType.TV, media_source=MediaSource.TMDB, media_id="39379", episode_group=None,
+    )
+    chain.set_episode_groups(mediainfo, {1: "gS1", 3: "gS3"})
+
+    chain.scrape_metadata(fileitem=libraryscraper.schemas.FileItem(
+        storage="local", type="dir", path=str(tmp_path / "Season 3") + "/", name="Season 3",
+    ), mediainfo=mediainfo, overwrite=True)
+    chain.scrape_metadata(fileitem=libraryscraper.schemas.FileItem(
+        storage="local", type="file", path=str(tmp_path / "Season 1" / "Show.S01E05.mkv"),
+        name="Show.S01E05.mkv",
+    ), mediainfo=mediainfo, overwrite=True)
+    chain.scrape_metadata(fileitem=libraryscraper.schemas.FileItem(
+        storage="local", type="dir", path=str(tmp_path / "Season 2") + "/", name="Season 2",
+    ), mediainfo=mediainfo, overwrite=True)
+
+    assert seen == [
+        (tmp_path / "Season 3", "gS3"),
+        (tmp_path / "Season 1" / "Show.S01E05.mkv", "gS1"),
+        (tmp_path / "Season 2", None),
+    ]
+    assert mediainfo.episode_group is None
