@@ -6,10 +6,11 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import requests
+from app.sdk.utilities import convert
 
 from . import movies
 from . import sources as src
+from .catalog import Catalog
 
 FIELDS = ("title", "plot", "image", "date")
 TAGS = {"title": "title", "plot": "plot", "date": "aired"}
@@ -23,7 +24,7 @@ def date(value):
         return ""
 
 
-def official(item, season, key):
+def official(item, season, key, language="zh-CN"):
     """凭据只随固定域名的请求头或参数发送，禁止跳转。"""
     ident = str((item.get("ProviderIds") or {}).get("Tmdb", ""))
     if not key or not re.fullmatch("[0-9]+", ident):
@@ -31,14 +32,15 @@ def official(item, season, key):
     endpoint = (
         f"movie/{ident}" if season is None else f"tv/{ident}/season/{int(season)}"
     )
-    with requests.get(
+    with src.external_get(
         "https://api.themoviedb.org/3/" + endpoint,
-        params={"api_key": key, "language": "zh-CN"},
-        allow_redirects=False,
+        params={"api_key": key, "language": language},
         timeout=(4, 10),
     ) as r:
-        if r.status_code != 200:
+        if 300 <= r.status_code < 400:
             return {}
+        if r.status_code != 200:
+            raise ValueError("HTTP " + str(r.status_code))
         data = r.json()
     if season is None:
         if str(data.get("id")) != ident:
@@ -92,38 +94,42 @@ def local_values(item, missing):
     return values
 
 
-def attempt(fn, *args):
-    try:
-        return fn(*args)
-    except (
-        requests.RequestException,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        IndexError,
-        OSError,
-    ):
-        # 不把包含密钥的请求地址或异常内容记入日志。
-        return {}
-
-
 class Season:
     """同季资料只取一次。备用来源按实际可用字段决定是否请求。"""
 
     def __init__(self, show, season, key, workers=2):
         self.show, self.season, self.key, self.workers = show, season, key, workers
+        self.catalog = Catalog()
+        self.reason = ""
+        self.source_error = ""
         self.rows = {}
         self.plots = {}
         self.guide = None
 
     def add(self, name, rows):
+        if name in ("TMDB 繁中", "TMDB 港澳"):
+            rows = {
+                index: (
+                    convert(row[0] or "", "zh-hans"),
+                    convert(row[1] or "", "zh-hans"),
+                    *row[2:],
+                )
+                for index, row in rows.items()
+            }
         self.rows[name] = rows
         self.plots[name] = collections.Counter(
             row[1].strip() for row in rows.values() if row[1]
         )
 
     def resolve(self, item, missing):
+        self.reason = ""
+        before = len(self.catalog.events)
+        sid = str((self.show.get("ProviderIds") or {}).get("Tmdb", ""))
+        cache_key = (
+            (sid, self.season, self.show.get("Name"), self.show.get("ProductionYear"))
+            if sid.isdigit()
+            else None
+        )
         values = local_values(item, missing)
         labels = dict.fromkeys(values, "Emby")
         todo = missing - set(values)
@@ -133,11 +139,8 @@ class Season:
             if not row:
                 return
             title, plot, img = row[:3]
-            if len(row) > 3:
-                if row[4] != str(item["ProviderIds"]["Tmdb"]):
-                    return
-                if "date" in todo and row[3]:
-                    values["date"] = row[3]
+            if len(row) > 3 and "date" in todo and row[3]:
+                values["date"] = row[3]
             if (
                 "title" in todo
                 and not src.generic(title)
@@ -152,24 +155,59 @@ class Season:
             ):
                 values["plot"] = plot.strip()
             if "image" in todo and img:
-                picture = attempt(src.picture, img)
+                picture = self.catalog.get(name + "剧照", None, src.picture, img)
                 if picture:
                     values["image"] = picture
+            for _ in todo.intersection(values):
+                self.catalog.add(name, "used")
             for field in todo.intersection(values):
                 labels[field] = name
             todo.difference_update(values)
 
-        if todo:
-            if "TMDB API" not in self.rows:
-                self.add(
-                    "TMDB API", attempt(official, self.show, self.season, self.key)
-                )
-            take("TMDB API", self.rows["TMDB API"].get(n))
+        if self.key and sid.isdigit():
+            for name, language in (
+                ("TMDB API", "zh-CN"),
+                ("TMDB 繁中", "zh-TW"),
+                ("TMDB 港澳", "zh-HK"),
+            ):
+                if not todo or (
+                    language != "zh-CN" and not todo.intersection({"title", "plot"})
+                ):
+                    break
+                if name not in self.rows:
+                    self.add(
+                        name,
+                        self.catalog.get(
+                            name,
+                            cache_key,
+                            official,
+                            self.show,
+                            self.season,
+                            self.key,
+                            language,
+                        ),
+                    )
+                row = self.rows[name].get(n)
+                if row and row[4] != str(item["ProviderIds"]["Tmdb"]):
+                    # 已知编号冲突时，不能再按集序从网页匹配。
+                    self.reason = "分集编号不符"
+                    return {}, {}
+                take(name, row)
         if todo - {"date"}:
             if "爱奇艺" not in self.rows:
                 with ThreadPoolExecutor(max_workers=self.workers) as pool:
                     tasks = [
-                        (name, pool.submit(attempt, fn, self.show, self.season))
+                        (
+                            name,
+                            pool.submit(
+                                self.catalog.get,
+                                name,
+                                cache_key,
+                                fn,
+                                self.show,
+                                self.season,
+                            ),
+                        )
                         for name, fn in (("爱奇艺", src.iqiyi), ("TMDB", src.tmdb))
                     ]
                     for name, future in tasks:
@@ -178,18 +216,47 @@ class Season:
                 take(name, self.rows[name].get(n))
         if todo - {"date"}:
             if self.guide is None:
-                self.guide = attempt(src.Guide, self.show, self.season)
-            if self.guide:
-                take("电视指南", attempt(self.guide.episode, n))
+                self.guide = (
+                    self.catalog.get(
+                        "电视指南目录", None, src.Guide, self.show, self.season
+                    )
+                    or False
+                )
+            if self.guide and getattr(self.guide, "root", None):
+                rows = self.catalog.get(
+                    "电视指南",
+                    (cache_key, n) if cache_key else None,
+                    lambda: {n: row} if any(row := self.guide.episode(n)) else {},
+                )
+                take("电视指南", rows.get(n))
+        if todo:
+            if len(self.catalog.events) > before:
+                self.source_error = self.catalog.events[-1]
+            if self.source_error and not self.reason:
+                self.reason = self.source_error
+            if not self.reason:
+                self.reason = "暂无独立标题" if todo == {"title"} else "暂无匹配资料"
         return values, labels
 
 
-def movie(item, missing, key):
+def movie(item, missing, key, catalog=None):
     values = local_values(item, missing)
     labels = dict.fromkeys(values, "Emby")
     if missing - set(values):
-        row = attempt(official, item, None, key).get(0)
-        if row:
+        catalog = catalog or Catalog()
+        tid = (item.get("ProviderIds") or {}).get("Tmdb")
+        for source, lang in (
+            ("TMDB API", "zh-CN"),
+            ("TMDB 繁中", "zh-TW"),
+            ("TMDB 港澳", "zh-HK"),
+        ):
+            if not key or not tid or not missing - set(values):
+                break
+            row = catalog.get(
+                source, ("movie", tid), official, item, None, key, lang
+            ).get(0)
+            if not row:
+                continue
             for field, value in zip(FIELDS, row):
                 if (
                     field in missing
@@ -197,11 +264,29 @@ def movie(item, missing, key):
                     and value
                     and (field != "plot" or src.useful(value))
                 ):
-                    values[field] = value
-                    labels[field] = "TMDB API"
+                    values[field] = (
+                        convert(value, "zh-hans") if lang != "zh-CN" else value
+                    )
+                    labels[field] = source
+                    catalog.add(source, "used")
         pending = (missing - set(values)) & {"plot", "title"}
         if pending:
-            for field, value in attempt(movies.lookup, item, pending).items():
+            for field, value in catalog.get(
+                "TMDB", None, movies.lookup, item, pending
+            ).items():
                 values[field] = value
                 labels[field] = "TMDB"
+                catalog.add("TMDB", "used")
     return values, labels
+
+
+def check_api(key):
+    """使用公开配置端点检查密钥和代理，不跟随跳转。"""
+    if not key:
+        return False
+    with src.external_get(
+        "https://api.themoviedb.org/3/configuration",
+        params={"api_key": key},
+        timeout=(4, 8),
+    ) as response:
+        return response.status_code == 200 and bool(response.json().get("images"))
