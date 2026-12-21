@@ -1586,6 +1586,7 @@ class IYUUAutoSeed(_PluginBase):
         self._site_probe_note = {}
         self._precheck_down = set()
         self._precheck_announced = False
+        self._fallback_stats_logged = False
         self._site_down = set()
         self._site_down_reason = {}
         self._dead_samples = []
@@ -1964,6 +1965,7 @@ class IYUUAutoSeed(_PluginBase):
             return
         else:
             logger.info(f"IYUU 返回可辅种数：{len(seed_list)}")
+            self.__log_fallback_candidate_stats(seed_list)
         # 取种前先确认站点连通性，不可达的整站本轮跳过
         self.__precheck_sites(seed_list)
         # 遍历
@@ -2885,7 +2887,19 @@ class IYUUAutoSeed(_PluginBase):
         :return: 命中的站点配置，未命中或命中不唯一时返回 None
         """
         meta = self.iyuu_helper.get_site_info(sid) or {}
-        if not meta:
+        return self.__match_site_by_iyuu(meta, sites_helper)
+
+    def __match_site_by_iyuu(self, meta: dict, sites_helper: Any,
+                             log_match: bool = True) -> Optional[dict]:
+        """
+        按 IYUU 站点信息匹配本机站点，供取种与站点上报共用同一口径
+
+        :param meta: IYUU 站点信息（base_url / site / nickname）
+        :param sites_helper: 站点助手
+        :param log_match: 是否输出命中日志，批量匹配时可关闭
+        :return: 命中的站点配置，未命中或命中不唯一时返回 None
+        """
+        if not isinstance(meta, dict) or not meta:
             return None
         indexers = sites_helper.get_indexers() or []
         base_url = meta.get("base_url") or ""
@@ -2908,37 +2922,55 @@ class IYUUAutoSeed(_PluginBase):
             matched = [site for site in indexers if getter(site) == key]
             if len(matched) == 1:
                 site = matched[0]
-                # 同名不同域名可能是换域名，也可能是同名站点，留痕便于核对
-                across_domains = level == "name" and \
-                    self.__domain_body(base_url) != self.__domain_body(site.get("domain"))
-                logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {site.get('domain')}"
-                             + ("（按名称匹配到不同域名）" if across_domains else ""))
-                return matched[0]
+                if log_match:
+                    # 同名不同域名可能是换域名，也可能是同名站点，留痕便于核对
+                    across_domains = level == "name" and \
+                        self.__domain_body(base_url) != self.__domain_body(site.get("domain"))
+                    logger.debug(f"辅种站点匹配：{meta.get('nickname')} {base_url} -> {site.get('domain')}"
+                                 + ("（按名称匹配到不同域名）" if across_domains else ""))
+                return site
         return None
 
     def __report_sids(self) -> list:
         """
         把本机已启用的站点映射为 IYUU 站点 ID，只上报实际会参与辅种的站点
 
-        匹配口径与 __get_site_by_iyuu 一致：注册域名、域名主体、IYUU 站点标识、站点昵称。
+        反向按取种同口径反查本机站点，并保留正向匹配兜底；仅上报勾选范围内的站点。
 
         :return: 命中的 IYUU 站点 ID 列表
         """
         all_sites = self.iyuu_helper.get_all_sites() if self.iyuu_helper else {}
         if not all_sites:
             return []
-        indexers = SitesHelper().get_indexers() or []
-        if self._sites:
-            selected = {str(site_id) for site_id in self._sites}
-            indexers = [site for site in indexers if str(site.get("id")) in selected]
+        sites_helper = SitesHelper()
+        indexers = sites_helper.get_indexers() or []
+        selected = {str(site_id) for site_id in self._sites} if self._sites else None
+        selected_sites = [site for site in indexers
+                          if not selected or str(site.get("id")) in selected]
         sids = []
-        for site in indexers:
+        covered = set()
+        for sid, meta in all_sites.items():
+            site = self.__match_site_by_iyuu(meta, sites_helper, log_match=False)
+            if not site:
+                continue
+            site_id = str(site.get("id"))
+            if selected and site_id not in selected:
+                continue
+            if sid not in sids:
+                sids.append(sid)
+            covered.add(site_id)
+        for site in selected_sites:
+            site_id = str(site.get("id"))
+            if site_id in covered:
+                continue
             domains = {body for body in (self.__domain_body(site.get("domain")),
                                          self.__domain_body(site.get("url"))) if body}
             name = str(site.get("name") or "").strip().lower()
             compact = self.__compact(site.get("name"))
             matched = []
             for sid, meta in all_sites.items():
+                if not isinstance(meta, dict):
+                    continue
                 meta_domains = {body for body in (self.__domain_body(meta.get("base_url")),
                                                   self.__domain_body(meta.get("site"))) if body}
                 meta_name = str(meta.get("nickname") or "").strip().lower()
@@ -2947,10 +2979,62 @@ class IYUUAutoSeed(_PluginBase):
                         or (name and name == meta_name) \
                         or (compact and compact == meta_compact):
                     matched.append(sid)
-            if len(matched) == 1 and matched[0] not in sids:
-                sids.append(matched[0])
-        logger.debug(f"本次上报 IYUU 站点数：{len(sids)}/{len(indexers)}")
+            if len(matched) == 1:
+                if matched[0] not in sids:
+                    sids.append(matched[0])
+                covered.add(site_id)
+        unmatched = [site.get("name") or site.get("domain")
+                     for site in selected_sites if str(site.get("id")) not in covered]
+        logger.debug(f"本次上报 IYUU 站点数：{len(sids)}/{len(selected_sites)}"
+                     + (f"，未匹配 IYUU 站点：{'、'.join(str(name) for name in unmatched)}"
+                        if unmatched else ""))
         return sids
+
+    def __log_fallback_candidate_stats(self, seed_list: dict):
+        """
+        回退全量上报后按候选归属站点打一条 DEBUG 统计，区分本机缺站与未勾选站点
+
+        :param seed_list: IYUU 返回的 hash → torrent 列表
+        """
+        if not getattr(self.iyuu_helper, "fallback_attempted", False) \
+                or getattr(self, "_fallback_stats_logged", False):
+            return
+        if not isinstance(seed_list, dict) or not seed_list:
+            return
+        self._fallback_stats_logged = True
+        sites_helper = SitesHelper()
+        selected = {str(site_id) for site_id in self._sites} if self._sites else None
+        counts: dict = {}
+        raw_sids: dict = {}
+        for seed_info in seed_list.values():
+            if not isinstance(seed_info, dict):
+                continue
+            items = seed_info.get("torrent")
+            if not isinstance(items, list):
+                items = [items]
+            for seed in items:
+                if isinstance(seed, dict) and seed.get("sid") is not None:
+                    sid = seed.get("sid")
+                    key = str(sid)
+                    counts[key] = counts.get(key, 0) + 1
+                    raw_sids.setdefault(key, sid)
+        if not counts:
+            return
+        unmatched: dict = {}
+        unselected: dict = {}
+        for key, count in counts.items():
+            meta = self.iyuu_helper.get_site_info(raw_sids[key]) or {}
+            site = self.__match_site_by_iyuu(meta, sites_helper, log_match=False)
+            if not site:
+                unmatched[key] = count
+            elif selected and str(site.get("id")) not in selected:
+                unselected[key] = count
+        logger.debug(
+            f"回退全量后候选来自 {len(counts)} 个站点、{sum(counts.values())} 条，"
+            f"无法匹配本机站点 {len(unmatched)} 个/{sum(unmatched.values())} 条"
+            + (f"，不在已勾选辅种站点 {len(unselected)} 个/{sum(unselected.values())} 条"
+               if unselected else "")
+        )
 
     @staticmethod
     def __compact(text: Optional[str]) -> str:

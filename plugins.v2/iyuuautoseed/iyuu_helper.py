@@ -28,6 +28,8 @@ class IyuuHelper(object):
     _report_full_only = False
     # 本轮是否已尝试过回退全量，避免多个下载器批次重复撞同一件事
     _fallback_attempted = False
+    # 回退全量重报被频控时的退避等待（秒），只作用在每轮一次的站点上报
+    _report_backoffs = (20, 40)
 
     def __init__(self, token: str):
         """初始化 IYUU 请求客户端并保存访问令牌。"""
@@ -39,6 +41,8 @@ class IyuuHelper(object):
         self._sid_sha1_code = None
         # None 表示尚未设置，空列表表示本机确实没有可上报的站点
         self._report_sids = None
+        # 上次上报的站点集合指纹，用于识别本机站点增删与 IYUU 清单变化
+        self._subset_key = None
         if self._token:
             self.init_config()
 
@@ -151,9 +155,25 @@ class IyuuHelper(object):
         self._sites = self.__get_sites()
         return self._sites
 
+    @property
+    def fallback_attempted(self) -> bool:
+        """本轮是否已回退全量上报，供上层补充候选归属统计"""
+        return self._fallback_attempted
+
     def set_report_sids(self, sids: list):
-        """限定上报的站点 ID，只包含本机已配置、实际会参与辅种的站点"""
-        self._report_sids = [sid for sid in (sids or []) if sid]
+        """
+        限定上报的站点 ID，只包含本机已配置、实际会参与辅种的站点
+
+        上报集合与上次不同时解除“只按全量上报”的粘住：本机增删站点或 IYUU
+        清单更新后，重新给子集上报一次机会。
+        """
+        report_sids = [sid for sid in (sids or []) if sid]
+        subset_key = ",".join(sorted(str(sid) for sid in report_sids))
+        if self._report_full_only and self._subset_key is not None \
+                and subset_key != self._subset_key:
+            self._report_full_only = False
+        self._subset_key = subset_key
+        self._report_sids = report_sids
 
     def get_site_info(self, sid) -> Optional[dict]:
         """
@@ -241,6 +261,25 @@ class IyuuHelper(object):
         logger.warning(f"汇报辅种站点失败：{self._sid_sha1_error}")
         return None
 
+    def __report_existing_with_backoff(self) -> Optional[str]:
+        """
+        回退全量时重报站点，命中 IYUU 频控按退避重打
+
+        退避只作用在这一处重报：首次上报已有冷却挡住后续批次，每批的 index 查询不参与。
+        判定只看业务码 400/429，不读站点文案。
+        """
+        sid_sha1 = self.__report_existing()
+        for wait in self._report_backoffs:
+            if sid_sha1 or self._sid_sha1_code not in (400, 429):
+                return sid_sha1
+            logger.warning(f"IYUU 站点上报被频控，等待 {wait} 秒后重报")
+            time.sleep(wait)
+            # 失败冷却会把这次重报直接挡回，重报前先放行
+            self._sid_sha1_error = None
+            self._sid_sha1_failed_at = 0.0
+            sid_sha1 = self.__report_existing()
+        return sid_sha1
+
     def __reseed_index(self, json_data: str, sha1: str) -> Tuple[Optional[dict], str, Optional[Union[int, str]]]:
         return self.__request_iyuu(url='/reseed/index/index', method='post', params={
             'hash': json_data,
@@ -284,12 +323,19 @@ class IyuuHelper(object):
             self._sid_sha1 = None
             self._sid_sha1_error = None
             self._sid_sha1_failed_at = 0.0
-            self._sid_sha1 = self.__report_existing()
+            self._sid_sha1 = self.__report_existing_with_backoff()
             if self._sid_sha1:
                 result, msg, code = self.__reseed_index(json_data, sha1)
-            if result is not None:
-                # 回退确实查到结果才粘住，避免偶发失败把后续轮次都钉在全量上报
-                self._report_full_only = True
+                if result is not None:
+                    # 回退确实查到结果才粘住，避免偶发失败把后续轮次都钉在全量上报
+                    self._report_full_only = True
+            elif self._sid_sha1_error:
+                # 透出重报的真实失败原因，避免上层仍按子集那轮的 404 无权限中止
+                msg = self._sid_sha1_error
+                code = self._sid_sha1_code
+                if self._sid_sha1_code in (400, 429):
+                    # 背靠背双次上报会再次撞频控，下一轮起直接全量上报
+                    self._report_full_only = True
             # 未命中时保持全量会话：子集已失效，恢复子集只会留下与 sid_sha1 不一致的半套状态，
             # 下一轮 auto_seed 会重新设置子集
         return result, msg, code
