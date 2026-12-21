@@ -560,6 +560,7 @@ def test_registered_domain_strips_entry_prefixes(host, expected):
 
 def test_ambiguous_domain_body_is_skipped(reseed):
     """多个站点域名主体相同时不猜，直接跳过。"""
+    reseed.plugin._sites = [6, 7]
     reseed.sites.get_indexer.side_effect = {}.get
     reseed.sites.get_indexers.return_value = [
         {"id": 6, "name": "A", "domain": "m-team.io", "url": "https://kp.m-team.io/"},
