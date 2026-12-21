@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -10,7 +11,7 @@ from apscheduler.triggers.cron import CronTrigger
 from app import schemas
 from app.chain.scraping import ScrapingChain
 from app.sdk.config import settings
-from app.sdk.media import MetaInfoPath
+from app.sdk.media import MetaInfo, MetaInfoPath, build_media_key
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.sdk.media import NfoReader
 from app.sdk.logging import logger
@@ -21,13 +22,98 @@ from app.sdk.utilities import SystemUtils
 
 
 class _LibraryScrapingChain(ScrapingChain):
-    """为媒体库刮削的递归调用保留 Jellyfin 预览目录排除规则。"""
+    """为媒体库刮削的递归调用保留 Jellyfin 预览目录排除规则和整理记录的季级剧集组。"""
+
+    # 本次刮削生效的媒体身份到「季号-剧集组」映射；本类是单例，映射由插件按条目登记和释放
+    _episode_groups: Dict[str, Dict[int, str]] = {}
+
+    def set_episode_groups(self, mediainfo: Any, episode_groups: Dict[int, str]) -> None:
+        """
+        登记该媒体本次刮削使用的季级剧集组。
+
+        :param mediainfo: 已识别的媒体信息
+        :param episode_groups: 季号到 TMDB 剧集组标识的映射
+        """
+        media_key = self.__media_key(mediainfo)
+        if media_key and episode_groups:
+            self._episode_groups[media_key] = dict(episode_groups)
+
+    def clear_episode_groups(self, mediainfo: Any) -> None:
+        """
+        释放本次刮削登记的季级剧集组，避免单例长期保留条目。
+
+        :param mediainfo: 已识别的媒体信息
+        """
+        media_key = self.__media_key(mediainfo)
+        if media_key:
+            self._episode_groups.pop(media_key, None)
 
     def scrape_metadata(self, fileitem, *args, **kwargs):
-        """在每次递归写入前检查目录，防止带季号的缓存被当作剧集目录。"""
+        """在每次递归写入前检查目录并套用本季入库时的剧集组，防止预览缓存被当作剧集目录、季集元数据错位。"""
         if fileitem and LibraryScraper._LibraryScraper__is_trickplay_path(Path(fileitem.path)):
             return False, "跳过 Jellyfin 预览缓存目录"
-        return super().scrape_metadata(fileitem, *args, **kwargs)
+        mediainfo = kwargs.get("mediainfo")
+        if mediainfo is None and len(args) > 1:
+            # 父类位置参数顺序为 fileitem、meta、mediainfo
+            mediainfo = args[1]
+        episode_group = self.__episode_group_for(fileitem, mediainfo)
+        current_group = getattr(mediainfo, "episode_group", None) if mediainfo is not None else None
+        if not episode_group or current_group == episode_group:
+            return super().scrape_metadata(fileitem, *args, **kwargs)
+        mediainfo.episode_group = episode_group
+        try:
+            return super().scrape_metadata(fileitem, *args, **kwargs)
+        finally:
+            mediainfo.episode_group = current_group
+
+    def __episode_group_for(self, fileitem, mediainfo: Any) -> Optional[str]:
+        """
+        取刮削目标所属季在整理记录中使用的剧集组。
+
+        :param fileitem: 刮削的目录或文件
+        :param mediainfo: 本次刮削使用的媒体信息
+        :return: 剧集组标识；该季没有整理记录时返回 None
+        """
+        if not fileitem or not fileitem.path or mediainfo is None:
+            return None
+        episode_groups = self._episode_groups.get(self.__media_key(mediainfo))
+        if not episode_groups:
+            return None
+        season = self.__target_season(fileitem)
+        if season is None:
+            return None
+        return episode_groups.get(season)
+
+    def __target_season(self, fileitem) -> Optional[int]:
+        """
+        按刮削链相同的口径识别目标所属季号：文件取路径识别结果，目录取季目录名。
+
+        :param fileitem: 刮削的目录或文件
+        :return: 季号；第零季特别篇返回 0，无法识别季号时返回 None
+        """
+        path = Path(fileitem.path)
+        if fileitem.type == "file":
+            return MetaInfoPath(path).begin_season
+        if path.name in self.runtime_config.season_zero_names:
+            return 0
+        season_meta = MetaInfo(path.name)
+        if season_meta.begin_season is None:
+            return None
+        if season_meta.name and MetaInfo(path.name, custom_words=["#"]).begin_season is None:
+            # 季号来自识别辅助词时按剧集根目录处理，与刮削链的季目录判定一致
+            return None
+        return season_meta.begin_season
+
+    @staticmethod
+    def __media_key(mediainfo: Any) -> str:
+        """
+        构造登记剧集组使用的统一媒体身份键。
+
+        :param mediainfo: 已识别的媒体信息
+        :return: 媒体身份键；身份无效时返回空字符串
+        """
+        media_source, media_id = resolve_media_identity(media=mediainfo)
+        return build_media_key(media_source, media_id)
 
 
 class LibraryScraper(_PluginBase):
@@ -40,7 +126,7 @@ class LibraryScraper(_PluginBase):
     # 插件图标
     plugin_icon = "scraper.png"
     # 插件版本
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -67,6 +153,10 @@ class LibraryScraper(_PluginBase):
     # 刮削目标类型
     _target_dir = "dir"
     _target_file = "file"
+    # 整理记录的季范围文本格式，取值为 S01 或 S01-S03，兼容省略第二个 S 前缀的写法
+    _season_range_pattern = re.compile(r"^S(\d{1,3})(?:\s*-\s*S?(\d{1,3}))?$", re.IGNORECASE)
+    # 单条整理记录最多展开的季数，避免异常记录放大映射范围
+    _max_season_span = 50
 
     def init_plugin(self, config: dict = None):
         """读取配置并重建一次性刮削任务。"""
@@ -546,23 +636,38 @@ class LibraryScraper(_PluginBase):
                 mediainfo.title = transfer_history.title
         # 获取图片
         self.chain.obtain_images(mediainfo)
+        # 电视剧沿用整理记录里的剧集组，让季集 NFO 和图片与入库时的季集编排一致
+        episode_groups = (
+            self.__resolve_episode_groups(mediainfo)
+            if mediainfo.type == MediaType.TV
+            else {}
+        )
+        if episode_groups:
+            logger.info(f"{path.name} 沿用整理记录的剧集组：{episode_groups}")
         # 刮削
         item_path = str(path).replace("\\", "/")
         if target_type == self._target_dir:
             item_path = f"{item_path}/"
-        _LibraryScrapingChain().scrape_metadata(
-            fileitem=schemas.FileItem(
-                storage="local",
-                type=target_type,
-                path=item_path,
-                name=path.name,
-                basename=path.stem,
-                extension=path.suffix[1:] if target_type == self._target_file else None,
-                modify_time=path.stat().st_mtime,
-            ),
-            mediainfo=mediainfo,
-            overwrite=True if self._mode else False
-        )
+        scraper_chain = _LibraryScrapingChain()
+        if episode_groups:
+            scraper_chain.set_episode_groups(mediainfo, episode_groups)
+        try:
+            scraper_chain.scrape_metadata(
+                fileitem=schemas.FileItem(
+                    storage="local",
+                    type=target_type,
+                    path=item_path,
+                    name=path.name,
+                    basename=path.stem,
+                    extension=path.suffix[1:] if target_type == self._target_file else None,
+                    modify_time=path.stat().st_mtime,
+                ),
+                mediainfo=mediainfo,
+                overwrite=True if self._mode else False
+            )
+        finally:
+            if episode_groups:
+                scraper_chain.clear_episode_groups(mediainfo)
         logger.info(f"{path} 刮削完成")
 
     def __scrape_child_files(self, path: Path, mtype: MediaType):
@@ -591,6 +696,51 @@ class LibraryScraper(_PluginBase):
                 media_source=child_meta.media_source,
                 media_id=child_meta.media_id,
             )
+
+    @classmethod
+    def __parse_season_range(cls, seasons: Optional[str]) -> List[int]:
+        """
+        展开整理记录的季范围文本。
+
+        :param seasons: 整理记录的季范围，例如 S01 或 S01-S03
+        :return: 覆盖的季号；格式无法识别时返回空列表
+        """
+        if not seasons:
+            return []
+        matched = cls._season_range_pattern.match(str(seasons).strip())
+        if not matched:
+            return []
+        begin = int(matched.group(1))
+        end = int(matched.group(2) or begin)
+        if end < begin or end - begin + 1 > cls._max_season_span:
+            return []
+        return list(range(begin, end + 1))
+
+    def __resolve_episode_groups(self, mediainfo) -> Dict[int, str]:
+        """
+        从整理记录读取该电视剧各季入库时使用的剧集组。
+
+        :param mediainfo: 已识别的电视剧媒体信息
+        :return: 季号到剧集组标识的映射；没有整理记录或记录不含剧集组时返回空字典
+        """
+        media_source, media_id = resolve_media_identity(media=mediainfo)
+        if not media_source or not media_id:
+            return {}
+        histories = TransferHistoryOper().get_by(
+            media_source=media_source,
+            media_id=media_id,
+            mtype=mediainfo.type.value,
+        )
+        episode_groups: Dict[int, str] = {}
+        # 同一季可能有多条记录，按整理时间倒序取最近一次带剧集组的记录
+        for history in sorted(
+                (item for item in histories if item.status is not False and item.episode_group),
+                key=lambda item: (item.date or "", item.id or 0),
+                reverse=True,
+        ):
+            for season in self.__parse_season_range(history.seasons):
+                episode_groups.setdefault(season, history.episode_group)
+        return episode_groups
 
     @staticmethod
     def __get_media_identity_from_nfo(file_path: Path) -> Tuple[Optional[MediaSource], Optional[str]]:
