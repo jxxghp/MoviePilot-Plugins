@@ -6,9 +6,9 @@ from app.plugins import iyuuautoseed
 from app.plugins.iyuuautoseed import IYUUAutoSeed
 
 
-def _indexer(site_id, name, domain):
+def _indexer(site_id, name, domain, url=None):
     """构造站点助手返回的最小 indexer 记录。"""
-    return {"id": site_id, "name": name, "domain": domain, "url": f"https://{domain}/"}
+    return {"id": site_id, "name": name, "domain": domain, "url": url or f"https://{domain}/"}
 
 
 class _SiteHelper:
@@ -16,9 +16,11 @@ class _SiteHelper:
 
     def __init__(self, indexers):
         self._indexers = indexers
+        self.calls = 0
 
     def get_indexers(self):
         """返回预置的本机站点列表。"""
+        self.calls += 1
         return self._indexers
 
 
@@ -90,6 +92,52 @@ def test_report_sids_reverse_respects_selected_sites(monkeypatch):
     monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: _SiteHelper(indexers))
 
     assert plugin._IYUUAutoSeed__report_sids() == [3]
+
+
+def test_report_sids_reads_indexers_once(monkeypatch):
+    """一轮上报只取一次本机站点列表，不在每个 IYUU 站点上重复调用。"""
+    indexers = [_indexer(6, "M-Team", "m-team.io"), _indexer(7, "HDHome", "hdhome.org")]
+    iyuu_sites = {
+        3: {"site": "m-team", "nickname": "馒头", "base_url": "api.m-team.cc"},
+        9: {"site": "hdhome", "nickname": "家园", "base_url": "hdhome.org"},
+        11: {"site": "onlythere", "nickname": "别家", "base_url": "onlythere.net"},
+    }
+    plugin = _plugin(indexers, iyuu_sites, selected=[6])
+    helper = _SiteHelper(indexers)
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: helper)
+
+    assert plugin._IYUUAutoSeed__report_sids() == [3]
+    assert helper.calls == 1
+
+
+def test_report_and_reseed_match_by_site_url(monkeypatch):
+    """本机 domain 与 url 不一致时，上报与取种回退仍按同一口径经 url 命中。"""
+    indexers = [_indexer(6, "LocalIndexer", "old-mteam.invalid", url="https://kp.m-team.cc/")]
+    iyuu_sites = {
+        3: {"site": "m-team", "nickname": "馒头", "base_url": "api.m-team.cc"},
+    }
+    plugin = _plugin(indexers, iyuu_sites, selected=[6])
+    helper = _SiteHelper(indexers)
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: helper)
+
+    assert plugin._IYUUAutoSeed__report_sids() == [3]
+    site = plugin._IYUUAutoSeed__get_site_by_iyuu(3, helper)
+    assert site and site["id"] == 6
+
+
+def test_unselected_duplicate_does_not_block_selected_site(monkeypatch):
+    """未勾选的同域重复站点不参与唯一性判断，已勾选站点仍可上报并被取种反查。"""
+    indexers = [_indexer(6, "MT-A", "m-team.io"), _indexer(8, "MT-B", "m-team.cc")]
+    iyuu_sites = {
+        3: {"site": "m-team", "nickname": "馒头", "base_url": "api.m-team.cc"},
+    }
+    plugin = _plugin(indexers, iyuu_sites, selected=[6])
+    helper = _SiteHelper(indexers)
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: helper)
+
+    assert plugin._IYUUAutoSeed__report_sids() == [3]
+    site = plugin._IYUUAutoSeed__get_site_by_iyuu(3, helper)
+    assert site and site["id"] == 6
 
 
 def test_report_sids_names_unmatched_local_sites(monkeypatch):
