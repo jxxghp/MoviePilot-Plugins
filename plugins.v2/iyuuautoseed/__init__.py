@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import os
 import re
+import stat
 import time
 from datetime import datetime, timedelta
 from threading import Event
@@ -46,7 +47,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.40"
+    plugin_version = "2.41"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1851,14 +1852,25 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"下载器 {downloader} 中已不存在本轮查询的校验任务，移出队列 ...")
             del pending[:len(queried)]
 
+    @staticmethod
+    def __local_content_exists(path: str) -> Optional[bool]:
+        """只把明确的路径不存在判为缺失。无权访问、I/O 异常和符号链接均不作判断。"""
+        try:
+            mode = os.stat(path, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return None
+        return True if stat.S_ISREG(mode) or stat.S_ISDIR(mode) else None
+
     def __clean_dead_cross_seeds(self):
         """
         周期巡检死辅种：本插件添加的辅种若本地文件已缺失，删除任务（保留文件）。
         背景：辅种沿用原种保存路径共享文件，原种被其它插件/手动连文件删除后，
         辅种可能长期停留在 stalledUP（无 peer 读盘故 qB 不报 missingFiles）或 stoppedDL，
         校验队列只关注 progress/state 不查盘，无法发现此类死种，导致堆积与虚假做种数。
-        安全边界：仅处理带辅种标签、添加超过保护期（默认6h、可配置，覆盖校验窗口与重启自愈）且
-        本地 stat 确认文件缺失的任务；删除保留文件（共享文件可能仍被其它任务使用）。
+        仅清理超过保护期、完整匹配辅种标签且同目录仍有其他可见辅种的缺失任务。
+        若下载路径未挂载或整目录不可见，保留任务；删除请求始终保留文件。
         注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
         运行态 recheck 会触发重新下载。
         """
@@ -1868,31 +1880,54 @@ class IYUUAutoSeed(_PluginBase):
         if not seed_labels:
             return
         protect_seconds = float(self._dead_protect_hours or 6) * 3600
-        now = time.time()
+        cutoff = time.time() - protect_seconds
         services = self.service_infos
         if not services:
             return
         for service in services.values():
             downloader_obj = service.instance
-            if not downloader_obj:
+            # 仅 qB 提供这里依赖的 content_path 和 added_on。
+            if service.type != "qbittorrent" or not downloader_obj:
                 continue
-            torrents, _ = downloader_obj.get_torrents(tags=list(seed_labels))
-            if not torrents:
+            torrents, error = downloader_obj.get_torrents(tags=list(seed_labels))
+            if error or not torrents:
                 continue
-            dead_ids = []
+            visible_by_dir = {}
+            missing = {}
             for torrent in torrents:
-                labels = set(self.__get_label(torrent=torrent, dl_type=service.type) or [])
-                if not labels.intersection(seed_labels):
+                if not seed_labels.issubset(self.__get_label(torrent=torrent, dl_type=service.type)):
                     continue
-                added_on = torrent.get("added_on") or 0
-                if now - added_on < protect_seconds:
+                path = torrent.get("content_path")
+                if not isinstance(path, str) or not os.path.isabs(path):
                     continue
-                content_path = torrent.get("content_path") or ""
-                if content_path and not os.path.exists(content_path):
-                    dead_ids.append(self.__get_hash(torrent=torrent, dl_type=service.type))
+                exists = self.__local_content_exists(path)
+                if exists:
+                    visible_by_dir[os.path.dirname(path)] = path
+                if exists is not False:
+                    continue
+                if torrent.get("state") not in ("stalledUP", "stoppedUP", "pausedUP",
+                                                 "stoppedDL", "pausedDL", "missingFiles"):
+                    continue
+                added_on = torrent.get("added_on")
+                if type(added_on) not in (int, float) or not 0 < added_on <= cutoff:
+                    continue
+                torrent_hash = torrent.get("hash")
+                if isinstance(torrent_hash, str) and re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", torrent_hash):
+                    missing[torrent_hash] = path
+
+            # 挂载掉线后空挂载点仍可能存在。删除前复核目标缺失且同目录仍有可见内容。
+            dead_ids = []
+            for tid, path in missing.items():
+                sibling = visible_by_dir.get(os.path.dirname(path))
+                if sibling and self.__local_content_exists(path) is False and self.__local_content_exists(sibling):
+                    dead_ids.append(tid)
+            if len(dead_ids) < len(missing):
+                logger.warning(f"下载器 {service.name} 无法确认本地文件缺失，保留 {len(missing) - len(dead_ids)} 个任务")
             if dead_ids:
-                downloader_obj.delete_torrents(delete_file=False, ids=dead_ids)
-                logger.info(f"清理本地文件缺失的死辅种 {len(dead_ids)} 个（保留文件）：{dead_ids}")
+                if downloader_obj.delete_torrents(delete_file=False, ids=dead_ids):
+                    logger.info(f"已提交清理死辅种请求 {len(dead_ids)} 个（保留文件）")
+                else:
+                    logger.warning(f"下载器 {service.name} 清理死辅种请求失败，共 {len(dead_ids)} 个任务")
 
     def __iyuu_recoverable(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
         """
