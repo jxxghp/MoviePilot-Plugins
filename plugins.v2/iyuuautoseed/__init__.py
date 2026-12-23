@@ -2449,8 +2449,11 @@ class IYUUAutoSeed(_PluginBase):
     def __adopt_recheck_torrents(self, service: ServiceInfo, torrent: Any):
         """
         把此前已添加但未纳入校验轮询的辅种任务补回校验队列。
-        仅按辅种标签认领，不触碰用户自行暂停的普通任务。
+        必须匹配全部配置的辅种标签，避免仅凭“已整理”等通用标签认领普通任务。
         """
+        # 与新增任务保持一致，qB 跳过校验且要求手动开始时不补登。
+        if service.type == "qbittorrent" and self._skipverify and not self._auto_start:
+            return
         try:
             hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
             if not hash_str:
@@ -2460,7 +2463,8 @@ class IYUUAutoSeed(_PluginBase):
             seed_labels = {label.strip() for label in (self._labelsafterseed or "").split(",") if label.strip()}
             if not seed_labels:
                 return
-            if not seed_labels.intersection(self.__get_label(torrent=torrent, dl_type=service.type)):
+            labels = self.__get_label(torrent=torrent, dl_type=service.type)
+            if not seed_labels.issubset(label.strip() for label in labels):
                 return
             if self.__is_seeding(torrent=torrent, dl_type=service.type):
                 return
