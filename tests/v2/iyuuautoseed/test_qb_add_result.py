@@ -346,6 +346,62 @@ def test_existing_task_without_seed_label_is_left_alone(reseed):
     assert reseed.plugin._recheck_torrents.get("QB", []) == []
 
 
+@pytest.mark.parametrize("labels, tags, skipverify", [
+    ("已整理,辅种", "已整理,电影", False),
+    ("已整理,辅种", "辅种", False),
+    ("归档,保种", "归档", False),
+    ("已整理,辅种", "已整理,辅种", True),
+])
+def test_adopt_respects_all_labels_and_manual_start(reseed, labels, tags, skipverify):
+    """部分标签命中或跳检后要求手动开始时，后续轮询也不得校验或启动。"""
+    plugin, service = reseed.plugin, reseed.service
+    plugin._labelsafterseed = labels
+    plugin._skipverify = skipverify
+    plugin._auto_start = False
+    plugin._auto_rechecked = set()
+    torrent = {"hash": SEED_HASH, "tags": tags, "state": "stoppedDL", "progress": 0}
+    service.instance.get_torrents.return_value = ([torrent], False)
+
+    getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv")
+    plugin.check_recheck_service(service)
+    torrent.update(state="stoppedUP", progress=1)
+    plugin.check_recheck_service(service)
+
+    service.instance.get_torrents.assert_called_once_with(ids=[SEED_HASH])
+    service.instance.recheck_torrents.assert_not_called()
+    service.instance.start_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("skipverify, auto_start", [(False, False), (True, True)])
+def test_adopt_accepts_all_labels_with_extra_site_tag(reseed, skipverify, auto_start):
+    """标签顺序、空格和额外站点标签不影响正常补登。"""
+    plugin, service = reseed.plugin, reseed.service
+    plugin._labelsafterseed = "已整理, 辅种"
+    plugin._skipverify = skipverify
+    plugin._auto_start = auto_start
+    torrent = {"hash": SEED_HASH, "tags": "辅种, 站点A, 已整理", "state": "stoppedDL"}
+    service.instance.get_torrents.return_value = ([torrent], False)
+
+    getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv")
+
+    assert plugin._recheck_torrents["QB"] == [SEED_HASH]
+
+
+@pytest.mark.parametrize("tags, expected", [(["已整理"], []), ([" 辅种", "已整理"], [SEED_HASH])])
+def test_transmission_adoption_ignores_qb_skipverify(reseed, tags, expected):
+    """Transmission 同样要求完整标签，且不受仅限 qB 的跳检设置影响。"""
+    plugin = reseed.plugin
+    plugin._labelsafterseed = "已整理,辅种"
+    plugin._skipverify = True
+    plugin._auto_start = False
+    service = SimpleNamespace(type="transmission", name="TR")
+    torrent = SimpleNamespace(hashString=SEED_HASH, labels=tags, percent_done=0)
+
+    getattr(plugin, ADOPT)(service, torrent)
+
+    assert plugin._recheck_torrents.get("TR", []) == expected
+
+
 def test_existing_seeding_task_is_not_adopted(reseed):
     """已在做种的种子无需校验，避免反复打断正常做种。"""
     torrent = {"hash": SEED_HASH, "tags": "辅种", "state": "pausedUP"}
