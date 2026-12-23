@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -2083,25 +2084,21 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as e:
             logger.error(f"保存辅种历史失败：{e}")
 
-    def __hash_in_downloader(self, service: ServiceInfo, torrent_hash: str) -> bool:
+    def __lookup_torrents(self, service: ServiceInfo, torrent_hash: str) -> Optional[Sequence]:
         """
-        按站点种子自身的 hash 查询下载器，判断是否已经添加过
-
-        站点种子 hash 与目标不同时，目标 hash 的检查查不到它，不额外确认就会每轮重复提交。
-
-        :param service: 下载器服务
-        :param torrent_hash: 站点种子计算出的 info_hash
-        :return: 下载器中存在同 hash 任务时为 True
+        按哈希查重。空列表表示确认不存在，None 表示查询失败，仅跳过本次候选。
         """
-        if not torrent_hash:
-            return False
         try:
             result = service.instance.get_torrents(ids=[torrent_hash])
-            torrents = result[0] if isinstance(result, tuple) else result
-            return bool(torrents)
+            # 兼容直接返回任务列表的旧宿主。qB 的 TorrentInfoList 继承自 UserList。
+            torrents, error = result if isinstance(result, tuple) else (result, False)
+            if not error and isinstance(torrents, Sequence) and not isinstance(torrents, (str, bytes)):
+                return torrents
         except Exception as exc:
-            logger.debug(f"{service.name} 查询种子 {torrent_hash} 失败：{type(exc).__name__}")
-            return False
+            logger.debug(f"{service.name} 查询种子异常：{type(exc).__name__}")
+        self.__skip("下载器查重失败")
+        logger.warning(f"{service.name} 查重失败，本轮跳过种子 {torrent_hash}")
+        return None
 
     def __download(self, service: ServiceInfo, content: bytes,
                    save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
@@ -2261,9 +2258,15 @@ class IYUUAutoSeed(_PluginBase):
             logger.debug(f"{site_info.get('name')} 本轮已判定不可用，跳过剩余候选 ...")
             return False
         self.realtotal += 1
-        # 查询hash值是否已经在下载器中
+        target_hash = str(seed.get("info_hash") or "").strip().lower()
+        if not target_hash:
+            self.fail += 1
+            logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
+            return False
         downloader_obj = service.instance
-        torrent_info, _ = downloader_obj.get_torrents(ids=[seed.get("info_hash")])
+        torrent_info = self.__lookup_torrents(service, target_hash)
+        if torrent_info is None:
+            return False
         if torrent_info:
             logger.info(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
             self.exist += 1
@@ -2315,12 +2318,6 @@ class IYUUAutoSeed(_PluginBase):
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
         candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
-        target_hash = str(seed.get("info_hash") or "").lower()
-        if not target_hash:
-            # 没有目标 hash 就无法校验候选，宁可不添加
-            self.fail += 1
-            logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
-            return False
         content, error_msg, magnet_only = None, "", False
         fallback, fallback_hash, fallback_url = None, "", ""
         for index, candidate_url in enumerate(candidate_urls):
@@ -2348,7 +2345,10 @@ class IYUUAutoSeed(_PluginBase):
             error_msg = "候选种子与目标 info_hash 不一致"
         if not content and fallback:
             # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
-            if self.__hash_in_downloader(service, fallback_hash):
+            existing = self.__lookup_torrents(service, fallback_hash)
+            if existing is None:
+                return False
+            if existing:
                 logger.info(f"{site_info.get('name')} 站点种子 {fallback_hash} 已在下载器中，跳过重复添加 "
                             f"{self.__failure_context(seed, fallback_url)}")
                 self.exist += 1
