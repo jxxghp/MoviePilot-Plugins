@@ -6,6 +6,9 @@ qBittorrent 5.3+ 的 WebAPI 移除了 ``skip_checking`` 参数，跳过校验添
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
 
 from app.plugins.iyuuautoseed import IYUUAutoSeed
 
@@ -149,3 +152,77 @@ def test_transmission_checking_torrent_stays_in_queue():
     plugin = _plugin_with_queue("tr", ["l" * 40])
     plugin.check_recheck_service(service)
     assert plugin._recheck_torrents["tr"] == ["l" * 40]
+
+
+@pytest.mark.parametrize("failure", [([], True), (None, False)])
+def test_query_failure_keeps_queue_for_retry(failure):
+    """下载器查询失败时保留队列，恢复后正常起种。"""
+    queued = "a" * 40
+    plugin = _plugin_with_queue("oes", [queued])
+    service = _service([])
+    service.instance.get_torrents = Mock(side_effect=[
+        failure, ([_torrent(queued, "stoppedUP", 1)], False),
+    ])
+    plugin.check_recheck_service(service)
+    assert plugin._recheck_torrents["oes"] == [queued]
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents_calls == [[queued]]
+    assert not plugin._recheck_torrents["oes"]
+
+
+def test_failed_start_retries_only_stopped_torrents():
+    """启动请求失败后只保留未启动的任务，已在做种的照常出队。"""
+    queued, seeding = "a" * 40, "b" * 40
+    plugin = _plugin_with_queue("oes", [queued, seeding])
+    service = _service([_torrent(queued, "pausedUP", 1), _torrent(seeding, "uploading", 1)])
+    service.instance.start_torrents = Mock(side_effect=[False, True])
+    plugin.check_recheck_service(service)
+    assert plugin._recheck_torrents["oes"] == [queued]
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents.call_args_list == [call(ids=[queued])] * 2
+    assert not plugin._recheck_torrents["oes"]
+
+
+def test_failed_recheck_does_not_consume_attempt():
+    """补发校验被拒绝后允许重试，请求成功后仍只补发一次。"""
+    queued = "a" * 40
+    plugin = _plugin_with_queue("oes", [queued])
+    service = _service([_torrent(queued, "stoppedDL", 0)])
+    service.instance.recheck_torrents = Mock(side_effect=[False, True])
+    plugin.check_recheck_service(service)
+    assert queued not in plugin._auto_rechecked
+    plugin.check_recheck_service(service)
+    plugin.check_recheck_service(service)
+    assert service.instance.recheck_torrents.call_args_list == [call(ids=[queued])] * 2
+    assert queued in plugin._auto_rechecked
+
+
+def test_empty_result_only_removes_queried_torrents():
+    """成功查无任务时，保留查询期间新入队的种子。"""
+    missing, new = "a" * 40, "b" * 40
+    plugin = _plugin_with_queue("oes", [missing])
+    service = _service([])
+
+    def query(ids):
+        assert ids == [missing]
+        plugin._IYUUAutoSeed__add_recheck_torrents(service, new)
+        return [], False
+
+    service.instance.get_torrents = query
+    plugin.check_recheck_service(service)
+    assert plugin._recheck_torrents["oes"] == [new]
+
+
+def test_unrequested_torrents_are_not_started_or_rechecked():
+    """下载器返回额外任务时，不启动或校验队列外的暂停任务。"""
+    queued = "a" * 40
+    plugin = _plugin_with_queue("oes", [queued])
+    service = _service([
+        _torrent(queued, "checkingUP", 1),
+        _torrent("b" * 40, "stoppedUP", 1),
+        _torrent("c" * 40, "stoppedDL", 0),
+    ])
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents_calls == []
+    assert service.instance.recheck_torrents_calls == []
+    assert plugin._recheck_torrents["oes"] == [queued]

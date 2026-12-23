@@ -46,7 +46,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.39"
+    plugin_version = "2.40"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1800,24 +1800,31 @@ class IYUUAutoSeed(_PluginBase):
         # 需要检查的种子
         downloader = service.name
         downloader_obj = service.instance
-        recheck_torrents = self._recheck_torrents.get(downloader) or []
-        if not recheck_torrents:
+        pending = self._recheck_torrents.get(downloader)
+        if not pending:
             return
         logger.info(f"开始检查下载器 {downloader} 的校验任务 ...")
-        # 获取下载器中的种子状态
-        torrents, _ = downloader_obj.get_torrents(ids=recheck_torrents)
+        # 辅种仍可能并行追加任务，本轮只查询和更新取到的这段队列。
+        queried = pending.copy()
+        torrents, error = downloader_obj.get_torrents(ids=queried)
+        if error or torrents is None:
+            logger.info(f"下载器 {downloader} 查询校验任务失败，将在下次继续查询 ...")
+            return
         if torrents:
+            queried_hashes = set(queried)
             can_seeding_torrents = []
-            already_seeding_torrents = []
+            finished = set()
             need_recheck_torrents = []
             for torrent in torrents:
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
+                if hash_str not in queried_hashes:
+                    continue
                 if self.__can_seeding(torrent=torrent, dl_type=service.type):
                     can_seeding_torrents.append(hash_str)
                 elif self.__is_seeding(torrent=torrent, dl_type=service.type):
                     # 已在做种，无需再校验或开始，出队避免队列只增不减
-                    already_seeding_torrents.append(hash_str)
+                    finished.add(hash_str)
                 elif (service.type == "qbittorrent"
                       and torrent.get("state") in ("stoppedDL", "pausedDL")
                       and not torrent.get("progress")
@@ -1828,23 +1835,21 @@ class IYUUAutoSeed(_PluginBase):
                     need_recheck_torrents.append(hash_str)
             if can_seeding_torrents:
                 logger.info(f"共 {len(can_seeding_torrents)} 个任务校验完成，开始辅种 ...")
-                # 开始任务
-                downloader_obj.start_torrents(ids=can_seeding_torrents)
-            if can_seeding_torrents or already_seeding_torrents:
-                # 去除已经处理过的种子
-                self._recheck_torrents[downloader] = list(
-                    set(recheck_torrents).difference(
-                        set(can_seeding_torrents) | set(already_seeding_torrents)))
+                if downloader_obj.start_torrents(ids=can_seeding_torrents) is False:
+                    logger.warning(f"下载器 {downloader} 启动辅种失败，将在下次重试")
+                else:
+                    finished.update(can_seeding_torrents)
+            if finished:
+                pending[:len(queried)] = [h for h in queried if h not in finished]
             if need_recheck_torrents:
                 logger.info(f"共 {len(need_recheck_torrents)} 个任务未校验，自动补发校验 ...")
-                self._auto_rechecked.update(need_recheck_torrents)
-                downloader_obj.recheck_torrents(ids=need_recheck_torrents)
-        elif torrents is None:
-            logger.info(f"下载器 {downloader} 查询校验任务失败，将在下次继续查询 ...")
-            return
+                if downloader_obj.recheck_torrents(ids=need_recheck_torrents) is False:
+                    logger.warning(f"下载器 {downloader} 补发校验失败，将在下次重试")
+                else:
+                    self._auto_rechecked.update(need_recheck_torrents)
         else:
-            logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
-            self._recheck_torrents[downloader] = []
+            logger.info(f"下载器 {downloader} 中已不存在本轮查询的校验任务，移出队列 ...")
+            del pending[:len(queried)]
 
     def __clean_dead_cross_seeds(self):
         """
