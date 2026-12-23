@@ -48,7 +48,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.41"
+    plugin_version = "2.42"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1747,8 +1747,6 @@ class IYUUAutoSeed(_PluginBase):
             text += f"\n站点取种被拒或链接获取失败：{names}（请检查站点 Cookie、apikey 与下载链接配置）"
         if self._iyuu_aborted:
             reasons = {
-                "empty": "本轮 IYUU 未返回可辅种数据或无权限（官方语义视为错误），下一轮重试；"
-                         "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
                 "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
                 "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
                 "soft": "本轮因 IYUU 接口连续抖动超过容忍次数（2 次）中止，下一轮会重试",
@@ -1993,11 +1991,8 @@ class IYUUAutoSeed(_PluginBase):
             elif code == 0:
                 logger.warning(f"当前种子列表没有可辅种的站点：{msg}")
             elif code == 404:
-                # IYUU 官方 SDK 只认 code==0，业务 404 同样是错误；这里保留中止语义，
-                # 只把原因说清楚，不再笼统称为“接口异常”
-                logger.error(f"IYUU 未返回可辅种数据或无权限，本轮中止（官方语义视为错误）：{msg}")
-                self._iyuu_aborted = True
-                self._abort_reason = "empty"
+                # 业务 404 只表示本批 hash 未查到可辅种数据，50/批后空批次常见
+                logger.info(f"本批未查询到可辅种数据，跳过该批继续：{msg}")
             elif self.__iyuu_recoverable(code, msg):
                 # 时间戳过期与读超时属于可恢复抖动：跳过本批，下一批继续
                 pass
