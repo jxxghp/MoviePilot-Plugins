@@ -356,7 +356,7 @@ class CrossSeed(_PluginBase):
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
@@ -386,8 +386,8 @@ class CrossSeed(_PluginBase):
     # 退出事件
     _event = Event()
     _torrent_tags = ["已整理", "辅种"]
-    # 待校全种子hash清单
-    _recheck_torrents = {}
+    # 每个下载器待校验的种子哈希
+    _recheck_torrents: Dict[str, set[str]] = {}
     _is_recheck_running = False
     # 辅种缓存，出错的种子不再重复辅种，可清除
     _error_caches = []
@@ -547,12 +547,11 @@ class CrossSeed(_PluginBase):
 
                 # 关闭一次性开关
                 self._onlyonce = False
-                if self._scheduler.get_jobs():
-                    # 追加种子校验服务
-                    self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
-                    # 启动服务
-                    self._scheduler.print_jobs()
-                    self._scheduler.start()
+
+            # 定时辅种由宿主触发，也需要持续检查本批次尚未完成的校验任务。
+            self._scheduler.add_job(self.check_recheck, 'interval', minutes=3)
+            self._scheduler.print_jobs()
+            self._scheduler.start()
 
             if self._clearcache:
                 # 关闭清除缓存开关
@@ -1152,17 +1151,19 @@ class CrossSeed(_PluginBase):
         """
         定时检查下载器中种子是否校验完成，校验完成且完整的自动开始辅种
         """
-        if not self._recheck_torrents:
+        if not any(self._recheck_torrents.values()):
             return
         if self._is_recheck_running:
             return
         self._is_recheck_running = True
-        if not self.service_infos:
-            return
-        for service in self.service_infos.values():
-            # 需要检查的种子
-            self.check_recheck_service(service)
-        self._is_recheck_running = False
+        try:
+            services = self.service_infos
+            if not services:
+                return
+            for service in services.values():
+                self.check_recheck_service(service)
+        finally:
+            self._is_recheck_running = False
 
     def check_recheck_service(self, service: ServiceInfo):
         """
@@ -1171,32 +1172,31 @@ class CrossSeed(_PluginBase):
         # 需要检查的种子
         downloader = service.name
         downloader_obj = service.instance
-        recheck_torrents = self._recheck_torrents.get(downloader) or []
-        if not recheck_torrents:
+        pending = self._recheck_torrents.get(downloader)
+        if not pending:
             return
         logger.info(f"开始检查下载器 {downloader} 的校验任务 ...")
-        # 获取下载器中的种子状态
-        torrents, _ = downloader_obj.get_torrents(ids=recheck_torrents)
-        if torrents:
-            can_seeding_torrents = []
-            for torrent in torrents:
-                # 获取种子hash
-                hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
-                if self.__can_seeding(torrent=torrent, dl_type=service.type):
-                    can_seeding_torrents.append(hash_str)
-            if can_seeding_torrents:
-                logger.info(f"共 {len(can_seeding_torrents)} 个任务校验完成，开始辅种 ...")
-                # 开始任务
-                downloader_obj.start_torrents(ids=can_seeding_torrents)
-                # 去除已经处理过的种子
-                self._recheck_torrents[downloader] = list(
-                    set(recheck_torrents).difference(set(can_seeding_torrents)))
-        elif torrents is None:
+        # 只处理本轮查询的任务，保留查询期间新加入的种子。
+        queried = pending.copy()
+        torrents, error = downloader_obj.get_torrents(ids=list(queried))
+        if error or torrents is None:
             logger.info(f"下载器 {downloader} 查询校验任务失败，将在下次继续查询 ...")
             return
-        else:
-            logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
-            self._recheck_torrents[downloader] = []
+        if not torrents:
+            pending.difference_update(queried)
+            return
+
+        can_seeding_torrents = []
+        for torrent in torrents:
+            hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
+            if hash_str in queried and self.__can_seeding(torrent=torrent, dl_type=service.type):
+                can_seeding_torrents.append(hash_str)
+        if can_seeding_torrents:
+            logger.info(f"共 {len(can_seeding_torrents)} 个任务校验完成，开始辅种 ...")
+            if downloader_obj.start_torrents(ids=can_seeding_torrents) is False:
+                logger.warning(f"下载器 {downloader} 启动辅种失败，将在下次重试")
+                return
+            pending.difference_update(can_seeding_torrents)
 
     def __seed_torrents(self, hash_strs: list, service: ServiceInfo):
         """
@@ -1501,9 +1501,7 @@ class CrossSeed(_PluginBase):
     def __add_recheck_torrents(self, service: ServiceInfo, download_id: str):
         """将新任务追加到对应下载器的校验队列。"""
         logger.info(f"添加校验检查任务：{download_id} ...")
-        if not self._recheck_torrents.get(service.name):
-            self._recheck_torrents[service.name] = []
-        self._recheck_torrents[service.name].append(download_id)
+        self._recheck_torrents.setdefault(service.name, set()).add(download_id)
 
     @staticmethod
     def __get_hash(torrent: Any, dl_type: str):
