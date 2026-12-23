@@ -602,11 +602,11 @@ def test_info_hash_ignores_lookalike_keys():
     (502, "bad gateway", True, "api"),
     (None, "网络错误", True, "api"),
     (-1, "未知业务码", True, "api"),                # 未知码按接口失败处理，不静默跳过
-    (404, "未查询到可辅种数据", True, "empty"),     # 官方 SDK 只认 code==0，业务 404 同样是错误
+    (404, "未查询到可辅种数据", False, None),       # 业务 404 只表示本批无数据，不中止整轮
     (400, "请求IYUU失败，状态码：400，返回信息：时间戳已过期", False, None),  # 可恢复抖动只跳本批
 ])
 def test_iyuu_failure_aborts_round(code, msg, aborted, reason):
-    """code==0 不算故障；鉴权、限流、5xx 与业务 404 都要中止本轮。"""
+    """code==0 与业务 404 不算故障；鉴权、限流与 5xx 都要中止本轮。"""
     plugin = _plugin()
     plugin._token = "token"
     plugin._auto_downloader = None
