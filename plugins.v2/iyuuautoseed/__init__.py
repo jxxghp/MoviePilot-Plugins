@@ -1821,6 +1821,9 @@ class IYUUAutoSeed(_PluginBase):
                 if hash_str not in queried_hashes:
                     continue
                 if self.__can_seeding(torrent=torrent, dl_type=service.type):
+                    # 暂停做种也可能只完成了勾选的文件。未确认整种完整时留队，不按已做种出队。
+                    if service.type == "qbittorrent" and not self.__qb_recheck_complete(torrent, downloader_obj):
+                        continue
                     can_seeding_torrents.append(hash_str)
                 elif self.__is_seeding(torrent=torrent, dl_type=service.type):
                     # 已在做种，无需再校验或开始，出队避免队列只增不减
@@ -2511,6 +2514,29 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as e:
             logger.warning(f"获取种子分类失败：{e}")
             return []
+
+    @staticmethod
+    def __qb_recheck_complete(torrent: Any, downloader: Any) -> bool:
+        """启动前确认整种完整，不能只看勾选文件的进度或网络可用性。"""
+        if torrent.get("progress") != 1 or torrent.get("amount_left") != 0:
+            return False
+        if "pieces_num" in torrent or "pieces_have" in torrent:
+            pieces = torrent.get("pieces_num")
+            return isinstance(pieces, int) and pieces > 0 and torrent.get("pieces_have") == pieces
+
+        # 旧版 qB 不返回分片数。填充文件计入 total_size 但不计入 completed，
+        # 仅在字节数有差异时查询实际文件，避免误拦带填充的完整种子。
+        total, completed = torrent.get("total_size"), torrent.get("completed")
+        if not isinstance(total, int) or not isinstance(completed, int) or not 0 < completed <= total:
+            return False
+        if completed == total:
+            return True
+        try:
+            files = downloader.get_files(torrent["hash"])
+            return bool(files) and all(file.get("progress") == 1 for file in files)
+        except Exception as err:
+            logger.warning(f"核对辅种文件进度失败，将在下次重试：{err}")
+            return False
 
     @staticmethod
     def __can_seeding(torrent: Any, dl_type: str):

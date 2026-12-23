@@ -15,7 +15,9 @@ from app.plugins.iyuuautoseed import IYUUAutoSeed
 
 def _torrent(hash_str, state, progress):
     """构造 qBittorrent 风格的种子信息字典。"""
-    return {"hash": hash_str, "state": state, "progress": progress}
+    completed = int(65536 * progress)
+    return {"hash": hash_str, "state": state, "progress": progress,
+            "total_size": 65536, "completed": completed, "amount_left": 65536 - completed}
 
 
 def _service(torrents):
@@ -65,6 +67,62 @@ def test_completed_torrent_is_started_without_extra_recheck():
     assert service.instance.start_torrents_calls == [["b" * 40]]
     assert service.instance.recheck_torrents_calls == []
     assert plugin._recheck_torrents["oes"] == []
+
+
+def test_selected_files_complete_waits_for_all_pieces():
+    """勾选文件已完成也可能缺片，同批带填充的完整孤本仍能正常启动。"""
+    partial, full = "a" * 40, "b" * 40
+    torrent = dict(_torrent(partial, "stoppedUP", 1), completed=32768, pieces_have=2, pieces_num=4)
+    padded = dict(_torrent(full, "stoppedUP", 1), completed=60000, pieces_have=4, pieces_num=4,
+                  availability=0)
+    service = _service([torrent, padded])
+    service.instance.get_files = Mock()
+    plugin = _plugin_with_queue("oes", [partial, full])
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents_calls == [[full]]
+    assert plugin._recheck_torrents["oes"] == [partial]
+
+    torrent.update(completed=65536, pieces_have=4)
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents_calls == [[full], [partial]]
+    assert not plugin._recheck_torrents["oes"]
+    assert service.instance.recheck_torrents_calls == []
+    service.instance.get_files.assert_not_called()
+
+
+@pytest.mark.parametrize("fields", [
+    {"progress": 0.9}, {"amount_left": 1}, {"pieces_num": 0, "pieces_have": 0},
+    {"pieces_num": 4}, {"completed": None}, {"total_size": 0, "completed": 0},
+])
+def test_inconsistent_stopped_upload_is_not_started(fields):
+    """停止做种状态不能覆盖不完整或无效的校验数据。"""
+    queued = "a" * 40
+    service = _service([{**_torrent(queued, "stoppedUP", 1), **fields}])
+    plugin = _plugin_with_queue("oes", [queued])
+    plugin.check_recheck_service(service)
+    assert not service.instance.start_torrents_calls
+    assert not service.instance.recheck_torrents_calls
+    assert plugin._recheck_torrents["oes"] == [queued]
+
+
+def test_legacy_qb_checks_files_only_for_ambiguous_size():
+    """旧版 qB 无分片数，字节差异可能来自未选文件或填充，查不到时下轮再判。"""
+    queued, full = "a" * 40, "b" * 40
+    service = _service([dict(_torrent(queued, "pausedUP", 1), completed=60000),
+                        _torrent(full, "pausedUP", 1)])
+    service.instance.get_files = Mock(side_effect=[
+        [{"progress": 1}, {"progress": 0}], None, TimeoutError(), [{"progress": 1}, {"progress": 1}],
+    ])
+    plugin = _plugin_with_queue("oes", [queued, full])
+    for _ in range(3):
+        plugin.check_recheck_service(service)
+        assert service.instance.start_torrents_calls == [[full]]
+        assert plugin._recheck_torrents["oes"] == [queued]
+    plugin.check_recheck_service(service)
+    assert service.instance.start_torrents_calls == [[full], [queued]]
+    assert service.instance.get_files.call_args_list == [call(queued)] * 4
+    assert service.instance.recheck_torrents_calls == []
+    assert not plugin._recheck_torrents["oes"]
 
 
 def test_checking_or_partial_torrents_are_left_alone():
