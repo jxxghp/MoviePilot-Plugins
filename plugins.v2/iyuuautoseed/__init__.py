@@ -24,6 +24,7 @@ from app.helper.sites import SitesHelper
 from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.plugins import _PluginBase
+from app.plugins.iyuuautoseed import hardlink_helper
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
 from app.schemas import NotificationType, ServiceInfo
 from app.schemas.types import EventType
@@ -46,7 +47,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.39"
+    plugin_version = "2.42"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -138,6 +139,12 @@ class IYUUAutoSeed(_PluginBase):
     _labelsafterseed = None
     _categoryafterseed = None
     _addhosttotag = False
+    # 硬链接模式（仅 QB 有效）：把原种文件硬链接到独立目录树再添加辅种，原种与辅种互不影响
+    _use_hardlinks = False
+    # 硬链接根目录，逗号分隔多个
+    _hardlink_base_dir = None
+    # 硬链接目录分类：flat 平铺 / by-tracker 按站点 / by-instance 按下载器
+    _hardlink_dir_preset = "flat"
     _size = None
     _clearcache = False
     _auto_start = False
@@ -225,6 +232,10 @@ class IYUUAutoSeed(_PluginBase):
             self._auto_category = config.get("auto_category")
             self._auto_start = config.get("auto_start")
             self._reuse_save_path = config.get("reuse_save_path", True)
+            self._use_hardlinks = bool(config.get("use_hardlinks"))
+            self._hardlink_base_dir = config.get("hardlink_base_dir")
+            preset = config.get("hardlink_dir_preset")
+            self._hardlink_dir_preset = preset if preset in hardlink_helper.PRESETS else "flat"
             self._addhosttotag = config.get("addhosttotag")
             try:
                 self._size = float(config.get("size")) if config.get("size") else 0
@@ -771,6 +782,65 @@ class IYUUAutoSeed(_PluginBase):
                     },
                     {
                         'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 3
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'use_hardlinks',
+                                            'label': '硬链接模式(仅QB有效)',
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 5
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
+                                            'model': 'hardlink_base_dir',
+                                            'label': '硬链接根目录',
+                                            'placeholder': '下载器与MoviePilot一致的路径,逗号分隔多个'
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSelect',
+                                        'props': {
+                                            'model': 'hardlink_dir_preset',
+                                            'label': '硬链接目录组织',
+                                            'items': [
+                                                {'title': '平铺(根目录/种子名)', 'value': 'flat'},
+                                                {'title': '按站点(根目录/站点名/种子名)', 'value': 'by-tracker'},
+                                                {'title': '按下载器(根目录/下载器名/种子名)', 'value': 'by-instance'}
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
                         'props': {
                             'style': {
                                 'margin-top': '12px'
@@ -825,6 +895,9 @@ class IYUUAutoSeed(_PluginBase):
             "auto_category": False,
             "auto_start": False,
             "reuse_save_path": True,
+            "use_hardlinks": False,
+            "hardlink_base_dir": "",
+            "hardlink_dir_preset": "flat",
             "cron": "",
             "dead_seed_protect_hours": 6,
             "dead_seed_clean": False,
@@ -864,6 +937,9 @@ class IYUUAutoSeed(_PluginBase):
             "auto_category": self._auto_category,
             "auto_start": self._auto_start,
             "reuse_save_path": self._reuse_save_path,
+            "use_hardlinks": self._use_hardlinks,
+            "hardlink_base_dir": self._hardlink_base_dir,
+            "hardlink_dir_preset": self._hardlink_dir_preset,
             "size": self._size,
             "success_caches": self._success_caches,
             "error_caches": self._error_caches,
@@ -2000,7 +2076,10 @@ class IYUUAutoSeed(_PluginBase):
                     continue
                 # 同一原种只查一次。主辅分离时文件清单必须从原下载器读取。
                 target = auto_service or service
-                if self._reuse_save_path and service.type == target.type == "qbittorrent" and source_files is None:
+                # 硬链接模式必须拿到原种文件清单与保存目录，不受沿用原种路径开关影响
+                need_files = (self._reuse_save_path or self._use_hardlinks) \
+                    and service.type == target.type == "qbittorrent" and source_files is None
+                if need_files:
                     try:
                         files = service.instance.get_files(current_hash)
                         source_files = {f["name"]: f["size"] for f in files or []}
@@ -2099,7 +2178,13 @@ class IYUUAutoSeed(_PluginBase):
             return False
 
     def __download(self, service: ServiceInfo, content: bytes,
-                   save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
+                   save_path: str, save_category: str, site_name: str,
+                   hardlink: bool = False) -> Tuple[Optional[str], bool]:
+        """
+        添加下载任务
+        :param hardlink: 硬链接模式，保存路径为已建好的目录树根，添加时同样关闭自动种子管理
+        :return: 任务标识与任务是否已提交到下载器；已提交但未取到标识时不应记入失败缓存
+        """
 
         torrent_tags = self._labelsafterseed.split(',')
 
@@ -2107,10 +2192,6 @@ class IYUUAutoSeed(_PluginBase):
         if self._addhosttotag:
             torrent_tags.append(site_name)
 
-        """
-        添加下载任务
-        :return: 任务标识与任务是否已提交到下载器；已提交但未取到标识时不应记入失败缓存
-        """
         if service.type == "qbittorrent":
             # 生成随机Tag
             tag = StringUtils.generate_random_str(10)
@@ -2120,7 +2201,7 @@ class IYUUAutoSeed(_PluginBase):
             # 沿用原种保存路径：强制关闭 qB 自动种子管理(ATM)。
             # 开启自动分类管理时 ATM 会覆盖 save_path，辅种落到分类目录而非原种路径，
             # 原种文件不复用即表现为“文件丢失”。
-            force_reuse = bool(self._reuse_save_path)
+            force_reuse = bool(self._reuse_save_path) or hardlink
             added, torrent_ids = service.instance.add_torrent(content=content,
                                                               download_dir=save_path,
                                                               is_paused=True,
@@ -2393,13 +2474,43 @@ class IYUUAutoSeed(_PluginBase):
                 self.__skip("辅种文件清单不匹配")
                 return False
 
+        hardlink = bool(self._use_hardlinks) and service.type == "qbittorrent"
+        if self._use_hardlinks and not hardlink:
+            logger.warning(f"{service.name} 不是 QB 下载器，硬链接模式仅支持 QB，按普通方式辅种")
+        hardlink_dir = ""
+        if hardlink:
+            if source_files is None:
+                logger.warning(f"{site_info.get('name')} 硬链接模式需要从 QB 原种读取文件清单，"
+                               f"跳过本次添加 {target_hash}")
+                self.__skip("硬链接原种文件清单不可用")
+                return False
+            candidate_files = Torrent.from_string(content).files
+            group = {"by-tracker": site_info.get("name"),
+                     "by-instance": service.name}.get(self._hardlink_dir_preset, "")
+            hardlink_dir, reason = hardlink_helper.build_tree(
+                files={f.name.replace(os.sep, "/"): f.length for f in candidate_files},
+                torrent_name=self.__torrent_name(content, candidate_files),
+                info_hash=target_hash,
+                source_path=save_path or "",
+                base_dirs=hardlink_helper.parse_base_dirs(self._hardlink_base_dir),
+                group=str(group or ""))
+            if not hardlink_dir:
+                # 目录树没建成就不添加，交回普通模式会因目录结构与原种不同而缺文件。
+                # 属于配置或文件系统问题，不记种子失败
+                logger.error(f"{site_info.get('name')} 创建硬链接目录树失败，跳过本次添加 {target_hash}：{reason}")
+                self.__skip("硬链接创建失败")
+                return False
+            logger.info(f"硬链接目录树已创建：{hardlink_dir}")
+            save_path = hardlink_dir
+
         # 添加下载，辅种任务默认暂停
         logger.info(f"{site_info.get('name')} 开始添加下载任务，种子：{seed.get('torrent_id')} ...")
         download_id, added = self.__download(service=service,
                                              content=content,
                                              save_path=save_path,
                                              save_category=save_category,
-                                             site_name=site_info.get("name"))
+                                             site_name=site_info.get("name"),
+                                             hardlink=hardlink)
         if not download_id:
             # 下载失败
             if not added:
@@ -2417,7 +2528,8 @@ class IYUUAutoSeed(_PluginBase):
             self.__clear_site_failure(site_domain)
             self._site_ok.add(site_domain)
             if service.type == "qbittorrent":
-                if self._skipverify:
+                # 硬链接与原种共用数据，跳过校验后一旦被下载器判缺块会经链接改写原种文件
+                if self._skipverify and not hardlink:
                     if self._auto_start:
                         logger.info(f"{download_id} 跳过校验，开启自动开始，注意观察种子的完整性")
                         self.__add_recheck_torrents(service, download_id)
@@ -2468,6 +2580,15 @@ class IYUUAutoSeed(_PluginBase):
             self.__add_recheck_torrents(service, hash_str)
         except Exception as err:
             logger.warning(f"补登校验队列失败：{err}")
+
+    @staticmethod
+    def __torrent_name(content: bytes, files: Any) -> str:
+        """取辅种种子名，取不到时退化为首个文件的顶层目录名"""
+        try:
+            return Torrent.from_string(content).name or ""
+        except Exception:
+            names = [str(f.name).replace(os.sep, "/").split("/")[0] for f in files or []]
+            return names[0] if names else ""
 
     @staticmethod
     def __get_hash(torrent: Any, dl_type: str):
