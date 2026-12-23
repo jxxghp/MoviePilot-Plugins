@@ -44,7 +44,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.20"
+    plugin_version = "3.0.21"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -1818,8 +1818,9 @@ class AutoSignIn(_PluginBase):
 
                 signin_message = "\n".join([f'【{s[0]}】{s[1]}' for s in signin_message if s])
                 if type_str == "签到":
-                    result_counts = (f"确认签到成功: {sum(s.success for s in notify_status)} \n"
-                                     f"仅确认登录: {sum(s.logged_in and not s.success for s in notify_status)} \n")
+                    result_counts = (f"登录成功: {sum(s.logged_in for s in notify_status)} \n"
+                                     f"确认签到成功: {sum(s.success for s in notify_status)} \n"
+                                     f"仅登录·未签到: {sum(s.logged_in and not s.success for s in notify_status)} \n")
                 else:
                     result_counts = f"确认登录成功: {sum(s.success for s in notify_status)} \n"
                 result_counts += f"登录或访问失败: {sum(not s.completed for s in notify_status)} \n"

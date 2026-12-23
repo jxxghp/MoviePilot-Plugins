@@ -108,6 +108,7 @@ def build_template_vars(day: str, action: str, results: List[SiteResult],
         "total": total,
         "executed": len(results),
         "succeeded": sum(1 for result in results if result.success),
+        "login_succeeded": sum(1 for result in results if result.logged_in),
         "login_only": sum(1 for result in results if result.logged_in and not result.success),
         "failed": sum(1 for result in results if not result.completed),
         "retry_count": len(retry_ids),
@@ -124,13 +125,19 @@ def build_notification_content(day: str, action: str, results: List[SiteResult],
     success_label = "确认签到" if action == "签到" else "确认登录"
     mode_label = f"自动{action}" if action == "签到" else "模拟登录"
     login_label = "仅确认登录 · 签到未确认" if action == "签到" else "仅确认登录访问"
+    # 登录成功包含确认签到与仅登录两种情况，单独列示便于判断是否登录失败。
+    login_succeeded = sum(1 for result in results if result.logged_in)
     fields = [
         NotificationField("日期", day),
         NotificationField("方式", mode_label),
         NotificationField("已选", f"{total} 个"),
         NotificationField("本次", f"{len(results)} 个"),
+    ]
+    if action == "签到":
+        fields.append(NotificationField("登录成功", f"{login_succeeded} 个"))
+    fields += [
         NotificationField(success_label, f"{len(succeeded)} 个"),
-        NotificationField("仅登录", f"{len(login_only)} 个"),
+        NotificationField("仅登录·未签到" if action == "签到" else "仅登录", f"{len(login_only)} 个"),
         NotificationField("失败", f"{len(failed)} 个"),
         NotificationField("下次执行", f"{len(retry_ids)} 个"),
     ]
@@ -170,8 +177,9 @@ def build_notification_types() -> List[PluginNotificationType]:
         "全部签到数量: 3 \n"
         "本次签到数量: 3 \n"
         "下次签到数量: 1 \n"
+        "登录成功: 2 \n"
         "确认签到成功: 1 \n"
-        "仅确认登录: 1 \n"
+        "仅登录·未签到: 1 \n"
         "登录或访问失败: 1 \n"
         "【示例站B】登录成功，签到未确认\n"
         "【示例站A】签到成功\n"
