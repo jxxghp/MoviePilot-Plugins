@@ -6,7 +6,8 @@ import re
 import stat
 import time
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse
@@ -40,6 +41,31 @@ except ImportError:  # 旧宿主无统一解析函数
         return ua or (configured_ua or "").strip() or default_ua
 
 
+class _EnclosureRateLimited(Exception):
+    """获取下载链接遇到 HTTP 429，停止尝试备用地址和详情页。"""
+
+    def __init__(self, until: Optional[float]):
+        super().__init__("HTTP 429")
+        self.until = until
+
+
+def _check_enclosure_limit(response: Any) -> None:
+    """requests 的 429 响应布尔值为假，需在判断无响应或尝试备用地址前处理。"""
+    if getattr(response, "status_code", None) != 429:
+        return
+    value = str((getattr(response, "headers", None) or {}).get("Retry-After", "")).strip()
+    until = None
+    try:
+        if re.fullmatch(r"[0-9]+", value):
+            until = time.time() + int(value)
+        elif value:
+            date = parsedate_to_datetime(value)
+            until = (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass  # 无效的 Retry-After 由调用方按默认窗口处理
+    raise _EnclosureRateLimited(until)
+
+
 class IYUUAutoSeed(_PluginBase):
     # 插件名称
     plugin_name = "IYUU自动辅种"
@@ -48,7 +74,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.43"
+    plugin_version = "2.44"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1571,7 +1597,7 @@ class IYUUAutoSeed(_PluginBase):
             if self._event.is_set():
                 return
             name = site_info.get("name") or domain
-            if self.__site_held(domain) or domain in self._site_down:
+            if self.__site_held(domain) or domain in self._site_down or not self.__site_cooldown_ready(domain):
                 continue
             if self.__site_healthy(site_info, domain) is not True:
                 note = self.__dict__.get("_site_probe_note", {}).get(domain) or "无返回说明"
@@ -1612,7 +1638,9 @@ class IYUUAutoSeed(_PluginBase):
         self._site_skips = {}
         self._repeat_skip_logs = {}
         self._site_round_counts = {}
-        self._site_cooldown = {}
+        # 站点要求的等待时间可能跨轮，下一轮预检也要遵守尚未到期的窗口。
+        now = time.time()
+        self._site_cooldown = {domain: until for domain, until in self._site_cooldown.items() if until > now}
         # 站点连接测试结果按轮缓存，每站每轮最多测一次
         self._site_healthy = {}
         self._site_probe_note = {}
@@ -2409,9 +2437,20 @@ class IYUUAutoSeed(_PluginBase):
             logger.debug(f"{site_info.get('name')} 本轮请求数已达上限，剩余候选留到下一轮 ...")
             return False
         # 下载种子
-        torrent_url, use_cookie = self.__get_download_url(seed=seed,
-                                                          site=site_info,
-                                                          base_url=download_page)
+        try:
+            torrent_url, use_cookie = self.__get_download_url(seed=seed, site=site_info, base_url=download_page)
+        except _EnclosureRateLimited as exc:
+            if exc.until is None:
+                self.__mark_rate_limited(site_domain)
+            else:
+                self._site_cooldown[site_domain] = exc.until
+            site_label = site_info.get('name') or site_domain
+            if self.__skip_site("站点流控触发", site_label):
+                logger.info(f"{site_info.get('name')} 获取下载链接遇到 HTTP 429，本轮跳过该站剩余候选")
+            elif self.__repeat_skip_log_ready(site_label):
+                times = ((self.__dict__.get("_site_skips") or {}).get(site_label) or {}).get("站点流控触发") or 0
+                logger.info(f"{site_info.get('name')} 获取下载链接再次遇到 HTTP 429（本轮第 {times} 次），本轮跳过该站剩余候选")
+            return False
         if not torrent_url:
             # 拿不到取种链接：凭据问题整站停手，其余交给统一判定，避免同一个种子每轮重打
             reason = self._enclosure_error or "未获取到取种链接"
@@ -2798,6 +2837,7 @@ class IYUUAutoSeed(_PluginBase):
                         'Authorization': f'Bearer {access_token}'
                     }
                 ).post_res(f"{api_base}/{path.lstrip('/').replace('{}', str(tid))}", json={})
+                _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"站点获取签名下载链接失败：{tid}（{api_base}）")
                     self._enclosure_error = f"下载链接接口无响应：{api_base}"
@@ -2844,6 +2884,7 @@ class IYUUAutoSeed(_PluginBase):
                                    headers={'Accept': 'application/json, text/plain, */*',
                                             'x-api-key': apikey}
                                    ).post_res(f"{api_base}/{path.lstrip('/')}", params={'id': tid})
+                _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"获取种子下载链接失败：{tid}（{api_base}）")
                     self._enclosure_error = f"下载链接接口无响应：{api_base}"
@@ -2923,6 +2964,8 @@ class IYUUAutoSeed(_PluginBase):
                 return None
             download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
+        except _EnclosureRateLimited:
+            raise
         except Exception as e:
             logger.warn(
                 f"{site.get('name')} URL 转换失败（{str(e)}）：site_url={site.get('url')}，"
@@ -3230,6 +3273,7 @@ class IYUUAutoSeed(_PluginBase):
                            ua=self.__site_ua(site),
                            proxies=settings.PROXY if site.get("proxy") else None
                            ).get_res(url=f"{site_url}/")
+        _check_enclosure_limit(res)
         text = getattr(res, "text", "") or ""
         # 页面上的下载链接形如 torrents/download/123.<rsskey>
         for pattern in (r"/rss/\d+\.(\w+)", r"rsskey=(\w{8,})", r"download/\d+\.(\w{8,})"):
@@ -3270,6 +3314,7 @@ class IYUUAutoSeed(_PluginBase):
                 ua=self.__site_ua(site)
             ).post_res(f"{site_url}/api/v1/torrent/search",
                        json={"keyword": keyword, "page_number": 0, "page_size": 50, "visible": 1})
+            _check_enclosure_limit(res)
             if not res:
                 logger.warn(f"{site.get('name')} 下载凭证接口无响应：{seed.get('torrent_id')}")
                 return None
@@ -3342,6 +3387,7 @@ class IYUUAutoSeed(_PluginBase):
                 ua=self.__site_ua(site),
                 proxies=settings.PROXY if site.get("proxy") else None
             ).get_res(url=page_url)
+            _check_enclosure_limit(res)
             if res is None or res.status_code not in (200, 500):
                 logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
                 return []
@@ -3368,6 +3414,8 @@ class IYUUAutoSeed(_PluginBase):
             candidates.sort(key=lambda item: 0 if self.__has_download_credential(item) else 1)
             logger.info(f"获取种子下载链接成功，候选 {len(candidates)} 条")
             return candidates[:self._page_candidate_limit]
+        except _EnclosureRateLimited:
+            raise
         except Exception as e:
             logger.warn(f"获取种子下载链接失败：{str(e)}")
             return []

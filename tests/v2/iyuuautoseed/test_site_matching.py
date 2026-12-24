@@ -2,10 +2,12 @@
 
 import hashlib
 import time
+from email.utils import formatdate
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from requests import Response
 
 from app.plugins import iyuuautoseed
 from app.plugins.iyuuautoseed import IYUUAutoSeed
@@ -213,6 +215,100 @@ def test_quota_wording_without_status_skips_round(reseed):
 
     assert reseed.plugin._site_cooldown == {}
     assert reseed.plugin._permanent_error_caches == {}
+
+
+@pytest.mark.parametrize("template, method", [
+    ("download.php?hash={hash}", "get_res"),
+    ("torrents/download/{id}.{rsskey}", "get_res"),
+    ("api/torrent/genDlToken", "post_res"),
+    ("v1/api/torrents/{}/download-link", "post_res"),
+    ("download.php?id={id}&hash={hash}", "post_res"),
+])
+def test_enclosure_429_stops_fallback_without_penalizing_seed(reseed, template, method):
+    """取链接遇 429 即停，不换端点、不回退详情页、不记种子或凭据失败。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    plugin._hash_names = {SEED_HASH: "Example title"}
+    plugin._rss_keys = {}
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org", "url": "https://www.example.org/",
+        "apikey": "test-key",
+    }
+    # requests 的 429 响应布尔值为假，仍需区分限流与无响应。
+    response = Response()
+    response.status_code = 429
+    response.headers["Retry-After"] = "90"
+    request = reseed.request.return_value
+    request.get_res.return_value = request.post_res.return_value = response
+
+    assert not _download(reseed, "example.org", template)
+    assert not _download(reseed, "example.org", template)
+    assert getattr(request, method).call_count == 1
+    assert request.get_res.call_count + request.post_res.call_count == 1
+    reseed.torrent.download_torrent.assert_not_called()
+    reseed.service.instance.add_torrent.assert_not_called()
+    assert not plugin._api_bases
+    assert not plugin._site_down and not plugin._credential_sites and not plugin._site_fail_streak
+    assert not plugin._permanent_error_caches and not plugin._error_caches
+    assert plugin._site_cooldown["example.org"] > time.time()
+    assert plugin._site_skips["示例站"] == {"站点流控触发": 1, "站点流控冷却": 1}
+
+
+@pytest.mark.parametrize("header, delay", [
+    ("90", 90), (formatdate(1700007200, usegmt=True), 7200), (None, 30), ("bad", 30),
+])
+def test_enclosure_429_cooldown_expires_per_site(reseed, monkeypatch, header, delay):
+    """按秒数或 HTTP 日期冷却，缺失或无效时使用默认窗口，其他站仍可取种。"""
+    now = 1700000000
+    monkeypatch.setattr(iyuuautoseed, "time", SimpleNamespace(time=lambda: now))
+    plugin = reseed.plugin
+    plugin._sites = [6, 7]
+    reseed.sites.get_indexer.side_effect = lambda domain: {
+        "id": 6 if domain == "example.org" else 7, "name": domain,
+        "domain": domain, "url": f"https://{domain}/", "apikey": "test-key",
+    }
+    plugin._site_healthy["example.org"] = True
+    response = Response()
+    response.status_code = 429
+    if header is not None:
+        response.headers["Retry-After"] = header
+    ok = Mock(status_code=200)
+    ok.json.return_value = {"data": "https://download.example/torrent"}
+    request = reseed.request.return_value
+    request.post_res.side_effect = [response, ok, ok]
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert not _download(reseed, "example.org")
+    assert plugin._site_cooldown == {"example.org": now + delay}
+    assert _download(reseed, "example.net")
+    now += delay - 1
+    assert not _download(reseed, "example.org")
+    now += 1
+    assert _download(reseed, "example.org")
+    assert not plugin._site_cooldown
+    assert request.post_res.call_count == 3
+
+
+def test_unexpired_cooldown_survives_new_round_and_skips_precheck(reseed, monkeypatch):
+    """下一轮早于冷却到期时，连通性预检也不能提前请求该站。"""
+    plugin = reseed.plugin
+    plugin._notify = False
+    until = time.time() + 3600
+    plugin._site_cooldown = {"example.org": until, "expired.example": time.time() - 1}
+    plugin.iyuu_helper._sites = {3: {"base_url": "example.org", "download_page": "download.php?id={}"}}
+    reseed.sites.get_indexer.return_value = {"id": 6, "url": "https://example.org/"}
+    reseed.service.instance.get_completed_torrents.return_value = []
+    monkeypatch.setattr(type(plugin), "service_infos", property(lambda self: {"TR": reseed.service}))
+    monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__report_sids", lambda: [3])
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__site_healthy", probe)
+
+    plugin.auto_seed()
+    plugin._IYUUAutoSeed__precheck_sites({"hash": {"torrent": [reseed.seed]}})
+    probe.assert_not_called()
+    assert plugin._site_cooldown == {"example.org": until}
 
 
 def test_api_falls_back_to_iyuu_host(reseed):
