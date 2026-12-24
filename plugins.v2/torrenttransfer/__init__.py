@@ -7,7 +7,6 @@ from typing import Any, List, Dict, Tuple, Optional, Union
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from bencode import bdecode, bencode
 from qbittorrentapi import TorrentDictionary
 
 from app.core.config import settings
@@ -28,7 +27,7 @@ class TorrentTransfer(_PluginBase):
     # 插件图标
     plugin_icon = "seed.png"
     # 插件版本
-    plugin_version = "1.10.3"
+    plugin_version = "1.10.4"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -675,6 +674,9 @@ class TorrentTransfer(_PluginBase):
         开始转移做种
         """
         logger.info("开始转移做种任务 ...")
+
+        # 延迟导入，避免未预装 fast-bencode 的 MoviePilot Lite 环境加载插件失败
+        from bencode import bdecode, bencode
 
         if not self.__validate_config():
             return

@@ -12,7 +12,6 @@ import pytz
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from bencode import bdecode, bencode
 
 from app.core.config import settings
 from app.core.event import eventmanager
@@ -174,6 +173,8 @@ class TorInfo:
     def from_data(data: bytes) -> Tuple[Optional[Any], Optional[str]]:
         """解析种子元数据并计算内容身份与分片指纹。"""
         try:
+            # 延迟导入，避免未预装 fast-bencode 的 MoviePilot Lite 环境加载插件失败
+            from bencode import bdecode, bencode
             torrent = bdecode(data)
             info = torrent["info"]
             pieces = info["pieces"]
@@ -356,7 +357,7 @@ class CrossSeed(_PluginBase):
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
