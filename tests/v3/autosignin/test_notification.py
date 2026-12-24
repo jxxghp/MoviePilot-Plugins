@@ -28,16 +28,22 @@ def test_notification_counts_groups_and_retry(action):
     login_label = "仅确认登录 · 签到未确认" if action == "签到" else "仅确认登录访问"
 
     assert content.title == f"站点自动{action}"
-    assert [(field.label, field.value) for field in content.fields] == [
+    expected_fields = [
         ("日期", "2026-10-14"),
         ("方式", mode_label),
         ("已选", "5 个"),
         ("本次", "3 个"),
+    ]
+    # 签到结果单独显示「登录成功」，并明确「仅登录·未签到」只统计登录成功但未确认签到的站点。
+    if action == "签到":
+        expected_fields.append(("登录成功", "2 个"))
+    expected_fields += [
         (success_label, "1 个"),
-        ("仅登录", "1 个"),
+        ("仅登录·未签到" if action == "签到" else "仅登录", "1 个"),
         ("失败", "1 个"),
         ("下次执行", "2 个"),
     ]
+    assert [(field.label, field.value) for field in content.fields] == expected_fields
     assert all(field.full_width is False for field in content.fields)
     assert [(block.title, block.collapsed) for block in content.blocks] == [
         ("登录或访问失败 · 1", False),
@@ -166,7 +172,11 @@ def test_47_site_report_has_compact_groups_and_native_telegram_hierarchy():
     rows = json.loads((Path(__file__).parent / "fixtures/notification_47.json").read_text())
     results = [SiteResult(row["name"], row["message"], row["success"], row["logged_in"]) for row in rows]
     content = build_notification_content("2026-10-16", "签到", results, 47, list(range(9)), list(range(47)))
-    assert len(content.fields) == 8
+    assert len(content.fields) == 9
+    field_map = {field.label: field.value for field in content.fields}
+    assert field_map["登录成功"] == f"{sum(1 for row in rows if row['logged_in'])} 个"
+    assert field_map["仅登录·未签到"] == (
+        f"{sum(1 for row in rows if row['logged_in'] and not row['success'])} 个")
     assert [(block.title, block.collapsed) for block in content.blocks] == [
         ("登录或访问失败 · 9", False),
         ("仅确认登录 · 签到未确认 · 10", True),
@@ -218,7 +228,8 @@ def test_notification_types_declaration_is_pure_and_valid():
     assert declared == build_notification_types()
     assert [item.type for item in declared] == ["signin", "login"]
 
-    expected_keys = {"day", "action", "total", "executed", "succeeded", "login_only", "failed", "retry_count"}
+    expected_keys = {"day", "action", "total", "executed", "succeeded", "login_succeeded",
+                     "login_only", "failed", "retry_count"}
     for item in declared:
         assert isinstance(item, PluginNotificationType)
         assert isinstance(item.sample, PluginNotificationSample)
@@ -271,7 +282,8 @@ def test_execution_keeps_plain_fallback_and_one_broadcast(monkeypatch, rich_enab
     if action == "签到":
         assert kwargs["text"] == (
             "全部签到数量: 1 \n本次签到数量: 1 \n下次签到数量: 0 \n"
-            "确认签到成功: 1 \n仅确认登录: 0 \n登录或访问失败: 0 \n【站点一】签到成功"
+            "登录成功: 1 \n"
+            "确认签到成功: 1 \n仅登录·未签到: 0 \n登录或访问失败: 0 \n【站点一】签到成功"
         )
     else:
         assert kwargs["text"] == (
@@ -285,6 +297,7 @@ def test_execution_keeps_plain_fallback_and_one_broadcast(monkeypatch, rich_enab
         "total": 1,
         "executed": 1,
         "succeeded": 1,
+        "login_succeeded": 1,
         "login_only": 0,
         "failed": 0,
         "retry_count": 0,

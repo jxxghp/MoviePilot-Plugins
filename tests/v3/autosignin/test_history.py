@@ -275,7 +275,7 @@ def test_confirmed_login_is_preserved_without_becoming_signin_success(history_pl
     assert history["retry"] == ([1] if should_retry else [])
     assert history["results"]["1"] == {"success": False, "logged_in": True, "message": "登录成功，签到未确认"}
     text = notify.call_args.kwargs["text"]
-    assert "确认签到成功: 0" in text and "仅确认登录: 1" in text and "登录或访问失败: 0" in text
+    assert "登录成功: 1" in text and "确认签到成功: 0" in text and "仅登录·未签到: 1" in text and "登录或访问失败: 0" in text
     assert "【签到站】登录成功，签到未确认" in text
     nodes = list(page_nodes(plugin.get_page()))
     stats = summary.call_args.kwargs
@@ -308,7 +308,7 @@ def test_mixed_signin_login_and_failure_counts_are_separate(history_plugin, monk
     plugin.signin_site.side_effect = lambda site: outcomes[site["id"]]
     plugin._AutoSignIn__do(today, "签到", [1, 2, 3])
     text = notify.call_args.kwargs["text"]
-    assert "确认签到成功: 1" in text and "仅确认登录: 1" in text and "登录或访问失败: 1" in text
+    assert "登录成功: 2" in text and "确认签到成功: 1" in text and "仅登录·未签到: 1" in text and "登录或访问失败: 1" in text
     assert "下次签到数量: 1" in text
     assert storage["签到-2026-10-02"]["retry"] == [3]
     plugin.signin_site.reset_mock()
