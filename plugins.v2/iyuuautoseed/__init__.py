@@ -114,6 +114,8 @@ class IYUUAutoSeed(_PluginBase):
     # 轮内日志收敛：进度心跳间隔与慢批阈值（秒）
     _progress_heartbeat_seconds = 60.0
     _slow_batch_seconds = 10.0
+    # 同站同因重复命中时，实时日志按此间隔最多补一条（秒）
+    _repeat_skip_log_interval = 60.0
     # 本轮站点层面已确认不可用：只跳过本轮剩余候选，不落到种子上
     _site_down = set()
     # 本轮停该站的原因类别：只有凭据、整站故障与人机校验参与跨轮熔断
@@ -1411,6 +1413,15 @@ class IYUUAutoSeed(_PluginBase):
         site_reasons = (self.__dict__.get("_site_skips") or {}).get(site) or {}
         return site_reasons.get(reason) == 1
 
+    def __repeat_skip_log_ready(self, site: str) -> bool:
+        """同站同因非首次命中时按间隔节流，返回是否该补一条实时日志。"""
+        now = time.time()
+        marks = self.__dict__.setdefault("_repeat_skip_logs", {})
+        if now - float(marks.get(site) or 0.0) < self._repeat_skip_log_interval:
+            return False
+        marks[site] = now
+        return True
+
     @classmethod
     def __probe_worthwhile(cls, reason: str) -> bool:
         """宿主已给出确定结论或网络层失败时不再多打一次请求。"""
@@ -1599,6 +1610,7 @@ class IYUUAutoSeed(_PluginBase):
         self._iyuu_soft_fails = 0
         self._skip_reasons = {}
         self._site_skips = {}
+        self._repeat_skip_logs = {}
         self._site_round_counts = {}
         self._site_cooldown = {}
         # 站点连接测试结果按轮缓存，每站每轮最多测一次
@@ -2384,8 +2396,12 @@ class IYUUAutoSeed(_PluginBase):
         check, checkmsg = sites_helper.check(site_domain)
         if check:
             self.__mark_rate_limited(site_domain, checkmsg or "")
-            if self.__skip_site("站点流控触发", site_info.get('name') or site_domain):
+            site_label = site_info.get('name') or site_domain
+            if self.__skip_site("站点流控触发", site_label):
                 logger.info(f"{site_info.get('name')} 触发站点流控，本轮跳过该站剩余候选")
+            elif self.__repeat_skip_log_ready(site_label):
+                times = ((self.__dict__.get("_site_skips") or {}).get(site_label) or {}).get("站点流控触发") or 0
+                logger.info(f"{site_info.get('name')} 再次触发站点流控（本轮第 {times} 次），本轮跳过该站剩余候选")
             return False
         # 单站本轮请求上限：只限速，不计失败，已在下载器中的种子不占额度
         if self.__touch_site_round_limit(site_domain):
