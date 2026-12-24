@@ -9,6 +9,18 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from qbittorrentapi import TorrentDictionary
 
+try:
+    from bencode import bdecode, bencode
+except ImportError:
+    # MoviePilot Lite 不再预装 fast-bencode，复用宿主保留的 torrentool 编解码实现
+    from torrentool.bencode import Bencode
+
+    def bdecode(data):
+        return Bencode.decode(data)
+
+    def bencode(data):
+        return Bencode.encode(data)
+
 from app.core.config import settings
 from app.helper.downloader import DownloaderHelper
 from app.log import logger
@@ -27,7 +39,7 @@ class TorrentTransfer(_PluginBase):
     # 插件图标
     plugin_icon = "seed.png"
     # 插件版本
-    plugin_version = "1.10.4"
+    plugin_version = "1.10.5"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -674,9 +686,6 @@ class TorrentTransfer(_PluginBase):
         开始转移做种
         """
         logger.info("开始转移做种任务 ...")
-
-        # 延迟导入，避免未预装 fast-bencode 的 MoviePilot Lite 环境加载插件失败
-        from bencode import bdecode, bencode
 
         if not self.__validate_config():
             return

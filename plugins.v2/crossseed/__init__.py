@@ -13,6 +13,18 @@ import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+try:
+    from bencode import bdecode, bencode
+except ImportError:
+    # MoviePilot Lite 不再预装 fast-bencode，复用宿主保留的 torrentool 编解码实现
+    from torrentool.bencode import Bencode
+
+    def bdecode(data):
+        return Bencode.decode(data)
+
+    def bencode(data):
+        return Bencode.encode(data)
+
 from app.core.config import settings
 from app.core.event import eventmanager
 from app.db.site_oper import SiteOper
@@ -173,8 +185,6 @@ class TorInfo:
     def from_data(data: bytes) -> Tuple[Optional[Any], Optional[str]]:
         """解析种子元数据并计算内容身份与分片指纹。"""
         try:
-            # 延迟导入，避免未预装 fast-bencode 的 MoviePilot Lite 环境加载插件失败
-            from bencode import bdecode, bencode
             torrent = bdecode(data)
             info = torrent["info"]
             pieces = info["pieces"]
@@ -357,7 +367,7 @@ class CrossSeed(_PluginBase):
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.9"
+    plugin_version = "3.0.10"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页
