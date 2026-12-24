@@ -185,6 +185,44 @@ def test_rate_limit_trigger_logs_once_and_sets_cooldown(monkeypatch):
     assert plugin._skip_reasons == {"站点流控触发": 1, "站点流控冷却": 2}
 
 
+def test_retrigger_after_cooldown_logs_throttled(monkeypatch):
+    """冷却恢复后再次触发按间隔补一行，轮内触发次数照常累加。"""
+    plugin = _plugin()
+    plugin.iyuu_helper = SimpleNamespace(
+        get_torrent_url=lambda sid: ("https://hdsky.me/", "download.php?id={}"))
+    sites = Mock()
+    sites.get_indexer.return_value = {"id": 6, "name": "天空", "domain": "hdsky.me",
+                                      "url": "https://hdsky.me/"}
+    sites.check.return_value = (True, "访问频率过快")
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: sites)
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    service = _qb_service()
+    seed = {"sid": 3, "torrent_id": 42, "info_hash": "a" * 40}
+
+    def hit():
+        # 模拟冷却窗口已过
+        plugin._site_cooldown.clear()
+        return getattr(plugin, DOWNLOAD_TORRENT)(seed, service, "/data", "tv")
+
+    assert hit() is False
+    assert hit() is False
+    assert hit() is False
+
+    triggers = [line for line in recorder.infos if "触发站点流控" in line]
+    assert triggers == [
+        "天空 触发站点流控，本轮跳过该站剩余候选",
+        "天空 再次触发站点流控（本轮第 2 次），本轮跳过该站剩余候选",
+    ]
+    assert plugin._site_skips["天空"]["站点流控触发"] == 3
+
+    plugin._repeat_skip_logs["天空"] = time.time() - 61
+    assert hit() is False
+    triggers = [line for line in recorder.infos if "触发站点流控" in line]
+    assert triggers[-1] == "天空 再次触发站点流控（本轮第 4 次），本轮跳过该站剩余候选"
+    assert plugin._site_skips["天空"]["站点流控触发"] == 4
+
+
 def test_seed_torrents_returns_stats_without_per_batch_logs(monkeypatch):
     """正常批次不再逐批打 INFO，返回统计供下载器汇总行使用。"""
     plugin = _plugin()
