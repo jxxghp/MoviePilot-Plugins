@@ -474,3 +474,129 @@ def test_http_400_stale_timestamp_retries_with_new_timestamp():
     assert code == 0 and result == {"hash-b": {"torrent": []}}
     assert len(seen) == 2
     assert seen[0]["timestamp"] != seen[1]["timestamp"]
+
+
+def test_empty_batch_404_after_data_does_not_fallback():
+    """本轮已查到数据后，单批业务 404 不再触发子集→全量回退（#1506）。"""
+    helper = _helper(_report_sids=[1])
+    reported = []
+    responses = [
+        _Response({"code": 0, "data": {"sid_sha1": "sha-subset"}}),
+        _Response({"code": 0, "data": {"hash-a": {"torrent": []}}}),
+        _Response({"code": 404, "msg": "未查询到可辅种数据"}),
+    ]
+
+    def _post(url, **kwargs):
+        if "reportExisting" in url:
+            reported.append(list(kwargs["json"]["sid_list"]))
+        return responses.pop(0)
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils:
+        request_utils.return_value.post_res.side_effect = _post
+
+        first, _, _ = helper.get_seed_info(["hash-a"])
+        second, message, code = helper.get_seed_info(["hash-b"])
+
+    assert first == {"hash-a": {"torrent": []}}
+    assert second is None
+    assert code == 404
+    assert "未查询到可辅种数据" in message
+    assert reported == [[1]]
+    assert helper._fallback_attempted is False
+
+
+def test_http_400_throttle_backs_off_and_recovers():
+    """HTTP 400「访问频率过快」按退避重试，不再按接口异常中止（#1506）。"""
+    seen = []
+    sleeps = []
+
+    def _post(url, **kwargs):
+        seen.append(1)
+        if len(seen) == 1:
+            return _NonOkResponse({"code": 400, "msg": "访问频率过快"},
+                                  text='{"code":400,"msg":"访问频率过快"}', status_code=400)
+        return _Response({"code": 0, "data": {"hash-b": {"torrent": []}}})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.sleep", side_effect=sleeps.append):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert result == {"hash-b": {"torrent": []}}
+    assert code == 0
+    assert sleeps == [helper._throttle_backoffs[0]]
+    assert len(seen) == 2
+
+
+def test_business_400_throttle_backs_off_and_recovers():
+    """业务码 400「访问频率过快」同样退避重试后恢复。"""
+    seen = []
+    sleeps = []
+
+    def _post(url, **kwargs):
+        seen.append(1)
+        if len(seen) == 1:
+            return _Response({"code": 400, "msg": "访问频率过快"})
+        return _Response({"code": 0, "data": {"hash-b": {"torrent": []}}})
+
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.sleep", side_effect=sleeps.append):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert result == {"hash-b": {"torrent": []}}
+    assert code == 0
+    assert sleeps == [helper._throttle_backoffs[0]]
+
+
+def test_http_400_non_throttle_keeps_response_message():
+    """非频控的 HTTP 400 也保留响应体原因，不再只报 Bad Request。"""
+    response = _NonOkResponse({"code": 400, "msg": "参数错误"},
+                              text='{"code":400,"msg":"参数错误"}', status_code=400)
+    helper = IyuuHelper("test-token")
+    helper._sid_sha1 = "sid-sha1"
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils:
+        request_utils.return_value.post_res.return_value = response
+
+        result, message, code = helper.get_seed_info(["hash-b"])
+
+    assert result is None
+    assert code == 400
+    assert "参数错误" in message
+
+
+def test_first_report_throttle_backs_off_then_recovers():
+    """本轮首次上报站点被频控时同样按退避重打。"""
+    helper = _helper(_report_sids=[1])
+    reported = []
+    sleeps = []
+    responses = [
+        _Response({"code": 400, "msg": "访问频率过快"}),
+        _Response({"code": 0, "data": {"sid_sha1": "sha-subset"}}),
+        _Response({"code": 0, "data": {"hash-a": {"torrent": []}}}),
+    ]
+
+    def _post(url, **kwargs):
+        if "reportExisting" in url:
+            reported.append(list(kwargs["json"]["sid_list"]))
+        return responses.pop(0)
+
+    with patch("app.plugins.iyuuautoseed.iyuu_helper.RequestUtils") as request_utils, \
+            patch("app.plugins.iyuuautoseed.iyuu_helper.time.sleep", side_effect=sleeps.append):
+        request_utils.return_value.post_res.side_effect = _post
+
+        result, message, code = helper.get_seed_info(["hash-a"])
+
+    assert result == {"hash-a": {"torrent": []}}
+    assert code == 0
+    assert reported == [[1], [1]]
+    assert sleeps == [helper._report_backoffs[0]]

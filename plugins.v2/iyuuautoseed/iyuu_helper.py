@@ -28,8 +28,12 @@ class IyuuHelper(object):
     _report_full_only = False
     # 本轮是否已尝试过回退全量，避免多个下载器批次重复撞同一件事
     _fallback_attempted = False
+    # 本轮是否已查到过可辅种数据：已有数据时空批次 404 不再触发回退全量
+    _reseed_has_data = False
     # 回退全量重报被频控时的退避等待（秒），只作用在每轮一次的站点上报
     _report_backoffs = (20, 40)
+    # 单次查询遇到「访问频率过快」时的退避等待（秒），不占用常规重试次数
+    _throttle_backoffs = (10, 20, 30)
 
     def __init__(self, token: str):
         """初始化 IYUU 请求客户端并保存访问令牌。"""
@@ -43,6 +47,7 @@ class IyuuHelper(object):
         self._report_sids = None
         # 上次上报的站点集合指纹，用于识别本机站点增删与 IYUU 清单变化
         self._subset_key = None
+        self._reseed_has_data = False
         if self._token:
             self.init_config()
 
@@ -58,7 +63,11 @@ class IyuuHelper(object):
         """
         # 只补打一次；站点哈希这类轻量请求可关闭重试，避免拉长本轮最坏耗时
         attempts = 2 if retry else 1
-        for attempt in range(attempts):
+        # 频控退避不占用常规重试次数
+        throttle_waits = list(self._throttle_backoffs) if retry else []
+        attempt = 0
+        while attempt < attempts:
+            attempt += 1
             # 每次发送前重取时间戳，超时重发时不会带着上一个窗口的旧值去撞 400
             if isinstance(params, dict) and "timestamp" in params:
                 params["timestamp"] = int(time.time())
@@ -76,23 +85,30 @@ class IyuuHelper(object):
                 ).get_res(f'{self._api_base + url}', params=params)
             if ret is None:
                 # 只有完全没拿到响应（超时、连接失败）才补打一次
-                if attempt + 1 < attempts:
+                if attempt < attempts:
                     time.sleep(self._iyuu_retry_backoff)
                     continue
                 return None, "请求IYUU失败，未获取到返回信息", None
             if not ret:
-                # 服务端偶尔用 HTTP 400 直接回时间戳过期：解析一次正文并按新时间戳重试，
-                # 否则重试与容忍链会一起失效
-                if ret.status_code == 400 and attempt + 1 < attempts:
+                # HTTP 400/429 正文里带着服务端真实原因（时间戳过期、访问频率过快）
+                detail = None
+                if ret.status_code in (400, 429):
                     try:
                         payload = ret.json()
                     except ValueError:
                         payload = None
-                    detail = (payload.get("msg") if isinstance(payload, dict) else None) \
-                        or (getattr(ret, "text", "") or "")[:200]
-                    if "时间戳" in str(detail):
-                        logger.warning("IYUU 时间戳已过期（HTTP 400），按新时间戳重试一次")
-                        continue
+                    detail = payload.get("msg") if isinstance(payload, dict) else None
+                if ret.status_code == 400 and "时间戳" in str(detail) and attempt < attempts:
+                    logger.warning("IYUU 时间戳已过期（HTTP 400），按新时间戳重试一次")
+                    continue
+                if "访问频率过快" in str(detail) and throttle_waits:
+                    wait = throttle_waits.pop(0)
+                    logger.warning(f"IYUU 接口被频控（访问频率过快），等待 {wait} 秒后重试")
+                    time.sleep(wait)
+                    attempt -= 1
+                    continue
+                if detail:
+                    return None, f"请求IYUU失败，状态码：{ret.status_code}，返回信息：{detail}", ret.status_code
                 # 其余非 2xx 响应不解析业务体，直接报状态码
                 return None, f"请求IYUU失败，状态码：{ret.status_code}，错误原因：{ret.reason}", ret.status_code
             try:
@@ -112,9 +128,15 @@ class IyuuHelper(object):
             except (TypeError, ValueError):
                 # 无法识别的业务码按未知错误处理，避免被当成“没有可辅种”
                 code = ret.status_code if ret.status_code >= 400 else -1
-            if code == 400 and "时间戳" in str(result.get("msg") or "") and attempt + 1 < attempts:
+            if code == 400 and "时间戳" in str(result.get("msg") or "") and attempt < attempts:
                 # 时间戳过期说明请求被服务端判定过期，换新时间戳再打一次
                 logger.warning("IYUU 时间戳已过期，按新时间戳重试一次")
+                continue
+            if "访问频率过快" in str(result.get("msg") or "") and throttle_waits:
+                wait = throttle_waits.pop(0)
+                logger.warning(f"IYUU 接口被频控（访问频率过快），等待 {wait} 秒后重试")
+                time.sleep(wait)
+                attempt -= 1
                 continue
             return None, f'请求IYUU失败，状态码：{code}，返回信息：{result.get("msg")}', code
         return None, "请求IYUU失败，未获取到返回信息", None
@@ -199,6 +221,7 @@ class IyuuHelper(object):
         self._sid_sha1_code = None
         self._report_sids = None
         self._fallback_attempted = False
+        self._reseed_has_data = False
 
     def __get_sites(self) -> dict:
         """
@@ -263,11 +286,13 @@ class IyuuHelper(object):
 
     def __report_existing_with_backoff(self) -> Optional[str]:
         """
-        回退全量时重报站点，命中 IYUU 频控按退避重打
+        上报站点时命中 IYUU 频控按退避重打
 
-        退避只作用在这一处重报：首次上报已有冷却挡住后续批次，每批的 index 查询不参与。
+        冷却窗口内直接返回，避免失败后每个批次都重新等一轮退避。
         判定只看业务码 400/429，不读站点文案。
         """
+        if self._sid_sha1_error and time.time() - self._sid_sha1_failed_at < self._error_cooldown:
+            return None
         sid_sha1 = self.__report_existing()
         for wait in self._report_backoffs:
             if sid_sha1 or self._sid_sha1_code not in (400, 429):
@@ -296,7 +321,7 @@ class IyuuHelper(object):
         :return:
         """
         if not self._sid_sha1:
-            self._sid_sha1 = self.__report_existing()
+            self._sid_sha1 = self.__report_existing_with_backoff()
         if not self._sid_sha1:
             # 站点哈希拿不到时继续请求只会白打，交由调用方中断本轮
             return None, self._sid_sha1_error or "未获取到站点哈希值", self._sid_sha1_code
@@ -305,12 +330,14 @@ class IyuuHelper(object):
         sha1 = self.get_sha1(json_data)
         result, msg, code = self.__reseed_index(json_data, sha1)
         if msg and "站点哈希值 require" in msg:
-            self._sid_sha1 = self.__report_existing()
+            self._sid_sha1 = self.__report_existing_with_backoff()
             if not self._sid_sha1:
                 return None, self._sid_sha1_error or "未获取到站点哈希值", self._sid_sha1_code
             result, msg, code = self.__reseed_index(json_data, sha1)
         # 触发条件放宽（业务 404 或文案命中），但回退是否生效以重报结果为准
-        if result is None and self._report_sids and not self._fallback_attempted and (
+        # 本轮已经查到过数据后，单批 404 只可能是空批次，不再回退全量
+        if result is None and self._report_sids and not self._fallback_attempted \
+                and not self._reseed_has_data and (
                 code == 404 or "未查询到可辅种数据" in (msg or "")):
             # 只上报本机站点时，账号在其它站点的可辅种数据会让服务端按子集检索不到；
             # 回退全量清单重报一次，实际辅种目标仍由本地匹配决定
@@ -338,6 +365,8 @@ class IyuuHelper(object):
                     self._report_full_only = True
             # 未命中时保持全量会话：子集已失效，恢复子集只会留下与 sid_sha1 不一致的半套状态，
             # 下一轮 auto_seed 会重新设置子集
+        if result:
+            self._reseed_has_data = True
         return result, msg, code
 
     @staticmethod

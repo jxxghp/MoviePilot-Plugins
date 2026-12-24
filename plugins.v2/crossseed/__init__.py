@@ -12,7 +12,18 @@ import pytz
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from bencode import bdecode, bencode
+
+try:
+    from bencode import bdecode, bencode
+except ImportError:
+    # MoviePilot Lite 不再预装 fast-bencode，复用宿主保留的 torrentool 编解码实现
+    from torrentool.bencode import Bencode
+
+    def bdecode(data):
+        return Bencode.decode(data)
+
+    def bencode(data):
+        return Bencode.encode(data)
 
 from app.core.config import settings
 from app.core.event import eventmanager
@@ -356,7 +367,7 @@ class CrossSeed(_PluginBase):
     # 插件图标
     plugin_icon = "qingwa.png"
     # 插件版本
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.10"
     # 插件作者
     plugin_author = "233@qingwa"
     # 作者主页

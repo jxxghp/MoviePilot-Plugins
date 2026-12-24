@@ -251,6 +251,7 @@ def test_enclosure_429_stops_fallback_without_penalizing_seed(reseed, template, 
     assert not plugin._site_down and not plugin._credential_sites and not plugin._site_fail_streak
     assert not plugin._permanent_error_caches and not plugin._error_caches
     assert plugin._site_cooldown["example.org"] > time.time()
+    assert plugin._site_skips["示例站"] == {"站点流控触发": 1, "站点流控冷却": 1}
 
 
 @pytest.mark.parametrize("header, delay", [

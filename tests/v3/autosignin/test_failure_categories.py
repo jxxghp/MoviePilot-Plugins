@@ -124,7 +124,7 @@ def test_unknown_errors_and_completed_results_are_not_reclassified():
     assert _parse_group_lines(content.blocks[1].text) == [("登录成功，签到未确认", "保号站")]
     assert _parse_group_lines(content.blocks[2].text) == [("Cookie更新后签到成功", "成功站")]
     field_map = {field.label: field.value for field in content.fields}
-    assert (field_map["确认签到"], field_map["仅登录"], field_map["失败"]) == ("1 个", "1 个", "5 个")
+    assert (field_map["登录成功"], field_map["确认签到"], field_map["仅登录·未签到"], field_map["失败"]) == ("2 个", "1 个", "1 个", "5 个")
 
 
 def test_reported_48_sites_have_three_failure_categories_and_keep_all_names():
@@ -141,8 +141,9 @@ def test_reported_48_sites_have_three_failure_categories_and_keep_all_names():
         ("方式", "自动签到"),
         ("已选", "48 个"),
         ("本次", "48 个"),
+        ("登录成功", "37 个"),
         ("确认签到", "30 个"),
-        ("仅登录", "7 个"),
+        ("仅登录·未签到", "7 个"),
         ("失败", "11 个"),
         ("下次执行", "11 个"),
     ]
@@ -218,6 +219,7 @@ def test_notification_classification_preserves_history_retry_and_plain_text(monk
         "total": 2,
         "executed": 2,
         "succeeded": 0,
+        "login_succeeded": 0,
         "login_only": 0,
         "failed": 2,
         "retry_count": 2,
