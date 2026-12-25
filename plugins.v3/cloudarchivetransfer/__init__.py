@@ -77,7 +77,7 @@ class CloudArchiveTransfer(_PluginBase):
     )
     plugin_icon = "clouddisk.png"
     plugin_color = "#1565C0"
-    plugin_version = "1.4.6"
+    plugin_version = "1.0.0"
     plugin_author = "local"
     author_url = ""
     plugin_config_prefix = "cloudarchivetransfer_"
