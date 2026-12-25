@@ -2,7 +2,14 @@
 
 返回 [README](../../README.md) | [FAQ 索引](../FAQ.md)
 
-- 注册 `NoticeMessage` 事件响应，`event_data` 包含消息中的所有数据，参考 `IYUU消息通知` 插件：
+V3 插件仍可订阅 `EventType.NoticeMessage`，将通知转发到自定义渠道，参考
+[WPUSH 消息推送](../../plugins.v3/wpushmsg/__init__.py)。收到该事件不能证明渠道已确认投递。
+如需判断发送结果、拦截普通通知或参与渠道授权审批，见
+[通知投递与渠道授权事件](./24-notification-authorization-events.md)。
+
+## V2 示例与事件清单
+
+- 注册 `NoticeMessage` 事件响应，从 `event_data` 读取消息，参考 `IYUU消息通知` 插件：
 
     注册事件：
     ```python
@@ -21,7 +28,8 @@
     }
     ```
   
-- MoviePilot中所有事件清单（V2版本），可以通过实现这些事情来扩展功能，同时插件之前也可以通过发送和监听事件实现联动（V1、V2事件清单有差异，且可能会变化，最新请参考源代码）。
+以下列出 V2 的广播和链式事件。不同版本的事件可能有差异，请以目标宿主的枚举为准。
+
 ```python
 # 异步广播事件
 class EventType(Enum):

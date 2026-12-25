@@ -740,6 +740,18 @@ def run_command(self, event: Event) -> None:
 [远程命令 FAQ](./faq/02-remote-command-handler.md) 与
 [消息交互 FAQ](./faq/14-message-interaction.md)。
 
+#### 通知投递与渠道授权
+
+从 `app.schemas.types` 导入 `EventType` 和 `ChainEventType`，从 `app.sdk.events`
+导入 `eventmanager` 和载荷模型。用广播事件观察结果，用链式事件在操作前执行规则。
+
+- 跟踪通知时，`NotificationPrepared` 报告每条路由的准备和排队状态，`NotificationSent`
+  报告单次发送结果。用 `NotificationIntercept` 改写普通通知的展示字段或取消当前路由。
+- `ChannelAuthorizationRequested` 和 `ChannelAuthorizationChanged` 在事务提交后广播渠道授权申请与变更。
+  用 `ChannelAuthorizationIntercept` 在申请、批准或增权前否决操作，或收窄可授予的能力范围。
+
+注册示例、回执状态与权限边界见[通知投递与渠道授权事件](./faq/24-notification-authorization-events.md)。
+
 ### 9.2 插件 API
 
 `get_api()` 返回 FastAPI 路由声明，最终路径为：
