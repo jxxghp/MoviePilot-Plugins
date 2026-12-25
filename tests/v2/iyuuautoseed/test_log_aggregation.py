@@ -323,6 +323,87 @@ def test_precheck_logs_completion_even_when_all_reachable(monkeypatch):
     assert plugin._precheck_down == set()
 
 
+def test_precheck_caches_canonical_domain_for_iyuu_alias(monkeypatch):
+    """IYUU 入口域名与本机站点域名不一致时，兜底后的规范域名命中本轮缓存。"""
+    plugin = _plugin()
+    # IYUU 末日入口 www.agsvpt.com 与本机 AGSVPT 规范域名 agsvpt.cn 不同
+    plugin.iyuu_helper = SimpleNamespace(
+        get_torrent_url=lambda sid: ("www.agsvpt.com", "api/torrent/genDlToken"))
+    sites = Mock()
+    sites.get_indexer.return_value = None
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: sites)
+    fallback = Mock(return_value={"id": 48, "name": "AGSVPT", "domain": "agsvpt.cn",
+                                  "url": "https://pt.agsvpt.cn/"})
+    setattr(plugin, "_IYUUAutoSeed__get_site_by_iyuu", fallback)
+
+    def fake_healthy(site_info, domain):
+        plugin._site_healthy[domain] = True
+        return True
+
+    healthy = Mock(side_effect=fake_healthy)
+    setattr(plugin, SITE_HEALTHY, healthy)
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+
+    for _ in range(2):
+        getattr(plugin, PRECHECK)({"h": {"torrent": [{"sid": 93, "info_hash": "a" * 40}]}})
+
+    assert healthy.call_count == 1
+    assert fallback.call_count == 1
+    assert list(plugin._site_healthy) == ["agsvpt.cn"]
+    assert [line for line in recorder.infos if line.startswith("预检完成")] == [
+        "预检完成：1 站均可达（耗时 0.0 秒）"]
+
+
+def test_precheck_cooldown_skip_not_reported_as_reachable(monkeypatch):
+    """冷却中的站点不探测，结束行只统计真正探测过的站点。"""
+    plugin = _plugin()
+    plugin._site_cooldown = {"hdsky.me": time.time() + 60}
+    plugin.iyuu_helper = SimpleNamespace(
+        get_torrent_url=lambda sid: ("https://hdsky.me/", "download.php?id={}")
+        if sid == 3 else ("https://pttime.org/", "download.php?id={}"))
+    sites = Mock()
+    sites.get_indexer.side_effect = lambda domain: {
+        "hdsky.me": {"id": 6, "name": "天空", "domain": "hdsky.me", "url": "https://hdsky.me/"},
+        "pttime.org": {"id": 7, "name": "铂金家", "domain": "pttime.org", "url": "https://pttime.org/"},
+    }.get(domain)
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: sites)
+    healthy = Mock(return_value=True)
+    setattr(plugin, SITE_HEALTHY, healthy)
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+
+    getattr(plugin, PRECHECK)({"h": {"torrent": [
+        {"sid": 3, "info_hash": "a" * 40}, {"sid": 9, "info_hash": "b" * 40}]}})
+
+    healthy.assert_called_once_with(
+        {"id": 7, "name": "铂金家", "domain": "pttime.org", "url": "https://pttime.org/"},
+        "pttime.org")
+    assert recorder.infos[-1].startswith("预检完成：1 站均可达，1 站冷却中跳过（耗时 ")
+
+
+def test_precheck_all_cooldown_skipped_stays_debug(monkeypatch):
+    """整批站点都在冷却时不再输出均可达 INFO。"""
+    plugin = _plugin()
+    plugin._site_cooldown = {"hdsky.me": time.time() + 60}
+    plugin.iyuu_helper = SimpleNamespace(
+        get_torrent_url=lambda sid: ("https://hdsky.me/", "download.php?id={}"))
+    sites = Mock()
+    sites.get_indexer.return_value = {"id": 6, "name": "天空", "domain": "hdsky.me",
+                                      "url": "https://hdsky.me/"}
+    monkeypatch.setattr(iyuuautoseed, "SitesHelper", lambda: sites)
+    healthy = Mock(return_value=True)
+    setattr(plugin, SITE_HEALTHY, healthy)
+    recorder = _Recorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+
+    getattr(plugin, PRECHECK)({"h": {"torrent": [{"sid": 3, "info_hash": "a" * 40}]}})
+
+    healthy.assert_not_called()
+    assert not any("均可达" in line for line in recorder.infos)
+    assert any("未探测" in line for line in recorder.debugs)
+
+
 def test_progress_heartbeat_and_downloader_summary(monkeypatch):
     """逐批日志收敛成心跳 + 下载器汇总：3 批里只在跨过心跳间隔时打一条进度。"""
     plugin = _plugin()

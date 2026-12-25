@@ -1542,6 +1542,29 @@ class IYUUAutoSeed(_PluginBase):
         cache[domain] = ok
         return ok
 
+    def __resolve_precheck_site(self, raw_domain: str, sid: Any, sites_helper: Any) -> tuple:
+        """
+        把 IYUU 入口域名解析成本机站点及其规范域名，供预检缓存键复用
+
+        :param raw_domain: IYUU 站点入口域名
+        :param sid: IYUU 站点 ID
+        :param sites_helper: 站点助手
+        :return: (规范域名, 站点配置)；无法匹配或不在勾选范围时返回 (None, None)
+        """
+        site_info = sites_helper.get_indexer(raw_domain)
+        domain = raw_domain
+        if not site_info or not site_info.get("url"):
+            # 域名对不上时按 IYUU 站点信息兜底，与取种分支同口径
+            site_info = self.__get_site_by_iyuu(sid, sites_helper)
+            if site_info and site_info.get("url"):
+                domain = StringUtils.get_url_domain(
+                    site_info.get("domain") or site_info.get("url"))
+        if not site_info or not site_info.get("url"):
+            return None, None
+        if self._sites and site_info.get("id") not in self._sites:
+            return None, None
+        return domain, site_info
+
     def __precheck_sites(self, seed_list: dict) -> None:
         """
         批前站点连通性预检：本批涉及的站点各测一次，不可达的整站本轮跳过
@@ -1554,6 +1577,7 @@ class IYUUAutoSeed(_PluginBase):
             return
         started = time.time()
         sites_helper = SitesHelper()
+        known = self.__dict__.setdefault("_site_domain_map", {})
         pending: dict = {}
         for seed_info in seed_list.values():
             if not seed_info:
@@ -1567,20 +1591,16 @@ class IYUUAutoSeed(_PluginBase):
                 site_url, _ = self.iyuu_helper.get_torrent_url(seed.get("sid"))
                 if not site_url:
                     continue
-                domain = StringUtils.get_url_domain(site_url)
-                if (not domain or domain in pending or domain in self._site_healthy
-                        or domain in self._site_down or self.__site_held(domain)):
+                raw_domain = StringUtils.get_url_domain(site_url)
+                if not raw_domain:
                     continue
-                site_info = sites_helper.get_indexer(domain)
-                if not site_info or not site_info.get("url"):
-                    # 域名对不上时按 IYUU 站点信息兜底，与取种分支同口径
-                    site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
-                    if site_info and site_info.get("url"):
-                        domain = StringUtils.get_url_domain(
-                            site_info.get("domain") or site_info.get("url"))
-                if not site_info or not site_info.get("url"):
-                    continue
-                if self._sites and site_info.get("id") not in self._sites:
+                if raw_domain not in known:
+                    known[raw_domain] = self.__resolve_precheck_site(
+                        raw_domain, seed.get("sid"), sites_helper)
+                domain, site_info = known[raw_domain]
+                if (not domain or not site_info or domain in pending
+                        or domain in self._site_healthy or domain in self._site_down
+                        or self.__site_held(domain)):
                     continue
                 pending[domain] = site_info
         if not pending:
@@ -1593,12 +1613,16 @@ class IYUUAutoSeed(_PluginBase):
         else:
             self._precheck_announced = True
             logger.info(f"站点连通性预检：{len(pending)} 个站点 ...")
+        probed = 0
+        skipped = 0
         for domain, site_info in pending.items():
             if self._event.is_set():
                 return
             name = site_info.get("name") or domain
             if self.__site_held(domain) or domain in self._site_down or not self.__site_cooldown_ready(domain):
+                skipped += 1
                 continue
+            probed += 1
             if self.__site_healthy(site_info, domain) is not True:
                 note = self.__dict__.get("_site_probe_note", {}).get(domain) or "无返回说明"
                 self.__mark_site_down(domain, "server")
@@ -1608,8 +1632,11 @@ class IYUUAutoSeed(_PluginBase):
         spent = time.time() - started
         if new_down:
             logger.info(f"预检完成：{len(new_down)} 站不可达，已整站跳过（耗时 {spent:.1f} 秒）")
+        elif probed:
+            suffix = f"，{skipped} 站冷却中跳过" if skipped else ""
+            logger.info(f"预检完成：{probed} 站均可达{suffix}（耗时 {spent:.1f} 秒）")
         else:
-            logger.info(f"预检完成：{len(pending)} 站均可达（耗时 {spent:.1f} 秒）")
+            logger.debug(f"预检完成：{skipped} 站冷却中或已跳过，未探测（耗时 {spent:.1f} 秒）")
 
     def auto_seed(self):
         """
@@ -1643,6 +1670,7 @@ class IYUUAutoSeed(_PluginBase):
         self._site_cooldown = {domain: until for domain, until in self._site_cooldown.items() if until > now}
         # 站点连接测试结果按轮缓存，每站每轮最多测一次
         self._site_healthy = {}
+        self._site_domain_map = {}
         self._site_probe_note = {}
         self._precheck_down = set()
         self._precheck_announced = False
