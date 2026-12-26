@@ -50,6 +50,7 @@ def runtime(monkeypatch):
             torrent["hash"]: {
                 "title": torrent["name"],
                 "size": torrent["total_size"],
+                "hit_and_run": False,
                 "deleted": False,
             }
             for torrent in torrents
