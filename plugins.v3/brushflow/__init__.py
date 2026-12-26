@@ -228,7 +228,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.10"
+    plugin_version = "6.1.11"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -256,7 +256,7 @@ class BrushFlow(_PluginBase):
         self._global_delete_lock = threading.Lock()
         self._runtime_lock = threading.Lock()
         self._runtime: Dict[str, dict] = {}
-        self._subscribe_infos: Dict[str, List[str]] = {}
+        self._subscribe_infos: Dict[tuple, Tuple[Set[str], bool]] = {}
         self._enabled = bool(raw_config.get("enabled", False))
         self._show_sidebar_nav = bool(raw_config.get("show_sidebar_nav", True))
 
@@ -1602,6 +1602,8 @@ class BrushFlow(_PluginBase):
             if error or torrents is None:
                 return "下载器快照不可用"
             live = {item["hash"]: item for item in torrents}
+            if len(live) != len(torrents):
+                return "下载器快照包含重复哈希"
             if candidate_hash and candidate_hash in live:
                 return "下载器已存在该种子"
             owned = set()
@@ -1784,11 +1786,11 @@ class BrushFlow(_PluginBase):
         unmanaged_tasks: Dict[str, dict] = self._current_task_data("unmanaged", {})
         downloader = self.downloader
         seeding_torrents, error = downloader.get_torrents()
-        if error:
+        if error or seeding_torrents is None:
             report["result"] = "downloader_error"
             raise RuntimeError("连接下载器出错")
-        seeding_torrents_dict = {self.__get_hash(torrent): torrent for torrent in seeding_torrents}
-        self.__update_seeding_tasks_based_on_tags(torrent_tasks, unmanaged_tasks, seeding_torrents_dict)
+        seeding_torrents_dict, live_tags = self._check_snapshot(seeding_torrents)
+        self.__update_seeding_tasks_based_on_tags(torrent_tasks, unmanaged_tasks, seeding_torrents_dict, live_tags)
         check_hashes = list(torrent_tasks.keys())
         if not check_hashes:
             self._cleanup_unused_task_tag(task, torrents=seeding_torrents)
@@ -1813,7 +1815,10 @@ class BrushFlow(_PluginBase):
                 if other.id == task.id or other.downloader != task.downloader:
                     continue
                 rows = self._get_task_data(other.id, "torrents") or {}
-                need_delete_hashes = [key for key in need_delete_hashes if key not in rows]
+                need_delete_hashes = [
+                    key for key in need_delete_hashes
+                    if key not in rows or self._retired_ordinary_record(other, rows[key], task, live_tags.get(key))
+                ]
         if need_delete_hashes:
             if DownloaderHelper().is_downloader("qbittorrent", service=self.service_info):
                 self.__qb_torrents_reannounce(need_delete_hashes)
@@ -1865,6 +1870,7 @@ class BrushFlow(_PluginBase):
         torrent_tasks: Dict[str, dict],
         unmanaged_tasks: Dict[str, dict],
         seeding_torrents_dict: Dict[str, Any],
+        live_tags: Dict[str, Set[str]],
     ) -> None:
         """按任务唯一标签同步 qBittorrent 中的纳管和移除状态"""
         task = self._get_task_config()
@@ -1874,7 +1880,7 @@ class BrushFlow(_PluginBase):
         removed_tasks: List[dict] = []
         reset_tasks: List[dict] = []
         for torrent_hash, torrent in seeding_torrents_dict.items():
-            tags = self.__get_label(torrent)
+            tags = live_tags[torrent_hash]
             has_unique_tag = task.brush_tag in tags
             has_global_tag = self.GLOBAL_BRUSH_TAG in tags
             existing = torrent_hash in torrent_tasks
@@ -1924,6 +1930,53 @@ class BrushFlow(_PluginBase):
     def _ordinary_torrent(task: BrushTaskConfig, record: dict) -> bool:
         """仅明确未标记且没有全站考核记录的种子可以参加普通清理。"""
         return not (task.strict_admission or task.site_hr_active or record.get("site_hr_active")) and record.get("hit_and_run") is False
+
+    def _check_snapshot(self, torrents: List[Any]) -> Tuple[Dict[str, Any], Dict[str, Set[str]]]:
+        """异常条目不参与标签同步和清理。判定下载器缺失时仍使用原始快照。"""
+        live, labels, seen = {}, {}, set()
+        helper, service = DownloaderHelper(), self.service_info
+        qb = helper.is_downloader("qbittorrent", service=service)
+        transmission = helper.is_downloader("transmission", service=service)
+        for torrent in torrents:
+            key = self.__get_hash(torrent)
+            if not key:
+                raise RuntimeError("下载器快照缺少种子哈希")
+            if key in seen:
+                live.pop(key, None)
+                labels.pop(key, None)
+                continue
+            seen.add(key)
+            if qb or transmission:
+                try:
+                    if qb:
+                        raw = torrent.get("tags")
+                        if not isinstance(raw, str):
+                            continue
+                        parts = raw.split(",") if raw else []
+                    else:
+                        # transmission-rpc 的 labels 是原生字符串列表，不按逗号拆分。
+                        parts = torrent.labels
+                        if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+                            continue
+                    tags = {part.strip() for part in parts}
+                    if "" in tags:
+                        continue
+                except Exception:
+                    continue
+                labels[key] = tags
+            live[key] = torrent
+        return live, labels
+
+    @classmethod
+    def _retired_ordinary_record(
+        cls, owner: BrushTaskConfig, record: dict, current: BrushTaskConfig, tags: Optional[Set[str]]
+    ) -> bool:
+        """仅当前任务独占标签时忽略普通历史；旧任务及全局标签仍受保护。"""
+        return (
+            isinstance(record, dict) and record.get("deleted") is True and cls._ordinary_torrent(owner, record)
+            and tags == {current.brush_tag}
+            and owner.brush_tag not in tags and cls.GLOBAL_BRUSH_TAG not in tags
+        )
 
     def __evaluate_conditions_for_delete(
         self,
@@ -2170,8 +2223,6 @@ class BrushFlow(_PluginBase):
             torrent_tasks: Dict[str, dict] = self._get_task_data(task.id, "torrents") or {}
             task_records[task.id] = torrent_tasks
             for torrent_hash, torrent_task in torrent_tasks.items():
-                if torrent_task.get("deleted"):
-                    continue
                 torrent_key = (task.downloader, torrent_hash)
                 associated_records.setdefault(torrent_key, []).append((task, torrent_task))
 
@@ -2186,20 +2237,16 @@ class BrushFlow(_PluginBase):
                         f"全局动态删种无法获取下载器 [{task.downloader}] 实时状态，本轮已中止"
                     )
                 torrents, error = service.instance.get_torrents()
-                if error:
+                if error or torrents is None:
                     raise RuntimeError(
                         f"全局动态删种获取下载器 [{task.downloader}] 种子失败，本轮已中止"
                     )
-                downloader_cache[task.downloader] = (service, torrents or [])
+                downloader_cache[task.downloader] = (service, torrents)
                 services[task.downloader] = service
 
             service, downloader_torrents = downloader_cache[task.downloader]
             with self._task_scope(task.id):
-                downloader_torrent_map: Dict[str, Any] = {}
-                for torrent in downloader_torrents:
-                    torrent_hash = self.__get_hash(torrent)
-                    if torrent_hash:
-                        downloader_torrent_map[torrent_hash] = torrent
+                downloader_torrent_map, live_tags = self._check_snapshot(downloader_torrents)
                 check_hashes = list(torrent_tasks)
                 check_torrents = [
                     downloader_torrent_map[torrent_hash]
@@ -2233,6 +2280,10 @@ class BrushFlow(_PluginBase):
                     if not torrent_task or torrent_task.get("deleted"):
                         continue
                     torrent_key = (task.downloader, torrent_hash)
+                    associated_records[torrent_key] = [
+                        (owner, row) for owner, row in associated_records[torrent_key]
+                        if not self._retired_ordinary_record(owner, row, task, live_tags.get(torrent_hash))
+                    ]
                     torrent_info = self.__get_torrent_info(torrent)
                     pre_delete_reason = ""
                     if self._ordinary_torrent(task, torrent_task):
@@ -2270,7 +2321,7 @@ class BrushFlow(_PluginBase):
         candidates: List[dict] = []
         for torrent_key, rows in candidate_rows.items():
             associations = associated_records.get(torrent_key, [])
-            if len(rows) != len(associations):
+            if len(associations) != 1 or len(rows) != 1:
                 continue
             candidate = dict(rows[0])
             candidate.update(
@@ -2915,7 +2966,7 @@ class BrushFlow(_PluginBase):
             service = self.service_info
             if service and DownloaderHelper().is_downloader("qbittorrent", service=service):
                 return torrent.get("hash") or ""
-            return getattr(torrent, "hashString", "") or ""
+            return getattr(torrent, "hash_string", None) or getattr(torrent, "hashString", "") or ""
         except Exception as err:
             logger.error(f"获取种子 Hash 失败：{str(err)}")
             return ""
@@ -2970,7 +3021,7 @@ class BrushFlow(_PluginBase):
             tags = torrent.get("tags") or ""
             tracker = torrent.get("tracker") or ""
         else:
-            torrent_id = getattr(torrent, "hashString", "")
+            torrent_id = getattr(torrent, "hash_string", None) or getattr(torrent, "hashString", "")
             title = getattr(torrent, "name", "")
             done_date = getattr(torrent, "done_date", None) or getattr(torrent, "date_done", None)
             added_date = getattr(torrent, "added_date", None) or getattr(torrent, "date_added", None)
@@ -3118,11 +3169,18 @@ class BrushFlow(_PluginBase):
         if subscribes is None and task.strict_admission:
             raise RuntimeError("无法核对订阅")
         subscribes = subscribes or []
+        current_keys = set()
         for subscribe in subscribes:
-            cache_key = f"{subscribe.id}_{subscribe.name}"
-            if cache_key in self._subscribe_infos:
+            cache_key = tuple(getattr(subscribe, field, None) for field in (
+                "id", "name", "year", "season", "type", "media_source", "media_id"
+            ))
+            current_keys.add(cache_key)
+            cached = self._subscribe_infos.get(cache_key)
+            if cached and (cached[1] or not task.strict_admission):
                 continue
-            titles = [subscribe.name]
+            name = (subscribe.name or "").strip()
+            titles = {name} if name else set()
+            resolved = False
             try:
                 meta = MetaInfo(subscribe.name)
                 meta.year = subscribe.year
@@ -3135,17 +3193,27 @@ class BrushFlow(_PluginBase):
                     media_id=subscribe.media_id,
                     cache=True,
                 )
-                if mediainfo:
-                    titles.extend(mediainfo.names)
+                names = mediainfo.names if mediainfo else []
+                if not isinstance(names, (list, tuple, set)):
+                    raise ValueError("订阅别名格式错误")
+                aliases = {alias.strip() for alias in names if alias and alias.strip()}
+                if not aliases:
+                    raise ValueError("未识别到订阅别名")
+                titles.update(aliases)
+                for field in ("title", "original_title"):
+                    title = getattr(mediainfo, field, None)
+                    if isinstance(title, str) and title.strip():
+                        titles.add(title.strip())
+                resolved = True
             except Exception as err:
                 if task.strict_admission:
                     raise RuntimeError("无法核对订阅别名") from err
                 logger.error(f"识别订阅 {subscribe.name} 失败：{str(err)}")
-            self._subscribe_infos[cache_key] = [item.strip() for item in titles if item and item.strip()]
-        current_keys = {f"{subscribe.id}_{subscribe.name}" for subscribe in subscribes}
+            # 非严格任务允许降级到订阅名，严格任务必须重新识别这类缓存。
+            self._subscribe_infos[cache_key] = (titles, resolved)
         for cache_key in set(self._subscribe_infos) - current_keys:
             self._subscribe_infos.pop(cache_key, None)
-        return {title for titles in self._subscribe_infos.values() for title in titles}
+        return {title for titles, _ in self._subscribe_infos.values() for title in titles}
 
     @staticmethod
     def __filter_torrents_contains_subscribe(

@@ -226,3 +226,63 @@ def test_readback_disagreement_does_not_send_or_overwrite(strict, replacement):
     assert not plugin._BrushFlow__download(candidate, records)
     qb.add_torrent.assert_not_called()
     assert saved[-1] == records == other
+
+
+@pytest.fixture
+def aliases(strict, monkeypatch):
+    plugin, task, *_ = strict
+    subscription = SimpleNamespace(id=1, name="示例中文名", year="2020", season=None,
+                                   type=module.MediaType.MOVIE.value, media_source="fixture", media_id="one")
+    monkeypatch.setattr(module, "SubscribeOper", lambda: SimpleNamespace(list=lambda: [subscription]))
+    monkeypatch.setattr(module, "MetaInfo", lambda name: SimpleNamespace())
+    plugin._subscribe_infos = {}
+    recognize = MagicMock()
+    monkeypatch.setattr(plugin, "chain", SimpleNamespace(recognize_media=recognize), raising=False)
+    return plugin, task, subscription, recognize
+
+
+@pytest.mark.parametrize("failure", [None, LookupError(), SimpleNamespace(names=[]),
+                                     SimpleNamespace(names=[" "]), SimpleNamespace(names="invalid")])
+@pytest.mark.parametrize("legacy_first", [False, True])
+def test_subscription_alias_recovery(aliases, failure, legacy_first):
+    plugin, task, subscription, recognize = aliases
+    resolved = SimpleNamespace(names=["示例译名"], original_title="Sample Original")
+    recognize.side_effect = [failure] * (2 if legacy_first else 1) + [resolved]
+    if legacy_first:
+        task.strict_admission = False
+        assert plugin._BrushFlow__get_subscribe_titles() == {subscription.name}
+        task.strict_admission = True
+    with pytest.raises(RuntimeError, match="订阅别名"):
+        plugin._BrushFlow__get_subscribe_titles()
+    titles = plugin._BrushFlow__get_subscribe_titles()
+    assert titles == {subscription.name, "示例译名", "Sample Original"}
+    rows = [TorrentInfo(title=subscription.name), TorrentInfo(title="示例译名"),
+            TorrentInfo(title="样本", description="sample original"), TorrentInfo(title="无关")]
+    assert plugin._BrushFlow__filter_torrents_contains_subscribe(rows, titles) == rows[-1:]
+    assert plugin._BrushFlow__get_subscribe_titles() == titles
+    assert recognize.call_count == (3 if legacy_first else 2)
+
+
+def test_subscription_identity_changes_invalidate_aliases(aliases):
+    plugin, task, subscription, recognize = aliases
+    recognize.side_effect = [SimpleNamespace(names=["旧别名"]), None]
+    assert "旧别名" in plugin._BrushFlow__get_subscribe_titles()
+    subscription.media_id = "two"
+    with pytest.raises(RuntimeError, match="订阅别名"):
+        plugin._BrushFlow__get_subscribe_titles()
+    task.except_subscribe = False
+    assert plugin._BrushFlow__get_subscribe_titles() == set()
+    assert recognize.call_count == 2
+
+
+def test_strict_unresolved_subscription_stops_before_browsing(aliases, monkeypatch):
+    plugin, task, _, recognize = aliases
+    recognize.return_value = None
+    monkeypatch.setattr(module, "SiteOper", MagicMock())
+    monkeypatch.setattr(plugin, "_validate_task_reference", lambda _: True)
+    monkeypatch.setattr(plugin, "_BrushFlow__evaluate_pre_conditions_for_brush", lambda: (True, None))
+    browse = MagicMock()
+    monkeypatch.setattr(plugin, "_BrushFlow__brush_site_torrents", browse)
+    with pytest.raises(RuntimeError, match="订阅别名"):
+        plugin._run_brush(task, plugin._new_run_report("brush"))
+    browse.assert_not_called()
