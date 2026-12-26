@@ -1,1 +1,1 @@
-sentry_sdk
+sentry_sdk<3
