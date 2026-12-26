@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, c as cloneTask, n as normalizeTask, t as taskStateMeta, a as formatDateTime, f as formatBytes, b as formatDuration, d as torrentProgress, u as unwrapResponse, e as normalizeSettings } from './_plugin-vue_export-helper-DhiBWyuL.js';
+import { _ as _export_sfc, c as cloneTask, n as normalizeTask, t as taskStateMeta, a as formatDateTime, f as formatBytes, b as formatDuration, d as torrentProgress, u as unwrapResponse, e as normalizeSettings } from './_plugin-vue_export-helper-CvALiPSD.js';
 
-const {unref:_unref$1,toDisplayString:_toDisplayString$1,createTextVNode:_createTextVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,createVNode:_createVNode$1,createElementVNode:_createElementVNode$1,openBlock:_openBlock$1,createBlock:_createBlock$1,createCommentVNode:_createCommentVNode$1,withModifiers:_withModifiers} = await importShared('vue');
+const {unref:_unref$1,toDisplayString:_toDisplayString$1,createTextVNode:_createTextVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,createVNode:_createVNode$1,createElementVNode:_createElementVNode$1,openBlock:_openBlock$1,createBlock:_createBlock$1,createCommentVNode:_createCommentVNode$1,Fragment:_Fragment$1,createElementBlock:_createElementBlock$1,withModifiers:_withModifiers} = await importShared('vue');
 
 
 const _hoisted_1$1 = { class: "editor-section" };
@@ -89,6 +89,7 @@ return (_ctx, _cache) => {
   const _component_VRow = _resolveComponent$1("VRow");
   const _component_VSwitch = _resolveComponent$1("VSwitch");
   const _component_VWindowItem = _resolveComponent$1("VWindowItem");
+  const _component_VAlert = _resolveComponent$1("VAlert");
   const _component_VBtnToggle = _resolveComponent$1("VBtnToggle");
   const _component_VWindow = _resolveComponent$1("VWindow");
   const _component_VSheet = _resolveComponent$1("VSheet");
@@ -102,7 +103,7 @@ return (_ctx, _cache) => {
     scrollable: "",
     fullscreen: _unref$1(display).smAndDown.value,
     "max-width": "74rem",
-    "onUpdate:modelValue": _cache[46] || (_cache[46] = value => emit('update:modelValue', value))
+    "onUpdate:modelValue": _cache[49] || (_cache[49] = value => emit('update:modelValue', value))
   }, {
     default: _withCtx$1(() => [
       _createVNode$1(_component_VCard, { class: "brushflow-editor" }, {
@@ -127,9 +128,9 @@ return (_ctx, _cache) => {
                 loading: __props.saving,
                 onClick: saveTask
               }, {
-                default: _withCtx$1(() => _cache[47] || (_cache[47] = [
-                  _createTextVNode$1(" 保存任务 ")
-                ])),
+                default: _withCtx$1(() => [...(_cache[50] || (_cache[50] = [
+                  _createTextVNode$1(" 保存任务 ", -1)
+                ]))]),
                 _: 1
               }, 8, ["loading"]),
               _createVNode$1(_component_VBtn, {
@@ -163,45 +164,45 @@ return (_ctx, _cache) => {
                         value: "base",
                         "prepend-icon": "mdi-calendar-clock"
                       }, {
-                        default: _withCtx$1(() => _cache[48] || (_cache[48] = [
-                          _createTextVNode$1("基础与调度")
-                        ])),
+                        default: _withCtx$1(() => [...(_cache[51] || (_cache[51] = [
+                          _createTextVNode$1("基础与调度", -1)
+                        ]))]),
                         _: 1
                       }),
                       _createVNode$1(_component_VTab, {
                         value: "selection",
                         "prepend-icon": "mdi-filter-cog-outline"
                       }, {
-                        default: _withCtx$1(() => _cache[49] || (_cache[49] = [
-                          _createTextVNode$1("选种规则")
-                        ])),
+                        default: _withCtx$1(() => [...(_cache[52] || (_cache[52] = [
+                          _createTextVNode$1("选种规则", -1)
+                        ]))]),
                         _: 1
                       }),
                       _createVNode$1(_component_VTab, {
                         value: "limits",
                         "prepend-icon": "mdi-gauge"
                       }, {
-                        default: _withCtx$1(() => _cache[50] || (_cache[50] = [
-                          _createTextVNode$1("运行限额")
-                        ])),
+                        default: _withCtx$1(() => [...(_cache[53] || (_cache[53] = [
+                          _createTextVNode$1("运行限额", -1)
+                        ]))]),
                         _: 1
                       }),
                       _createVNode$1(_component_VTab, {
                         value: "delete",
                         "prepend-icon": "mdi-delete-clock-outline"
                       }, {
-                        default: _withCtx$1(() => _cache[51] || (_cache[51] = [
-                          _createTextVNode$1("删种规则")
-                        ])),
+                        default: _withCtx$1(() => [...(_cache[54] || (_cache[54] = [
+                          _createTextVNode$1("删种规则", -1)
+                        ]))]),
                         _: 1
                       }),
                       _createVNode$1(_component_VTab, {
                         value: "advanced",
                         "prepend-icon": "mdi-tune-variant"
                       }, {
-                        default: _withCtx$1(() => _cache[52] || (_cache[52] = [
-                          _createTextVNode$1("高级")
-                        ])),
+                        default: _withCtx$1(() => [...(_cache[55] || (_cache[55] = [
+                          _createTextVNode$1("高级", -1)
+                        ]))]),
                         _: 1
                       })
                     ]),
@@ -212,7 +213,7 @@ return (_ctx, _cache) => {
                   }, null, 8, ["vertical"]),
                   _createVNode$1(_component_VWindow, {
                     modelValue: activeTab.value,
-                    "onUpdate:modelValue": _cache[45] || (_cache[45] = $event => ((activeTab).value = $event)),
+                    "onUpdate:modelValue": _cache[48] || (_cache[48] = $event => ((activeTab).value = $event)),
                     touch: false,
                     class: "brushflow-editor__window"
                   }, {
@@ -221,7 +222,7 @@ return (_ctx, _cache) => {
                         default: _withCtx$1(() => [
                           _createElementVNode$1("section", _hoisted_1$1, [
                             _createElementVNode$1("header", _hoisted_2$1, [
-                              _cache[54] || (_cache[54] = _createElementVNode$1("div", null, [
+                              _cache[57] || (_cache[57] = _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "任务身份"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "每个任务绑定一个站点和下载器")
                               ], -1)),
@@ -230,9 +231,9 @@ return (_ctx, _cache) => {
                                 color: "primary",
                                 variant: "tonal"
                               }, {
-                                default: _withCtx$1(() => _cache[53] || (_cache[53] = [
-                                  _createTextVNode$1("必填")
-                                ])),
+                                default: _withCtx$1(() => [...(_cache[56] || (_cache[56] = [
+                                  _createTextVNode$1("必填", -1)
+                                ]))]),
                                 _: 1
                               })
                             ]),
@@ -319,7 +320,7 @@ return (_ctx, _cache) => {
                             ])
                           ]),
                           _createElementVNode$1("section", _hoisted_4$1, [
-                            _cache[55] || (_cache[55] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[58] || (_cache[58] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "刷新计划"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "刷流刷新和下载状态检查分别调度")
@@ -394,7 +395,7 @@ return (_ctx, _cache) => {
                             })
                           ]),
                           _createElementVNode$1("section", _hoisted_5$1, [
-                            _cache[56] || (_cache[56] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[59] || (_cache[59] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "站点分享率控制"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "根据最新站点统计自动等待或恢复刷流")
@@ -440,7 +441,7 @@ return (_ctx, _cache) => {
                       _createVNode$1(_component_VWindowItem, { value: "selection" }, {
                         default: _withCtx$1(() => [
                           _createElementVNode$1("section", _hoisted_6$1, [
-                            _cache[57] || (_cache[57] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[61] || (_cache[61] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "来源与促销"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "沿用站点列表页或 RSS 获取链路")
@@ -510,11 +511,49 @@ return (_ctx, _cache) => {
                                 color: "primary",
                                 "hide-details": "",
                                 inset: ""
+                              }, null, 8, ["modelValue"]),
+                              _createVNode$1(_component_VSwitch, {
+                                modelValue: localTask.value.strict_admission,
+                                "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => ((localTask.value.strict_admission) = $event)),
+                                label: "严格准入（仅 qB，禁用自动删除）",
+                                color: "primary",
+                                "hide-details": "",
+                                inset: ""
                               }, null, 8, ["modelValue"])
-                            ])
+                            ]),
+                            (localTask.value.strict_admission)
+                              ? (_openBlock$1(), _createElementBlock$1(_Fragment$1, { key: 0 }, [
+                                  _createVNode$1(_component_VAlert, {
+                                    type: "info",
+                                    variant: "tonal",
+                                    density: "compact"
+                                  }, {
+                                    default: _withCtx$1(() => [...(_cache[60] || (_cache[60] = [
+                                      _createTextVNode$1(" 仅允许免费种子，必须排除订阅。全站考核需关闭排除 H&R，已有一项即暂停新增。其他任务需排除 H&R 且有明确的免考核标签。 ", -1)
+                                    ]))]),
+                                    _: 1
+                                  }),
+                                  _createVNode$1(_component_VTextField, {
+                                    modelValue: localTask.value.min_free_minutes,
+                                    "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => ((localTask.value.min_free_minutes) = $event)),
+                                    modelModifiers: { number: true },
+                                    type: "number",
+                                    min: "1",
+                                    label: "最少剩余免费分钟（必填）"
+                                  }, null, 8, ["modelValue"]),
+                                  (!localTask.value.site_hr_active)
+                                    ? (_openBlock$1(), _createBlock$1(_component_VTextField, {
+                                        key: 0,
+                                        modelValue: localTask.value.non_hr_label,
+                                        "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((localTask.value.non_hr_label) = $event)),
+                                        label: "站点明确免考核的标签（精确匹配）"
+                                      }, null, 8, ["modelValue"]))
+                                    : _createCommentVNode$1("", true)
+                                ], 64))
+                              : _createCommentVNode$1("", true)
                           ]),
                           _createElementVNode$1("section", _hoisted_8$1, [
-                            _cache[58] || (_cache[58] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[62] || (_cache[62] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "候选过滤"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "范围字段支持单值或“最小值-最大值”")
@@ -529,7 +568,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.size,
-                                      "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => ((localTask.value.size) = $event)),
+                                      "onUpdate:modelValue": _cache[21] || (_cache[21] = $event => ((localTask.value.size) = $event)),
                                       label: "种子大小（GB）",
                                       placeholder: "10-80"
                                     }, null, 8, ["modelValue"])
@@ -543,7 +582,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seeder,
-                                      "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => ((localTask.value.seeder) = $event)),
+                                      "onUpdate:modelValue": _cache[22] || (_cache[22] = $event => ((localTask.value.seeder) = $event)),
                                       label: "做种人数",
                                       placeholder: "1-10"
                                     }, null, 8, ["modelValue"])
@@ -557,7 +596,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.pubtime,
-                                      "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((localTask.value.pubtime) = $event)),
+                                      "onUpdate:modelValue": _cache[23] || (_cache[23] = $event => ((localTask.value.pubtime) = $event)),
                                       label: "发布时间（分钟）",
                                       placeholder: "5-120"
                                     }, null, 8, ["modelValue"])
@@ -571,7 +610,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.timezone_offset,
-                                      "onUpdate:modelValue": _cache[21] || (_cache[21] = $event => ((localTask.value.timezone_offset) = $event)),
+                                      "onUpdate:modelValue": _cache[24] || (_cache[24] = $event => ((localTask.value.timezone_offset) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       label: "站点时区偏移（小时）"
@@ -586,7 +625,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.include,
-                                      "onUpdate:modelValue": _cache[22] || (_cache[22] = $event => ((localTask.value.include) = $event)),
+                                      "onUpdate:modelValue": _cache[25] || (_cache[25] = $event => ((localTask.value.include) = $event)),
                                       label: "包含规则",
                                       placeholder: "支持正则表达式"
                                     }, null, 8, ["modelValue"])
@@ -597,7 +636,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.exclude,
-                                      "onUpdate:modelValue": _cache[23] || (_cache[23] = $event => ((localTask.value.exclude) = $event)),
+                                      "onUpdate:modelValue": _cache[26] || (_cache[26] = $event => ((localTask.value.exclude) = $event)),
                                       label: "排除规则",
                                       placeholder: "支持正则表达式"
                                     }, null, 8, ["modelValue"])
@@ -614,7 +653,7 @@ return (_ctx, _cache) => {
                       _createVNode$1(_component_VWindowItem, { value: "limits" }, {
                         default: _withCtx$1(() => [
                           _createElementVNode$1("section", _hoisted_9$1, [
-                            _cache[59] || (_cache[59] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[63] || (_cache[63] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "新增任务上限"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "达到任一上限后停止为当前任务新增种子")
@@ -629,7 +668,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.disksize,
-                                      "onUpdate:modelValue": _cache[24] || (_cache[24] = $event => ((localTask.value.disksize) = $event)),
+                                      "onUpdate:modelValue": _cache[27] || (_cache[27] = $event => ((localTask.value.disksize) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -645,7 +684,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.maxdlcount,
-                                      "onUpdate:modelValue": _cache[25] || (_cache[25] = $event => ((localTask.value.maxdlcount) = $event)),
+                                      "onUpdate:modelValue": _cache[28] || (_cache[28] = $event => ((localTask.value.maxdlcount) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -661,7 +700,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.maxupspeed,
-                                      "onUpdate:modelValue": _cache[26] || (_cache[26] = $event => ((localTask.value.maxupspeed) = $event)),
+                                      "onUpdate:modelValue": _cache[29] || (_cache[29] = $event => ((localTask.value.maxupspeed) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -677,7 +716,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.maxdlspeed,
-                                      "onUpdate:modelValue": _cache[27] || (_cache[27] = $event => ((localTask.value.maxdlspeed) = $event)),
+                                      "onUpdate:modelValue": _cache[30] || (_cache[30] = $event => ((localTask.value.maxdlspeed) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -691,7 +730,7 @@ return (_ctx, _cache) => {
                             })
                           ]),
                           _createElementVNode$1("section", _hoisted_10$1, [
-                            _cache[60] || (_cache[60] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[64] || (_cache[64] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "单种限速"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "只作用于当前任务新添加的种子")
@@ -706,7 +745,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.up_speed,
-                                      "onUpdate:modelValue": _cache[28] || (_cache[28] = $event => ((localTask.value.up_speed) = $event)),
+                                      "onUpdate:modelValue": _cache[31] || (_cache[31] = $event => ((localTask.value.up_speed) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -722,7 +761,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.dl_speed,
-                                      "onUpdate:modelValue": _cache[29] || (_cache[29] = $event => ((localTask.value.dl_speed) = $event)),
+                                      "onUpdate:modelValue": _cache[32] || (_cache[32] = $event => ((localTask.value.dl_speed) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -749,7 +788,7 @@ return (_ctx, _cache) => {
                             ]),
                             _createVNode$1(_component_VBtnToggle, {
                               modelValue: localTask.value.proxy_delete,
-                              "onUpdate:modelValue": _cache[30] || (_cache[30] = $event => ((localTask.value.proxy_delete) = $event)),
+                              "onUpdate:modelValue": _cache[33] || (_cache[33] = $event => ((localTask.value.proxy_delete) = $event)),
                               mandatory: "",
                               color: "primary",
                               divided: ""
@@ -777,7 +816,7 @@ return (_ctx, _cache) => {
                                       default: _withCtx$1(() => [
                                         _createVNode$1(_component_VTextField, {
                                           modelValue: localTask.value.delete_size_range,
-                                          "onUpdate:modelValue": _cache[31] || (_cache[31] = $event => ((localTask.value.delete_size_range) = $event)),
+                                          "onUpdate:modelValue": _cache[34] || (_cache[34] = $event => ((localTask.value.delete_size_range) = $event)),
                                           label: "动态删种阈值（GB）",
                                           placeholder: "如 350-500"
                                         }, null, 8, ["modelValue"])
@@ -790,7 +829,7 @@ return (_ctx, _cache) => {
                               : _createCommentVNode$1("", true)
                           ]),
                           _createElementVNode$1("section", _hoisted_15$1, [
-                            _cache[61] || (_cache[61] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[65] || (_cache[65] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "触发条件"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "普通模式满足任一条件即删除")
@@ -805,7 +844,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seed_time,
-                                      "onUpdate:modelValue": _cache[32] || (_cache[32] = $event => ((localTask.value.seed_time) = $event)),
+                                      "onUpdate:modelValue": _cache[35] || (_cache[35] = $event => ((localTask.value.seed_time) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -821,7 +860,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.hr_seed_time,
-                                      "onUpdate:modelValue": _cache[33] || (_cache[33] = $event => ((localTask.value.hr_seed_time) = $event)),
+                                      "onUpdate:modelValue": _cache[36] || (_cache[36] = $event => ((localTask.value.hr_seed_time) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -837,7 +876,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seed_ratio,
-                                      "onUpdate:modelValue": _cache[34] || (_cache[34] = $event => ((localTask.value.seed_ratio) = $event)),
+                                      "onUpdate:modelValue": _cache[37] || (_cache[37] = $event => ((localTask.value.seed_ratio) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -853,7 +892,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seed_size,
-                                      "onUpdate:modelValue": _cache[35] || (_cache[35] = $event => ((localTask.value.seed_size) = $event)),
+                                      "onUpdate:modelValue": _cache[38] || (_cache[38] = $event => ((localTask.value.seed_size) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -869,7 +908,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.download_time,
-                                      "onUpdate:modelValue": _cache[36] || (_cache[36] = $event => ((localTask.value.download_time) = $event)),
+                                      "onUpdate:modelValue": _cache[39] || (_cache[39] = $event => ((localTask.value.download_time) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -885,7 +924,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seed_inactivetime,
-                                      "onUpdate:modelValue": _cache[37] || (_cache[37] = $event => ((localTask.value.seed_inactivetime) = $event)),
+                                      "onUpdate:modelValue": _cache[40] || (_cache[40] = $event => ((localTask.value.seed_inactivetime) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -901,7 +940,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.seed_avgspeed,
-                                      "onUpdate:modelValue": _cache[38] || (_cache[38] = $event => ((localTask.value.seed_avgspeed) = $event)),
+                                      "onUpdate:modelValue": _cache[41] || (_cache[41] = $event => ((localTask.value.seed_avgspeed) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -917,7 +956,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.delete_except_tags,
-                                      "onUpdate:modelValue": _cache[39] || (_cache[39] = $event => ((localTask.value.delete_except_tags) = $event)),
+                                      "onUpdate:modelValue": _cache[42] || (_cache[42] = $event => ((localTask.value.delete_except_tags) = $event)),
                                       label: "删除排除标签"
                                     }, null, 8, ["modelValue"])
                                   ]),
@@ -928,7 +967,7 @@ return (_ctx, _cache) => {
                             }),
                             _createVNode$1(_component_VSwitch, {
                               modelValue: localTask.value.del_no_free,
-                              "onUpdate:modelValue": _cache[40] || (_cache[40] = $event => ((localTask.value.del_no_free) = $event)),
+                              "onUpdate:modelValue": _cache[43] || (_cache[43] = $event => ((localTask.value.del_no_free) = $event)),
                               label: "删除促销过期的未完成下载",
                               color: "primary",
                               "hide-details": "",
@@ -941,7 +980,7 @@ return (_ctx, _cache) => {
                       _createVNode$1(_component_VWindowItem, { value: "advanced" }, {
                         default: _withCtx$1(() => [
                           _createElementVNode$1("section", _hoisted_16$1, [
-                            _cache[62] || (_cache[62] = _createElementVNode$1("header", { class: "editor-section__head" }, [
+                            _cache[66] || (_cache[66] = _createElementVNode$1("header", { class: "editor-section__head" }, [
                               _createElementVNode$1("div", null, [
                                 _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "下载器适配"),
                                 _createElementVNode$1("div", { class: "text-body-2 text-medium-emphasis" }, "保留原有分类、提示跳过和自动归档能力")
@@ -956,7 +995,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.qb_category,
-                                      "onUpdate:modelValue": _cache[41] || (_cache[41] = $event => ((localTask.value.qb_category) = $event)),
+                                      "onUpdate:modelValue": _cache[44] || (_cache[44] = $event => ((localTask.value.qb_category) = $event)),
                                       label: "qBittorrent 分类"
                                     }, null, 8, ["modelValue"])
                                   ]),
@@ -969,7 +1008,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.auto_archive_days,
-                                      "onUpdate:modelValue": _cache[42] || (_cache[42] = $event => ((localTask.value.auto_archive_days) = $event)),
+                                      "onUpdate:modelValue": _cache[45] || (_cache[45] = $event => ((localTask.value.auto_archive_days) = $event)),
                                       modelModifiers: { number: true },
                                       type: "number",
                                       min: "0",
@@ -982,7 +1021,7 @@ return (_ctx, _cache) => {
                                   default: _withCtx$1(() => [
                                     _createVNode$1(_component_VTextField, {
                                       modelValue: localTask.value.tag,
-                                      "onUpdate:modelValue": _cache[43] || (_cache[43] = $event => ((localTask.value.tag) = $event)),
+                                      "onUpdate:modelValue": _cache[46] || (_cache[46] = $event => ((localTask.value.tag) = $event)),
                                       label: "下载器标签（可选）",
                                       placeholder: "默认：刷流-站点名",
                                       hint: "下载器中的种子标签，留空自动使用「刷流-站点名」；同一站点存在多个任务时请设置为不同标签",
@@ -997,7 +1036,7 @@ return (_ctx, _cache) => {
                             _createElementVNode$1("div", _hoisted_17$1, [
                               _createVNode$1(_component_VSwitch, {
                                 modelValue: localTask.value.site_skip_tips,
-                                "onUpdate:modelValue": _cache[44] || (_cache[44] = $event => ((localTask.value.site_skip_tips) = $event)),
+                                "onUpdate:modelValue": _cache[47] || (_cache[47] = $event => ((localTask.value.site_skip_tips) = $event)),
                                 label: "自动跳过下载提示",
                                 color: "primary",
                                 "hide-details": "",
@@ -1016,42 +1055,42 @@ return (_ctx, _cache) => {
                     class: "brushflow-editor__summary"
                   }, {
                     default: _withCtx$1(() => [
-                      _cache[72] || (_cache[72] = _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "配置摘要", -1)),
+                      _cache[76] || (_cache[76] = _createElementVNode$1("div", { class: "text-subtitle-1 font-weight-medium" }, "配置摘要", -1)),
                       _createElementVNode$1("dl", null, [
                         _createElementVNode$1("div", null, [
-                          _cache[63] || (_cache[63] = _createElementVNode$1("dt", null, "站点", -1)),
+                          _cache[67] || (_cache[67] = _createElementVNode$1("dt", null, "站点", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(siteName.value), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[64] || (_cache[64] = _createElementVNode$1("dt", null, "下载器", -1)),
+                          _cache[68] || (_cache[68] = _createElementVNode$1("dt", null, "下载器", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.downloader || '未选择'), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[65] || (_cache[65] = _createElementVNode$1("dt", null, "刷新", -1)),
+                          _cache[69] || (_cache[69] = _createElementVNode$1("dt", null, "刷新", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(scheduleText.value), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[66] || (_cache[66] = _createElementVNode$1("dt", null, "检查", -1)),
+                          _cache[70] || (_cache[70] = _createElementVNode$1("dt", null, "检查", -1)),
                           _createElementVNode$1("dd", null, "每 " + _toDisplayString$1(localTask.value.check_interval || 5) + " 分钟", 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[67] || (_cache[67] = _createElementVNode$1("dt", null, "时段", -1)),
+                          _cache[71] || (_cache[71] = _createElementVNode$1("dt", null, "时段", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.active_time_range || '全天'), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[68] || (_cache[68] = _createElementVNode$1("dt", null, "目标分享率", -1)),
+                          _cache[72] || (_cache[72] = _createElementVNode$1("dt", null, "目标分享率", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.site_ratio_control ? localTask.value.site_ratio_target || '未设置' : '关闭'), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[69] || (_cache[69] = _createElementVNode$1("dt", null, "促销", -1)),
+                          _cache[73] || (_cache[73] = _createElementVNode$1("dt", null, "促销", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.freeleech === '2xfree' ? '2X 免费' : localTask.value.freeleech === 'free' ? '免费' : '全部'), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[70] || (_cache[70] = _createElementVNode$1("dt", null, "保种上限", -1)),
+                          _cache[74] || (_cache[74] = _createElementVNode$1("dt", null, "保种上限", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.disksize ? `${localTask.value.disksize} GB` : '不限'), 1)
                         ]),
                         _createElementVNode$1("div", null, [
-                          _cache[71] || (_cache[71] = _createElementVNode$1("dt", null, "删除", -1)),
+                          _cache[75] || (_cache[75] = _createElementVNode$1("dt", null, "删除", -1)),
                           _createElementVNode$1("dd", null, _toDisplayString$1(localTask.value.proxy_delete ? '动态删种' : '按条件删除'), 1)
                         ])
                       ])
@@ -1074,7 +1113,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const TaskEditorDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-cd377202"]]);
+const TaskEditorDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-d8d8dbe5"]]);
 
 const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,mergeProps:_mergeProps,createElementBlock:_createElementBlock,unref:_unref,renderList:_renderList,Fragment:_Fragment,normalizeClass:_normalizeClass,normalizeStyle:_normalizeStyle} = await importShared('vue');
 
@@ -1662,9 +1701,9 @@ return (_ctx, _cache) => {
                       loading: saving.value,
                       onClick: saveSettings
                     }, {
-                      default: _withCtx(() => _cache[24] || (_cache[24] = [
-                        _createTextVNode("保存")
-                      ])),
+                      default: _withCtx(() => [...(_cache[24] || (_cache[24] = [
+                        _createTextVNode("保存", -1)
+                      ]))]),
                       _: 1
                     }, 8, ["loading"])
                   ]),
@@ -1707,9 +1746,9 @@ return (_ctx, _cache) => {
           type: "warning",
           variant: "tonal"
         }, {
-          default: _withCtx(() => _cache[25] || (_cache[25] = [
-            _createTextVNode(" 插件当前未启用，任务配置与历史仍可查看，启用后才会注册刷新和检查服务。 ")
-          ])),
+          default: _withCtx(() => [...(_cache[25] || (_cache[25] = [
+            _createTextVNode(" 插件当前未启用，任务配置与历史仍可查看，启用后才会注册刷新和检查服务。 ", -1)
+          ]))]),
           _: 1
         }))
       : _createCommentVNode("", true),
@@ -1732,9 +1771,9 @@ return (_ctx, _cache) => {
               "prepend-icon": "mdi-plus",
               onClick: openCreateTask
             }, {
-              default: _withCtx(() => _cache[26] || (_cache[26] = [
-                _createTextVNode("创建第一个任务")
-              ])),
+              default: _withCtx(() => [...(_cache[26] || (_cache[26] = [
+                _createTextVNode("创建第一个任务", -1)
+              ]))]),
               _: 1
             })
           ]))
@@ -1812,9 +1851,9 @@ return (_ctx, _cache) => {
                     "prepend-icon": "mdi-plus",
                     onClick: openCreateTask
                   }, {
-                    default: _withCtx(() => _cache[30] || (_cache[30] = [
-                      _createTextVNode(" 新建任务 ")
-                    ])),
+                    default: _withCtx(() => [...(_cache[30] || (_cache[30] = [
+                      _createTextVNode(" 新建任务 ", -1)
+                    ]))]),
                     _: 1
                   })
                 ]),
@@ -1908,21 +1947,21 @@ return (_ctx, _cache) => {
                     }, {
                       default: _withCtx(() => [
                         _createVNode(_component_VTab, { value: "overview" }, {
-                          default: _withCtx(() => _cache[31] || (_cache[31] = [
-                            _createTextVNode("任务概览")
-                          ])),
+                          default: _withCtx(() => [...(_cache[31] || (_cache[31] = [
+                            _createTextVNode("任务概览", -1)
+                          ]))]),
                           _: 1
                         }),
                         _createVNode(_component_VTab, { value: "diagnostics" }, {
-                          default: _withCtx(() => _cache[32] || (_cache[32] = [
-                            _createTextVNode("运行诊断")
-                          ])),
+                          default: _withCtx(() => [...(_cache[32] || (_cache[32] = [
+                            _createTextVNode("运行诊断", -1)
+                          ]))]),
                           _: 1
                         }),
                         _createVNode(_component_VTab, { value: "config" }, {
-                          default: _withCtx(() => _cache[33] || (_cache[33] = [
-                            _createTextVNode("任务配置")
-                          ])),
+                          default: _withCtx(() => [...(_cache[33] || (_cache[33] = [
+                            _createTextVNode("任务配置", -1)
+                          ]))]),
                           _: 1
                         })
                       ]),
@@ -2096,9 +2135,9 @@ return (_ctx, _cache) => {
                                     "append-icon": "mdi-arrow-right",
                                     onClick: _cache[14] || (_cache[14] = $event => (activeTab.value = 'diagnostics'))
                                   }, {
-                                    default: _withCtx(() => _cache[50] || (_cache[50] = [
-                                      _createTextVNode(" 查看运行诊断 ")
-                                    ])),
+                                    default: _withCtx(() => [...(_cache[50] || (_cache[50] = [
+                                      _createTextVNode(" 查看运行诊断 ", -1)
+                                    ]))]),
                                     _: 1
                                   })
                                 ]),
@@ -2135,21 +2174,21 @@ return (_ctx, _cache) => {
                                   }, {
                                     default: _withCtx(() => [
                                       _createVNode(_component_VBtn, { value: "active" }, {
-                                        default: _withCtx(() => _cache[53] || (_cache[53] = [
-                                          _createTextVNode("活跃")
-                                        ])),
+                                        default: _withCtx(() => [...(_cache[53] || (_cache[53] = [
+                                          _createTextVNode("活跃", -1)
+                                        ]))]),
                                         _: 1
                                       }),
                                       _createVNode(_component_VBtn, { value: "deleted" }, {
-                                        default: _withCtx(() => _cache[54] || (_cache[54] = [
-                                          _createTextVNode("已删除")
-                                        ])),
+                                        default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
+                                          _createTextVNode("已删除", -1)
+                                        ]))]),
                                         _: 1
                                       }),
                                       _createVNode(_component_VBtn, { value: "all" }, {
-                                        default: _withCtx(() => _cache[55] || (_cache[55] = [
-                                          _createTextVNode("全部")
-                                        ])),
+                                        default: _withCtx(() => [...(_cache[55] || (_cache[55] = [
+                                          _createTextVNode("全部", -1)
+                                        ]))]),
                                         _: 1
                                       })
                                     ]),
@@ -2195,9 +2234,9 @@ return (_ctx, _cache) => {
                                   "item.policy": _withCtx(({ item }) => [
                                     _createTextVNode(_toDisplayString(torrentPolicy(item)), 1)
                                   ]),
-                                  "no-data": _withCtx(() => _cache[56] || (_cache[56] = [
+                                  "no-data": _withCtx(() => [...(_cache[56] || (_cache[56] = [
                                     _createElementVNode("div", { class: "brushflow-table-empty" }, "当前筛选下没有种子记录", -1)
-                                  ])),
+                                  ]))]),
                                   _: 1
                                 }, 8, ["items", "loading"]),
                                 _createElementVNode("div", _hoisted_30, [
@@ -2469,9 +2508,9 @@ return (_ctx, _cache) => {
                                         "prepend-icon": "mdi-eraser",
                                         onClick: _cache[15] || (_cache[15] = $event => (clearDialog.value = true))
                                       }, {
-                                        default: _withCtx(() => _cache[74] || (_cache[74] = [
-                                          _createTextVNode("清除数据")
-                                        ])),
+                                        default: _withCtx(() => [...(_cache[74] || (_cache[74] = [
+                                          _createTextVNode("清除数据", -1)
+                                        ]))]),
                                         _: 1
                                       })
                                     ]),
@@ -2485,9 +2524,9 @@ return (_ctx, _cache) => {
                                         "prepend-icon": "mdi-delete-outline",
                                         onClick: _cache[16] || (_cache[16] = $event => (deleteDialog.value = true))
                                       }, {
-                                        default: _withCtx(() => _cache[77] || (_cache[77] = [
-                                          _createTextVNode("删除任务")
-                                        ])),
+                                        default: _withCtx(() => [...(_cache[77] || (_cache[77] = [
+                                          _createTextVNode("删除任务", -1)
+                                        ]))]),
                                         _: 1
                                       })
                                     ])
@@ -2537,9 +2576,9 @@ return (_ctx, _cache) => {
                   variant: "text",
                   onClick: _cache[19] || (_cache[19] = $event => (deleteDialog.value = false))
                 }, {
-                  default: _withCtx(() => _cache[81] || (_cache[81] = [
-                    _createTextVNode("取消")
-                  ])),
+                  default: _withCtx(() => [...(_cache[81] || (_cache[81] = [
+                    _createTextVNode("取消", -1)
+                  ]))]),
                   _: 1
                 }),
                 _createVNode(_component_VBtn, {
@@ -2548,9 +2587,9 @@ return (_ctx, _cache) => {
                   loading: saving.value,
                   onClick: confirmDeleteTask
                 }, {
-                  default: _withCtx(() => _cache[82] || (_cache[82] = [
-                    _createTextVNode("删除")
-                  ])),
+                  default: _withCtx(() => [...(_cache[82] || (_cache[82] = [
+                    _createTextVNode("删除", -1)
+                  ]))]),
                   _: 1
                 }, 8, ["loading"])
               ]),
@@ -2571,9 +2610,9 @@ return (_ctx, _cache) => {
         _createVNode(_component_VCard, { title: "清除任务数据" }, {
           default: _withCtx(() => [
             _createVNode(_component_VCardText, null, {
-              default: _withCtx(() => _cache[83] || (_cache[83] = [
-                _createTextVNode("将清除当前任务的统计、运行诊断、托管和归档记录，下载器内的种子与文件不会删除。")
-              ])),
+              default: _withCtx(() => [...(_cache[83] || (_cache[83] = [
+                _createTextVNode("将清除当前任务的统计、运行诊断、托管和归档记录，下载器内的种子与文件不会删除。", -1)
+              ]))]),
               _: 1
             }),
             _createVNode(_component_VCardActions, null, {
@@ -2583,9 +2622,9 @@ return (_ctx, _cache) => {
                   variant: "text",
                   onClick: _cache[21] || (_cache[21] = $event => (clearDialog.value = false))
                 }, {
-                  default: _withCtx(() => _cache[84] || (_cache[84] = [
-                    _createTextVNode("取消")
-                  ])),
+                  default: _withCtx(() => [...(_cache[84] || (_cache[84] = [
+                    _createTextVNode("取消", -1)
+                  ]))]),
                   _: 1
                 }),
                 _createVNode(_component_VBtn, {
@@ -2594,9 +2633,9 @@ return (_ctx, _cache) => {
                   loading: saving.value,
                   onClick: confirmClearTask
                 }, {
-                  default: _withCtx(() => _cache[85] || (_cache[85] = [
-                    _createTextVNode("清除")
-                  ])),
+                  default: _withCtx(() => [...(_cache[85] || (_cache[85] = [
+                    _createTextVNode("清除", -1)
+                  ]))]),
                   _: 1
                 }, 8, ["loading"])
               ]),

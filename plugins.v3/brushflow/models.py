@@ -63,6 +63,9 @@ class BrushTaskPayload(BaseModel):
     proxy_delete: bool = False
     del_no_free: bool = False
     qb_category: Optional[str] = None
+    strict_admission: bool = False
+    min_free_minutes: Optional[int] = Field(None, gt=0)
+    non_hr_label: Optional[str] = None
     site_hr_active: bool = False
     site_skip_tips: bool = False
     rss_support: bool = False
@@ -75,6 +78,7 @@ class BrushTaskPayload(BaseModel):
         "maxdlcount",
         "site_ratio_target",
         "seed_time",
+        "min_free_minutes",
         "hr_seed_time",
         "seed_ratio",
         "seed_size",
