@@ -897,3 +897,327 @@ def test_name_match_across_domains_logs_debug(reseed, monkeypatch):
     matched_logs = [message for message in recorder.debugs if "辅种站点匹配" in message]
     assert len(matched_logs) == 1
     assert "按名称匹配到不同域名" in matched_logs[0]
+
+
+@pytest.fixture
+def outgoing(reseed, monkeypatch, tmp_path):
+    """
+    保留宿主取种的重试、跳转与解析逻辑，只替换网络、时钟和外部配置。
+    """
+    from app.application.torrent import download
+    from app.plugins.iyuuautoseed import site_limit
+
+    site = {"id": 6, "name": "A", "domain": "a.example", "url": "https://a.example/"}
+    reseed.sites.get_indexer.return_value = site
+    reseed.plugin._site_healthy["a.example"] = True
+    monkeypatch.setattr(reseed.plugin, "get_data_path", lambda: tmp_path)
+    monkeypatch.setattr(iyuuautoseed, "TorrentHelper", download.TorrentHelper)
+    monkeypatch.setattr(download, "site_request_config", lambda url, site_id: {"id": site_id})
+    monkeypatch.setattr(download, "get_chain_runtime_config_snapshot", Mock())
+    monkeypatch.setattr(download, "FileCache", Mock(return_value=Mock(get=Mock(return_value=None))))
+    monkeypatch.setattr(download.TorrentHelper, "add_invalid", Mock())
+    monkeypatch.setattr(download, "is_expiring_download_url", lambda url: "ticket" in url)
+    protocol = Mock()
+    protocol.is_torrent_download_confirmation.return_value = False
+    monkeypatch.setattr(download, "get_site_protocol_port", lambda: protocol)
+    clock = SimpleNamespace(now=0)
+    clock.time = lambda: clock.now
+    clock.sleep = lambda delay: setattr(clock, "now", clock.now + delay)
+    monkeypatch.setattr(download, "time", clock)
+    monkeypatch.setattr(site_limit, "time", clock)
+    monkeypatch.setattr(iyuuautoseed, "time", clock)
+    monkeypatch.setattr(download, "wait_for_site_request", Mock())
+    monkeypatch.setattr(download, "defer_site_request", Mock())
+    calls = []
+    responses = []
+
+    def send(**kwargs):
+        """
+        记录每次真正到达 HTTP 端口的请求，首跳模拟六秒耗时。
+        """
+        calls.append(clock.now)
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if response.status_code == 302:
+            clock.sleep(6)
+        return response
+
+    monkeypatch.setattr(download, "_torrent_http_port", Mock(request=send))
+    reseed.request.return_value.get_res.side_effect = lambda *args, **kw: send()
+    reseed.request.return_value.get_stream = None
+    return SimpleNamespace(clock=clock, calls=calls, responses=responses, site=site, protocol=protocol)
+
+
+def _response(status, content=b"<html>error</html>", **headers):
+    """
+    构造可被宿主解析、关闭的站点响应。
+    """
+    response = Response()
+    response.status_code = status
+    response._content = content
+    response._content_consumed = True
+    response.headers.update(headers)
+    return response
+
+
+def test_unlimited_download_requests(reseed, outgoing):
+    """
+    未配置时保留旧行为，单个候选经历跳转、短时地址取种、内容复核和错误探测。
+    """
+    outgoing.responses.extend([_response(302, Location="/ticket"), *[_response(200) for _ in range(3)]])
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == [0, 6, 6, 6]
+
+
+@pytest.mark.parametrize("limits,expected", [
+    ("6 6 3 8", [0, 6]),
+    ("6 7 3 8", [0]),
+    ("6 0 1 8", [0]),
+])
+def test_limited_redirect_and_no_direct_probes(reseed, outgoing, limits, expected):
+    """
+    跨主机跳转仍使用目标站的间隔和轮次，遇到错误页也不绕过预算重取或探测。
+    """
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits(limits)
+    outgoing.responses.extend([_response(302, Location="https://cdn.example/ticket"), _response(200)])
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == expected
+    reseed.request.assert_not_called()
+    if len(expected) == 1:
+        assert not reseed.plugin._permanent_error_caches
+        assert not reseed.plugin._error_caches
+        assert not reseed.plugin.fail
+
+
+def test_retry_exception_and_independent_site(reseed, outgoing):
+    """
+    超时和重试各占一次，耗尽后另一站仍可立即取种。精确规则优先于通配规则。
+    """
+    from app.application.torrent.download import TorrentRequestError
+
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 4\n6 0 2 4")
+    outgoing.responses.extend([TorrentRequestError("超时"), _response(503), _response(200, TORRENT_CONTENT)])
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == [0, 1]
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert not reseed.plugin._permanent_error_caches
+    assert not reseed.plugin._error_caches
+    assert not reseed.plugin._site_down
+    assert not reseed.plugin.fail
+    reseed.plugin._sites.append(7)
+    outgoing.site.update(id=7, name="B", domain="b.example", url="https://b.example/")
+    assert _download(reseed, "b.example", "download.php?id={id}")
+    assert outgoing.calls == [0, 1, 3]
+
+
+def test_candidate_fallback_and_confirmation_share_budget(reseed, outgoing, monkeypatch):
+    """
+    详情页候选回退及首次确认 POST 也须得到许可，不能越过每轮上限。
+    """
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits("* 0 2 4")
+    urls = ["https://a.example/first", "https://a.example/second"]
+    monkeypatch.setattr(reseed.plugin, "_IYUUAutoSeed__get_download_url", lambda **kwargs: (urls, True))
+    outgoing.protocol.is_torrent_download_confirmation.return_value = True
+    outgoing.protocol.parse_torrent_download_confirmation.return_value = (urls[1], {})
+    outgoing.responses.extend([_response(404), _response(200)])
+    assert not _download(reseed, "a.example")
+    assert outgoing.calls == [0, 0]
+    outgoing.protocol.parse_torrent_download_confirmation.assert_called_once()
+    assert reseed.plugin._skip_reasons == {"单站本轮取种上限": 1}
+    assert not reseed.plugin.fail
+    assert not reseed.plugin._permanent_error_caches
+
+
+def test_site_throttle_precedes_budget_and_response_cools_down(reseed, outgoing):
+    """
+    原站点流控命中不扣额，取种返回 429 遵守 Retry-After，不换下一条链接。
+    """
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 4")
+    reseed.sites.check.return_value = (True, "等待 8 秒")
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == []
+    reseed.sites.check.return_value = (False, "")
+    outgoing.clock.now = 8
+    outgoing.responses.append(_response(429, **{"Retry-After": "90"}))
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    assert reseed.plugin._site_cooldown["a.example"] == 98
+    assert outgoing.calls == [8]
+    assert not reseed.plugin.fail
+    assert not reseed.plugin._permanent_error_caches
+
+
+def test_host_cache_hit_does_not_consume_budget(reseed, outgoing):
+    """
+    宿主命中缓存不预扣额度，后续真正出站的请求仍有一次可用。
+    """
+    from app.application.torrent import download
+
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 4")
+    download.FileCache.return_value.get.side_effect = [TORRENT_CONTENT, None]
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == []
+    outgoing.responses.append(_response(200, TORRENT_CONTENT))
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    assert outgoing.calls == [0]
+
+
+@pytest.mark.parametrize("rule,case", [
+    ("* 0 1 8", "round"),
+    ("* 5 3 8", "interval"),
+    ("* 0 3 1", "daily"),
+    ("* 0 1 8", "duplicate"),
+    ("* 0 1 8", "mismatch"),
+    ("* 0 2 8", "429"),
+    ("* 0 3 8", "exact"),
+])
+def test_limited_next_link_keeps_repacked_candidate(reseed, outgoing, monkeypatch, rule, case):
+    """
+    下一链接达限时复用已取到的重打包种子，仍须查重并匹配原文件；有额度时优先精确匹配。
+    """
+    plugin, client = reseed.plugin, reseed.service.instance
+    plugin._request_rules = iyuuautoseed.parse_limits(rule)
+    plugin.iyuu_helper._sites = {3: {"base_url": "a.example", "download_page": "download.php?id={id}"}}
+    urls = ["https://a.example/first", "https://a.example/second", "https://a.example/third"]
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__get_download_url", lambda **kwargs: (urls, True))
+    info = _TORRENT_INFO[:-1] + b"7:privatei1ee"
+    repacked = b"d4:info" + info + b"e"
+    second = _response(429, **{"Retry-After": "90"}) if case == "429" else _response(200, TORRENT_CONTENT)
+    outgoing.responses.extend([_response(200, repacked), second])
+    if case == "duplicate":
+        client.get_torrents.side_effect = [([], False), ([object()], False)]
+
+    added = plugin._IYUUAutoSeed__download_torrent(
+        reseed.seed, reseed.service, "/data", "tv", source_files={"test.iso": 2 if case == "mismatch" else 1}
+    )
+
+    assert outgoing.calls == ([0, 0] if case in ("exact", "429") else [0])
+    if case == "429":
+        assert plugin._site_cooldown["a.example"] == 90
+    assert not plugin.fail and not plugin._error_caches and not plugin._permanent_error_caches
+    if case != "exact":
+        client.get_torrents.assert_called_with(ids=[hashlib.sha1(info).hexdigest()])
+        with pytest.raises(iyuuautoseed.SiteLimitReached):
+            plugin._site_budget.check("6", plugin._request_rules["*"])
+    if case in ("duplicate", "mismatch"):
+        assert not added
+        client.add_torrent.assert_not_called()
+        if case == "duplicate":
+            assert plugin.exist == 1 and SEED_HASH in plugin._success_caches
+        else:
+            assert plugin._skip_reasons == {"辅种文件清单不匹配": 1}
+    else:
+        assert added and not plugin.skipped
+        client.add_torrent.assert_called_once()
+        assert client.add_torrent.call_args.kwargs["content"] == (TORRENT_CONTENT if case == "exact" else repacked)
+
+
+@pytest.mark.parametrize("rule", ["* 0 1 8", "* 0 3 1", "* 6 3 8"])
+def test_direct_template_uses_file_cache_after_limit(reseed, outgoing, tmp_path, rule):
+    """
+    首次出站用掉额度后，另一个直连候选仍可从宿主文件缓存取种，不再次申请站点流控。
+    """
+    from app.adapters.cache.backends import FileBackend
+    from app.application.torrent import download
+
+    plugin = reseed.plugin
+    plugin._request_rules = iyuuautoseed.parse_limits(rule)
+    cache = FileBackend(tmp_path / "cache")
+    download.FileCache.return_value = cache
+    url = "https://a.example/download.php?id=43"
+    cache.set(download.HashUtils.md5(url) + ".torrent", TORRENT_CONTENT, region="torrents")
+    first_info = _TORRENT_INFO.replace(b"test.iso", b"demo.iso")
+    reseed.seed["info_hash"] = hashlib.sha1(first_info).hexdigest()
+    outgoing.responses.append(_response(200, b"d4:info" + first_info + b"e"))
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    reseed.seed.update(torrent_id=43, info_hash=SEED_HASH)
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    assert reseed.service.instance.add_torrent.call_args.kwargs["content"] == TORRENT_CONTENT
+    assert outgoing.calls == [0]
+    assert plugin._site_budget._counts == {"6": 1}
+    download.wait_for_site_request.assert_called_once()
+    reseed.request.assert_not_called()
+
+
+@pytest.mark.parametrize("cached", [None, b"broken", OSError("cache unavailable"), "no-directory"])
+def test_cache_only_miss_skips_without_network(reseed, outgoing, monkeypatch, cached):
+    """
+    已达限的站点不做连通性探测，直连缓存缺失、损坏或读取异常均只记跳过。
+    """
+    from app.application.torrent import download
+
+    plugin = reseed.plugin
+    plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 8")
+    outgoing.responses.append(_response(200, TORRENT_CONTENT))
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    reseed.seed["torrent_id"] = 43
+    plugin._site_healthy.clear()
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__site_healthy", probe)
+    plugin._IYUUAutoSeed__precheck_sites({"source": {"torrent": [reseed.seed]}})
+    if cached == "no-directory":
+        download.FileCache.side_effect = PermissionError()
+    else:
+        download.FileCache.return_value.get.side_effect = [cached]
+    assert not _download(reseed, "a.example", "download.php?id={id}")
+    probe.assert_not_called()
+    assert download.FileCache.call_count == 2
+    assert outgoing.calls == [0]
+    assert not plugin.fail and not plugin._error_caches and not plugin._permanent_error_caches
+    assert plugin._skip_reasons == {"单站本轮取种上限": 1}
+    reseed.request.assert_not_called()
+
+
+def test_limit_allows_later_cached_exact_match(reseed, outgoing, monkeypatch):
+    """
+    首条重打包种子耗尽额度，中间链接未命中，仍优先使用最后一条已缓存的精确匹配。
+    """
+    from app.application.torrent import download
+
+    plugin = reseed.plugin
+    plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 8")
+    urls = [f"https://a.example/{n}" for n in range(3)]
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__get_download_url", lambda **kwargs: (urls, True))
+    download.FileCache.return_value.get.side_effect = [None, None, TORRENT_CONTENT]
+    outgoing.responses.append(_response(200, TORRENT_CONTENT.replace(b"test.iso", b"demo.iso")))
+    assert _download(reseed, "a.example")
+    assert reseed.service.instance.add_torrent.call_args.kwargs["content"] == TORRENT_CONTENT
+    assert outgoing.calls == [0]
+    assert not plugin.skipped and not plugin.fail
+
+
+@pytest.mark.parametrize("template", [
+    "api/torrent/token", "api/download-link/{}", "download/{id}/{rsskey}",
+    "download.php?id={id}&hash={hash}", "download.php?id={id}&sign={sign}",
+    "download.php?id={unknown}", "https://[bad/download/{id}",
+])
+def test_cache_only_never_resolves_remote_templates(reseed, outgoing, template):
+    """
+    查缓存不能发起换票、首页、搜索或详情页请求，模板解析异常也不得回退到网络。
+    """
+    plugin = reseed.plugin
+    plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 8")
+    outgoing.site["apikey"] = "dummy"
+    reseed.seed["name"] = "sample"
+    outgoing.responses.append(_response(200, TORRENT_CONTENT))
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    assert not _download(reseed, "a.example", template)
+    reseed.request.assert_not_called()
+    assert outgoing.calls == [0]
+    assert not plugin.fail and not plugin._site_down and not plugin._permanent_error_caches
+
+
+def test_cache_only_reuses_local_rss_key(reseed, outgoing):
+    """
+    本地已有 RSS 凭据时可直接拼出地址，无需访问首页。
+    """
+    from app.application.torrent import download
+
+    reseed.plugin._request_rules = iyuuautoseed.parse_limits("* 0 1 8")
+    outgoing.site["rss"] = "https://a.example/rss/1.examplekey"
+    outgoing.responses.append(_response(200, TORRENT_CONTENT))
+    assert _download(reseed, "a.example", "download.php?id={id}")
+    download.FileCache.return_value.get.return_value = TORRENT_CONTENT
+    assert _download(reseed, "a.example", "download/{id}/{rsskey}")
+    assert outgoing.calls == [0]
+    reseed.request.assert_not_called()
