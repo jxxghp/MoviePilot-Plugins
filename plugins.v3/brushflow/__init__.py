@@ -40,7 +40,8 @@ from app.schemas.types import EventType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
 
-from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload
+from .models import BrushFlowSettingsPayload, BrushTaskPayload, BrushTaskStatePayload, ReclaimPreview
+from .preview import plan_reclaim, sample_upload
 
 
 TASK_CONFIG_FIELDS = (
@@ -228,7 +229,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.11"
+    plugin_version = "6.1.12"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -407,6 +408,13 @@ class BrushFlow(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "立即检查刷流种子",
+            },
+            {
+                "path": "/tasks/{task_id}/preview",
+                "endpoint": self.preview_reclaim,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "只读预演候选的容量缺口和按需汰换",
             },
             {
                 "path": "/tasks/{task_id}/clear",
@@ -628,6 +636,63 @@ class BrushFlow(_PluginBase):
     def check_task(self, task_id: str) -> schemas.Response:
         """异步提交单个任务的立即状态检查"""
         return self._submit_task_operation(task_id, "check")
+
+    def preview_reclaim(self, task_id: str, payload: ReclaimPreview) -> schemas.Response:
+        """使用传入的候选和单次下载器快照，不访问站点、不触发任务或改变托管状态。"""
+        task = self._task_configs.get(task_id)
+        if not task or not task.strict_admission:
+            return schemas.Response(success=False, message="请指定严格准入任务")
+        with self._task_scope(task_id):
+            try:
+                result = self._preview_reclaim(task, payload)
+            except Exception:
+                return schemas.Response(success=False, message="预演证据无法核对")
+        return schemas.Response(success=True, data=result)
+
+    def _preview_reclaim(self, task: BrushTaskConfig, payload: ReclaimPreview) -> dict:
+        """仅对通过准入的候选计算全局和当前任务的实际缺口。"""
+        blocked = {"selected": [], "freed": 0}
+        candidate = TorrentInfo(site=task.site_id, site_name=self._get_site_name(task.site_id),
+                                **payload.model_dump(exclude={"evidence", "subscription_excluded"}))
+        subscriptions = SubscribeOper().list()
+        if subscriptions is None or not payload.subscription_excluded or not self.__filter_torrents_contains_subscribe(
+            [candidate], {row.name for row in subscriptions}
+        ):
+            return dict(blocked, reason="未排除订阅")
+        passed, reason = self.__evaluate_conditions_for_brush(candidate, self._load_all_torrent_tasks())
+        if not passed:
+            return dict(blocked, reason=reason)
+        passed, reason, _ = self._evaluate_site_ratio_control(task)
+        if not passed:
+            return dict(blocked, reason=reason)
+        live = {}
+        reason = self._strict_inventory(task, snapshot=live)
+        if reason:
+            return dict(blocked, reason=reason)
+        records = self._current_task_data("torrents", {})
+        global_size = self._calculate_global_seeding_size(task.id, records)
+        local_size = self.__calculate_seeding_torrents_size(records)
+        deficit = max([0] + [
+            used + candidate.size - int(limit * 1024 ** 3)
+            for used, limit in ((global_size, self._global_disksize), (local_size, task.disksize))
+            if limit
+        ])
+        protected = self._preview_protected(task, live)
+        return plan_reclaim(task, records, live, payload.evidence, deficit, int(time.time()),
+                            protected=protected, get_files=self.downloader.get_files)
+
+    def _preview_protected(self, task, live):
+        """仅排除同端已确认退出的普通历史，不把当前任务的豁免外推到其他任务。"""
+        protected = set()
+        for other in self._task_configs.values():
+            if other.id == task.id or other.downloader != task.downloader:
+                continue
+            rows = self._get_task_data(other.id, "torrents") or {}
+            for key in live.keys() & rows.keys():
+                tags = {task.brush_tag} if live[key].get("tags") == task.brush_tag else None
+                if not self._retired_ordinary_record(other, rows[key], task, tags):
+                    protected.add(key)
+        return protected
 
     def clear_task_data(self, task_id: str) -> schemas.Response:
         """清除单个任务的统计、历史与托管记录"""
@@ -1218,6 +1283,14 @@ class BrushFlow(_PluginBase):
             return True, None, status
         if not status["available"]:
             return False, "暂无站点分享率统计，等待数据更新", status
+        if task.strict_admission:
+            try:
+                stamp = datetime.strptime(status["updated_at"], "%Y-%m-%d %H:%M:%S")
+                age = time.time() - stamp.replace(tzinfo=ZoneInfo(settings.TZ)).timestamp()
+            except (TypeError, ValueError):
+                age = -1
+            if not 0 <= age <= 86400:
+                return False, "站点分享率统计过期或时间未知", status
         if status["reached"]:
             current = "无限" if status["unlimited"] else f"{status['current']:.2f}"
             return (
@@ -1434,6 +1507,8 @@ class BrushFlow(_PluginBase):
                     break
                 continue
             torrent_task = self._torrent_to_task_record(torrent, site, task)
+            if task.strict_admission:
+                torrent_task["strict_owned"] = True
             torrent_tasks[hash_string] = torrent_task
             all_torrent_tasks[hash_string] = torrent_task
             if task.strict_admission:
@@ -1588,7 +1663,9 @@ class BrushFlow(_PluginBase):
             return "免费截止时间未知"
         return None
 
-    def _strict_inventory(self, task: BrushTaskConfig, candidate_hash: Optional[str] = None) -> Optional[str]:
+    def _strict_inventory(
+        self, task: BrushTaskConfig, candidate_hash: Optional[str] = None, snapshot: Optional[dict] = None
+    ) -> Optional[str]:
         """以全量快照核对原生容量记录。未回报、未接管或状态不可靠都停止新增。"""
         helper = DownloaderHelper()
         total = current = 0
@@ -1604,6 +1681,10 @@ class BrushFlow(_PluginBase):
             live = {item["hash"]: item for item in torrents}
             if len(live) != len(torrents):
                 return "下载器快照包含重复哈希"
+            if snapshot is not None:
+                if task.downloader != name:
+                    return "多下载器文件归属无法核对"
+                snapshot.update(live)
             if candidate_hash and candidate_hash in live:
                 return "下载器已存在该种子"
             owned = set()
@@ -1855,6 +1936,8 @@ class BrushFlow(_PluginBase):
             if not torrent_task:
                 continue
             torrent_info = self.__get_torrent_info(torrent)
+            counter = torrent.get("uploaded") if task and task.strict_admission and isinstance(torrent, dict) else None
+            sample_upload(torrent_task, counter, int(time.time()))
             torrent_task.update(
                 {
                     "downloaded": torrent_info.get("downloaded"),
