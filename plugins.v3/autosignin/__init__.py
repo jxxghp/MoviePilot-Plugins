@@ -31,6 +31,9 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from ruamel.yaml import CommentedMap
 
+_LEGACY_REUSED_LOGIN = "登录成功（签到任务已确认）"
+_REUSED_LOGIN = "登录成功（复用登录结果）"
+
 
 class AutoSignIn(_PluginBase):
     """
@@ -44,7 +47,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.21"
+    plugin_version = "3.0.22"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -824,7 +827,8 @@ class AutoSignIn(_PluginBase):
             date_str = data.get("date", "")
             site_day_key = f"{site_name}_{date_str}"
 
-            # 存储或更新记录
+            if data.get("status") == _LEGACY_REUSED_LOGIN:
+                data = {**data, "status": _REUSED_LOGIN}
             site_day_records[site_day_key] = data
 
         # 整理去重后的数据
@@ -1643,7 +1647,7 @@ class AutoSignIn(_PluginBase):
 
         # 今日没数据
         if not today_history or self._clean:
-            logger.info(f"今日 {today} 未{type_str}，开始{type_str}已选站点")
+            logger.info(f"{today} 开始对已选站点执行{type_str}")
             if self._clean:
                 # 关闭开关
                 self._clean = False
@@ -1660,7 +1664,7 @@ class AutoSignIn(_PluginBase):
                                 or results.get(str(site.get("id")), {}).get("logged_in"))]
 
             if not no_sites:
-                logger.info(f"今日 {today} 已{type_str}，无重新{type_str}站点，本次任务结束")
+                logger.info(f"{today} 没有需要再次{type_str}的站点，本次跳过")
                 return {str(site_id): results[str(site_id)] for site_id in selected_site_ids
                         if str(site_id) in results}
 
@@ -1694,8 +1698,10 @@ class AutoSignIn(_PluginBase):
                     continue
                 result = reused[str(site.get("id"))]
                 logged_in = bool(result.get("success") or result.get("logged_in"))
-                status.append(SiteResult(site.get("name"), "登录成功（签到任务已确认）" if logged_in else result["message"],
-                                         logged_in, logged_in))
+                status.append(SiteResult(
+                    site.get("name"), _REUSED_LOGIN if logged_in else result["message"], logged_in, logged_in,
+                    retry_message=_LEGACY_REUSED_LOGIN if logged_in else "",
+                ))
 
         if status:
             logger.info(f"站点{type_str}任务完成！")
@@ -1760,7 +1766,7 @@ class AutoSignIn(_PluginBase):
                     retry_sites.append(site_id)
                 if self._retry_keyword:
                     if site_id:
-                        match = re.search(self._retry_keyword, s[1])
+                        match = re.search(self._retry_keyword, s.retry_message or s.message)
                         if match:
                             logger.debug(f"站点 {site_name} 命中重试关键词 {self._retry_keyword}")
                             if site_id not in retry_sites:
@@ -1820,7 +1826,7 @@ class AutoSignIn(_PluginBase):
                 if type_str == "签到":
                     result_counts = (f"登录成功: {sum(s.logged_in for s in notify_status)} \n"
                                      f"确认签到成功: {sum(s.success for s in notify_status)} \n"
-                                     f"仅登录·未签到: {sum(s.logged_in and not s.success for s in notify_status)} \n")
+                                     f"仅登录·签到未确认: {sum(s.logged_in and not s.success for s in notify_status)} \n")
                 else:
                     result_counts = f"确认登录成功: {sum(s.success for s in notify_status)} \n"
                 result_counts += f"登录或访问失败: {sum(not s.completed for s in notify_status)} \n"
@@ -1927,7 +1933,7 @@ class AutoSignIn(_PluginBase):
             try:
                 state, message = site_module().signin(site_info)
             except Exception as e:
-                traceback.print_exc()
+                logger.warning(f"{site_info.get('name')} 专用签到处理器执行异常")
                 state, message = False, f"签到失败：{str(e)}"
             result = self._site_result(site_info.get("name"), state, message, "签到")
         elif not api_only and str(site_info.get("cookie") or "").strip():
@@ -1937,24 +1943,22 @@ class AutoSignIn(_PluginBase):
             api_result = self._api_login_result(site_info)
             if api_result is None:
                 result = self.__signin_base(site_info)
+            elif api_result.logged_in:
+                result = SiteResult.login_only(api_result.site_name, "仅验证 API 登录，未执行签到")
             else:
-                result = SiteResult(
-                    api_result.site_name,
-                    "登录成功，签到未确认" if api_result.logged_in else
-                    api_result.message.replace("模拟登录失败", "签到失败", 1),
-                    False, api_result.logged_in,
-                )
+                result = SiteResult(api_result.site_name, api_result.message.replace("模拟登录失败", "签到失败", 1),
+                                    False, False)
         if not result.completed and api_result is None and (
                 not getattr(site_module, "signin_is_login", False)
                 or self._api_login_preferred(site_info, site_module, "login")):
             # 签到入口可能不存在或未包含用户导航，另行访问首页/登录接口确认保号访问。
             login_result = self._login_result(site_info, site_module)
             if login_result.success:
-                logger.info(f"{result.site_name} 已确认登录，原签到结果：{result.message}")
-                result = SiteResult(result.site_name, "登录成功，签到未确认", False, True)
+                result = SiteResult.login_only(result.site_name, result.fallback_reason)
+                logger.info(f"{result.site_name} 回退验证：{result.message}")
             else:
                 reason = merge_failure_messages(result.message, login_result.message)
-                result = result._replace(message=f"签到失败，{reason}")
+                result = result._replace(message=f"签到失败，{reason}", fallback_reason="")
         # 统计
         seconds = (datetime.now() - start_time).seconds
         domain = StringUtils.get_url_domain(site_info.get('url'))
@@ -2004,7 +2008,7 @@ class AutoSignIn(_PluginBase):
             if site_url.find("attendance.php") == -1:
                 # 拼登签到地址
                 checkin_url = urljoin(site_url, "attendance.php")
-            logger.info(f"开始站点签到：{site}，地址：{checkin_url}...")
+            logger.info(f"开始站点签到：{site}...")
             if render:
                 page_source = PlaywrightHelper().get_page_source(url=checkin_url,
                                                                  cookies=site_cookie,
@@ -2018,27 +2022,29 @@ class AutoSignIn(_PluginBase):
                                    timeout=timeout
                                    ).get_res(url=checkin_url)
                 if res is None:
-                    return SiteResult(site, "签到失败，无法打开网站！", False)
+                    return SiteResult(site, "签到失败，无法打开网站！", False, fallback_reason="签到入口无响应")
                 if is_challenge_page(res.text):
-                    return SiteResult(site, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真", False)
+                    return SiteResult(site, "签到失败，站点被Cloudflare防护，请打开站点浏览器仿真", False,
+                                      fallback_reason="签到页出现验证或拦截提示")
                 if res.status_code != 200:
-                    return SiteResult(site, f"签到失败，状态码：{res.status_code}！", False)
+                    return SiteResult(site, f"签到失败，状态码：{res.status_code}！", False,
+                                      fallback_reason=f"签到入口返回 HTTP {res.status_code}")
                 page_source = res.text
             if not page_source:
-                return SiteResult(site, "签到失败，站点返回空页面", False)
+                return SiteResult(site, "签到失败，站点返回空页面", False, fallback_reason="签到页为空")
             if is_challenge_page(page_source):
-                return SiteResult(site, "签到失败，无法通过Cloudflare！", False)
+                return SiteResult(site, "签到失败，无法通过Cloudflare！", False,
+                                  fallback_reason="签到页出现验证或拦截提示")
             if not has_login_evidence(page_source):
-                return SiteResult(site, "签到失败，未识别到登录状态", False)
+                return SiteResult(site, "签到失败，未识别到登录状态", False, fallback_reason="签到页未识别到登录状态")
             if has_signin_evidence(page_source):
                 logger.info(f"{site} 签到成功，已确认站点返回的签到状态")
                 return SiteResult(site, "签到成功", True, True)
             logger.info(f"{site} 登录成功，签到未确认")
             return SiteResult(site, "登录成功，签到未确认", False, True)
         except Exception as e:
-            logger.warn("%s 签到失败：%s" % (site, str(e)))
-            traceback.print_exc()
-            return SiteResult(site, f"签到失败：{str(e)}！", False)
+            logger.warning(f"{site} 签到请求或解析异常")
+            return SiteResult(site, f"签到失败：{str(e)}！", False, fallback_reason="签到请求或解析异常")
 
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         """
@@ -2141,7 +2147,7 @@ class AutoSignIn(_PluginBase):
             # 访问链接
             if "attendance.php" in site_url:
                 site_url = urljoin(site_url, "./")
-            logger.info(f"开始站点模拟登录：{site}，地址：{site_url}...")
+            logger.info(f"开始站点模拟登录：{site}...")
             if render:
                 page_source = PlaywrightHelper().get_page_source(url=site_url,
                                                                  cookies=site_cookie,

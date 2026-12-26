@@ -98,6 +98,58 @@ def test_combined_run_reuses_visits_and_preserves_login_history(history_plugin, 
         assert "本次登录数量: 1" in login_notification["text"]
 
 
+@pytest.mark.parametrize("keyword,expected", [("签到页|复用", []), ("^登录成功，签到未确认$", [1])])
+def test_fallback_diagnostics_preserve_retry_and_skip_semantics(history_plugin, monkeypatch, keyword, expected):
+    """新增提示不参与自定义重试匹配，登录复用及次轮跳过不能宣称签到完成。"""
+    plugin, storage, clock = history_plugin
+    clock.today.return_value = clock.now.return_value = datetime(2026, 10, 18)
+    plugin._login_sites = [1]
+    plugin._retry_keyword = keyword
+    plugin._notify = True
+    plugin._site_schema = []
+    site = {"id": 1, "name": "签到站", "url": "https://pt.example/", "cookie": "uid=test", "ua": "test"}
+    request = Mock(get_res=Mock(side_effect=[
+        SimpleNamespace(status_code=200, text="<p>访问入口</p>"),
+        SimpleNamespace(status_code=200, text='<a href="logout.php">退出</a>'),
+    ]))
+    log = Mock()
+    monkeypatch.setattr("app.plugins.autosignin.logger", log)
+    monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=request))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr(plugin, "post_message", Mock())
+    plugin.signin_site.side_effect = lambda _: AutoSignIn.signin_site(plugin, site)
+    plugin.sign_in()
+    history = storage["签到-2026-10-18"]
+    assert history["retry"] == expected
+    assert history["results"]["1"] == {
+        "success": False, "logged_in": True, "message": "登录成功，签到未确认（签到页未识别到登录状态）",
+    }
+    assert history["results"]["1"]["message"] in plugin.post_message.call_args.kwargs["text"]
+    login = storage["登录-2026-10-18"]
+    assert not login["retry"] and login["results"]["1"]["message"] == "登录成功（复用登录结果）"
+    if not expected:
+        plugin.sign_in()
+        assert "本次跳过" in str(log.info.call_args_list)
+        assert "已签到" not in str(log.info.call_args_list)
+        assert "未签到" not in str(log.info.call_args_list)
+    assert request.get_res.call_count == 2
+    plugin.login_site.assert_not_called()
+    plugin.post_message.assert_called_once()
+
+
+def test_legacy_reused_login_is_displayed_without_signin_claim(history_plugin):
+    """仅修正旧登录记录的展示，不改写原始历史。"""
+    plugin, storage, clock = history_plugin
+    clock.now.return_value = today = datetime(2026, 10, 18)
+    storage.update(day_records(today))
+    storage["登录-2026-10-18"]["results"]["2"]["message"] = "登录成功（签到任务已确认）"
+    before = deepcopy(storage)
+    nodes = list(page_nodes(plugin.get_page()))
+    assert "签到任务已确认" not in str(nodes)
+    assert "登录成功（复用登录结果）" in str(nodes)
+    assert storage == before
+
+
 def test_completed_signin_history_also_supplies_login_evidence(history_plugin):
     """同日签到已完成而未重新请求时，仍可由明确签到结果补齐登录历史。"""
     plugin, storage, clock = history_plugin
@@ -275,7 +327,7 @@ def test_confirmed_login_is_preserved_without_becoming_signin_success(history_pl
     assert history["retry"] == ([1] if should_retry else [])
     assert history["results"]["1"] == {"success": False, "logged_in": True, "message": "登录成功，签到未确认"}
     text = notify.call_args.kwargs["text"]
-    assert "登录成功: 1" in text and "确认签到成功: 0" in text and "仅登录·未签到: 1" in text and "登录或访问失败: 0" in text
+    assert "登录成功: 1" in text and "确认签到成功: 0" in text and "仅登录·签到未确认: 1" in text and "登录或访问失败: 0" in text
     assert "【签到站】登录成功，签到未确认" in text
     nodes = list(page_nodes(plugin.get_page()))
     stats = summary.call_args.kwargs
@@ -308,7 +360,7 @@ def test_mixed_signin_login_and_failure_counts_are_separate(history_plugin, monk
     plugin.signin_site.side_effect = lambda site: outcomes[site["id"]]
     plugin._AutoSignIn__do(today, "签到", [1, 2, 3])
     text = notify.call_args.kwargs["text"]
-    assert "登录成功: 2" in text and "确认签到成功: 1" in text and "仅登录·未签到: 1" in text and "登录或访问失败: 1" in text
+    assert "登录成功: 2" in text and "确认签到成功: 1" in text and "仅登录·签到未确认: 1" in text and "登录或访问失败: 1" in text
     assert "下次签到数量: 1" in text
     assert storage["签到-2026-10-02"]["retry"] == [3]
     plugin.signin_site.reset_mock()
