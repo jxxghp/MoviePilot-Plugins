@@ -222,7 +222,7 @@ class BrushFlow(_PluginBase):
     plugin_name = "站点刷流"
     plugin_desc = "自动托管多个站点刷流任务，并独立调度、统计与诊断。"
     plugin_icon = "brush-flow.png"
-    plugin_version = "6.1.8"
+    plugin_version = "6.1.9"
     plugin_author = "jxxghp,InfinityPacer,Seed680"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "brushflow_"
@@ -1460,7 +1460,8 @@ class BrushFlow(_PluginBase):
             "freedate": torrent.freedate,
             "uploadvolumefactor": torrent.uploadvolumefactor,
             "downloadvolumefactor": torrent.downloadvolumefactor,
-            "hit_and_run": torrent.hit_and_run or task.site_hr_active,
+            "hit_and_run": True if task.site_hr_active else torrent.hit_and_run,
+            "site_hr_active": task.site_hr_active,
             "volume_factor": torrent.volume_factor,
             "freedate_diff": torrent.freedate_diff,
             "ratio": 0,
@@ -1588,7 +1589,7 @@ class BrushFlow(_PluginBase):
             return False, "非免费种子"
         if task.freeleech == "2xfree" and torrent.uploadvolumefactor != 2:
             return False, "非双倍上传种子"
-        if task.hr == "yes" and torrent.hit_and_run:
+        if task.hr == "yes" and (task.site_hr_active or torrent.hit_and_run):
             return False, "存在 H&R"
         if task.include:
             include_match = bool(
@@ -1718,6 +1719,10 @@ class BrushFlow(_PluginBase):
 
     def __update_torrent_tasks_state(self, torrents: List[Any], torrent_tasks: Dict[str, dict]) -> None:
         """更新当前任务种子的上下传、分享率和做种时间"""
+        task = self._get_task_config()
+        if task and task.site_hr_active:
+            for record in torrent_tasks.values():
+                record.update(hit_and_run=True, site_hr_active=True)
         for torrent in torrents:
             torrent_hash = self.__get_hash(torrent)
             torrent_task = torrent_tasks.get(torrent_hash)
@@ -1794,6 +1799,11 @@ class BrushFlow(_PluginBase):
         site_tasks = [item for item in self._task_configs.values() if item.site_id == site_id]
         return bool(site_tasks and site_tasks[0].id == task.id)
 
+    @staticmethod
+    def _ordinary_torrent(task: BrushTaskConfig, record: dict) -> bool:
+        """仅明确未标记且没有全站考核记录的种子可以参加普通清理。"""
+        return not (task.site_hr_active or record.get("site_hr_active")) and record.get("hit_and_run") is False
+
     def __evaluate_conditions_for_delete(
         self,
         torrent_info: dict,
@@ -1803,13 +1813,16 @@ class BrushFlow(_PluginBase):
         task = self._get_task_config()
         if not task:
             return False, "任务配置不存在"
-        hit_and_run = bool(torrent_task.get("hit_and_run"))
-        if hit_and_run and (task.hr_seed_time or task.seed_ratio):
-            if task.hr_seed_time and torrent_info.get("seeding_time", 0) >= float(task.hr_seed_time) * 3600:
+        if not self._ordinary_torrent(task, torrent_task):
+            if task.site_hr_active or torrent_task.get("site_hr_active") or torrent_task.get("hit_and_run") is not True:
+                return False, "全站考核或 H&R 状态未知"
+            if torrent_info.get("progress") != 1:
+                return False, "H&R 种子未确认完成"
+            if task.hr_seed_time and torrent_info.get("active_seeding_time", 0) >= float(task.hr_seed_time) * 3600:
                 return True, f"H&R 做种时间达到 {task.hr_seed_time} 小时"
             if (
                 task.seed_ratio
-                and self._torrent_complete(torrent_info)
+                and torrent_info.get("actual_downloaded", torrent_info.get("downloaded", 0)) > 0
                 and torrent_info.get("ratio", 0) >= float(task.seed_ratio)
             ):
                 return True, f"H&R 分享率达到 {task.seed_ratio}"
@@ -1899,7 +1912,7 @@ class BrushFlow(_PluginBase):
         for torrent in torrents:
             torrent_hash = self.__get_hash(torrent)
             torrent_task = torrent_tasks.get(torrent_hash)
-            if not task or not torrent_task or torrent_task.get("hit_and_run"):
+            if not task or not torrent_task or not self._ordinary_torrent(task, torrent_task):
                 continue
             torrent_info = self.__get_torrent_info(torrent)
             expired, reason = self.__promotion_expired(torrent_info, torrent_task)
@@ -2099,7 +2112,7 @@ class BrushFlow(_PluginBase):
                     torrent_key = (task.downloader, torrent_hash)
                     torrent_info = self.__get_torrent_info(torrent)
                     pre_delete_reason = ""
-                    if not torrent_task.get("hit_and_run"):
+                    if self._ordinary_torrent(task, torrent_task):
                         expired, expired_reason = self.__promotion_expired(torrent_info, torrent_task)
                         timed_out = bool(
                             task.download_time
@@ -2126,7 +2139,7 @@ class BrushFlow(_PluginBase):
                             "conditional_reason": conditional_reason if should_delete else "",
                             "proxy_delete": task.proxy_delete,
                             "completed": self._torrent_complete(torrent_info),
-                            "hit_and_run": bool(torrent_task.get("hit_and_run")),
+                            "hit_and_run": not self._ordinary_torrent(task, torrent_task),
                             "seeding_time": torrent_info.get("seeding_time", 0),
                         }
                     )
@@ -2360,7 +2373,7 @@ class BrushFlow(_PluginBase):
             candidates = []
             for torrent in completed:
                 torrent_hash = self.__get_hash(torrent)
-                if torrent_hash not in allowed_hashes or torrent_tasks[torrent_hash].get("hit_and_run"):
+                if torrent_hash not in allowed_hashes or not self._ordinary_torrent(task, torrent_tasks[torrent_hash]):
                     continue
                 candidates.append((torrent_hash, torrent_info_map[torrent_hash]))
             candidates.sort(key=lambda item: item[1].get("seeding_time", 0), reverse=True)
@@ -2419,7 +2432,8 @@ class BrushFlow(_PluginBase):
             "freedate": None,
             "uploadvolumefactor": None,
             "downloadvolumefactor": None,
-            "hit_and_run": False,
+            "hit_and_run": True if task and task.site_hr_active else None,
+            "site_hr_active": bool(task and task.site_hr_active),
             "volume_factor": None,
             "freedate_diff": None,
             "ratio": torrent_info.get("ratio", 0),
@@ -2791,7 +2805,8 @@ class BrushFlow(_PluginBase):
             ratio = torrent.get("ratio") or 0
             uploaded = torrent.get("uploaded") or 0
             progress = torrent.get("progress")
-            downloaded = torrent.get("downloaded") or 0
+            actual_downloaded = downloaded = torrent.get("downloaded") or 0
+            active_seeding_time = torrent.get("seeding_time") or 0
             total_size = torrent.get("total_size") or 0
             tags = torrent.get("tags") or ""
             tracker = torrent.get("tracker") or ""
@@ -2811,6 +2826,11 @@ class BrushFlow(_PluginBase):
             progress = getattr(torrent, "progress", 0) or 0
             progress = progress / 100
             downloaded = getattr(torrent, "downloaded_ever", None)
+            actual_downloaded = downloaded or 0
+            try:
+                active_seeding_time = torrent.seconds_seeding or 0
+            except (KeyError, AttributeError):
+                active_seeding_time = 0
             if downloaded is None:
                 downloaded = int(total_size * progress)
             ratio = getattr(torrent, "ratio", 0) or 0
@@ -2825,6 +2845,8 @@ class BrushFlow(_PluginBase):
             "hash": torrent_id,
             "title": title,
             "seeding_time": seeding_time,
+            "active_seeding_time": active_seeding_time,
+            "actual_downloaded": actual_downloaded,
             "ratio": ratio,
             "uploaded": uploaded,
             "downloaded": downloaded,
