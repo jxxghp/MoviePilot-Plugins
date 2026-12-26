@@ -137,7 +137,7 @@ def build_notification_content(day: str, action: str, results: List[SiteResult],
         fields.append(NotificationField("登录成功", f"{login_succeeded} 个"))
     fields += [
         NotificationField(success_label, f"{len(succeeded)} 个"),
-        NotificationField("仅登录·未签到" if action == "签到" else "仅登录", f"{len(login_only)} 个"),
+        NotificationField("仅登录·签到未确认" if action == "签到" else "仅登录", f"{len(login_only)} 个"),
         NotificationField("失败", f"{len(failed)} 个"),
         NotificationField("下次执行", f"{len(retry_ids)} 个"),
     ]
@@ -179,7 +179,7 @@ def build_notification_types() -> List[PluginNotificationType]:
         "下次签到数量: 1 \n"
         "登录成功: 2 \n"
         "确认签到成功: 1 \n"
-        "仅登录·未签到: 1 \n"
+        "仅登录·签到未确认: 1 \n"
         "登录或访问失败: 1 \n"
         "【示例站B】登录成功，签到未确认\n"
         "【示例站A】签到成功\n"
