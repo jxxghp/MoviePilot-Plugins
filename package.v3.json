@@ -1510,5 +1510,24 @@
     },
     "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/watchedcleanup/README.md",
     "release": true
+  },
+  "SubtitleAgentBridge": {
+    "name": "Subtitle Agent Bridge",
+    "description": "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。",
+    "labels": "字幕,MoviePilot,自动化",
+    "version": "1.2.1",
+    "icon": "Moviepilot_A.png",
+    "author": "jun9100",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.2.1": "加固 PostgreSQL 主键长度校验与类级可重入锁默认定义；验证码提交后在锁内重读最新行避免覆盖并发刷新或复活已删除任务；强化 URL 脱敏与递归深度保护。",
+      "v1.2.0": "将手动任务与验证码队列迁移至 MoviePilot V3 插件自有数据库（支持一次性旧数据迁移与回退兼容），补齐并发加锁与 Agent 工具参数脱敏。",
+      "v1.1.0": "新增 MoviePilot V3 仪表板、移动端桌面小组件、声明式通知类型及管理员级 AI Agent 工具。",
+      "v1.0.1": "为验证码错误页补齐移动端 viewport 与居中排版样式，加固导入边界校验。",
+      "v1.0.0": "新增 MoviePilot V3 专用实现：迁移至 app.sdk 公开接口与统一媒体身份解析，支持多存储实例本地校验并跳过音乐入库事件。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/subtitleagentbridge/README.md",
+    "release": true
   }
 }
