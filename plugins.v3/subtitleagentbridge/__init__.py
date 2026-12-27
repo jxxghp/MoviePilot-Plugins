@@ -70,10 +70,12 @@ class SubtitleCaptchaTask(_PluginDBBase):
     updated_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
 
 
+# 不传任务编号时查询整体运行状态。
 class _SubtitleStatusInput(BaseModel):
     job_id: str = Field(default="", description="可选，指定要查询的手动任务ID；留空则返回汇总与最近任务")
 
 
+# 描述单个影视条目的检索条件与可选写入目标。
 class _SubtitleDownloadInput(BaseModel):
     title: str = Field(..., min_length=1, description="影视标题")
     media_type: str = Field(default="movie", description="媒体类型：movie 或 tv")
@@ -84,6 +86,7 @@ class _SubtitleDownloadInput(BaseModel):
     languages: str = Field(default="", description="可选，语言列表如 zh-cn,zh-tw")
 
 
+# 限制批量扫描规模，默认预演以避免直接写文件。
 class _SubtitleBackfillInput(BaseModel):
     directory: str = Field(..., min_length=1, description="待扫描的媒体目录路径")
     recursive: bool = Field(default=True, description="是否递归扫描子目录")
@@ -300,6 +303,7 @@ class SubtitleAgentBridge(_PluginBase):
     _season_episode_pattern = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
     _year_pattern = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
+    # 为每个实例单独初始化任务状态和同步对象。
     def __init__(self) -> None:
         super().__init__()
         self._manual_job_lock = threading.RLock()
@@ -322,6 +326,7 @@ class SubtitleAgentBridge(_PluginBase):
         """声明插件自有数据库模型，由宿主在启动时统一建表与释放连接池。"""
         return [SubtitleManualJob, SubtitleCaptchaTask]
 
+    # 应用配置并按当前开关调整定时扫描。
     def init_plugin(self, config: dict = None):
         self.__stop_periodic_worker()
         if not config:
@@ -376,9 +381,11 @@ class SubtitleAgentBridge(_PluginBase):
         self.__cleanup_manual_jobs()
         self.__start_periodic_worker()
 
+    # 向宿主报告插件启用状态。
     def get_state(self) -> bool:
         return self._enabled
 
+    # 将聊天指令映射到插件动作事件。
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
         return [
@@ -405,6 +412,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         ]
 
+    # 声明各接口的请求方法和鉴权方式，验证码页单独校验令牌。
     def get_api(self) -> List[Dict[str, Any]]:
         return [
             {
@@ -486,9 +494,11 @@ class SubtitleAgentBridge(_PluginBase):
             },
         ]
 
+    # 定时回填使用插件自身的工作线程，无需注册宿主任务。
     def get_service(self) -> List[Dict[str, Any]]:
         return []
 
+    # 提供配置表单及初次加载时使用的默认值。
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         return [
             {
@@ -995,6 +1005,7 @@ class SubtitleAgentBridge(_PluginBase):
             "periodic_overwrite": False,
         }
 
+    # 组装插件详情页展示的状态和使用说明。
     def get_page(self) -> List[dict]:
         last_result = self.get_data("last_result") or {}
 
@@ -1102,9 +1113,11 @@ class SubtitleAgentBridge(_PluginBase):
             "recent_jobs": recent_jobs,
         }
 
+    # 声明仪表板可用的字幕概览卡片。
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         return [{"key": "overview", "name": "Subtitle Agent 状态"}]
 
+    # 生成概览卡片内容及刷新配置。
     def get_dashboard(
         self,
         key: str = "",
@@ -1219,6 +1232,7 @@ class SubtitleAgentBridge(_PluginBase):
             )
         return cols, attrs, elements
 
+    # 注册移动端字幕概览小组件。
     def get_widgets(self) -> List[Dict[str, Any]]:
         return [
             {
@@ -1230,6 +1244,7 @@ class SubtitleAgentBridge(_PluginBase):
             }
         ]
 
+    # 为小组件汇总运行状态和任务统计。
     def get_widget_data(self, key: str = "") -> Optional[Dict[str, Any]]:
         if key not in ("", "overview"):
             return None
@@ -1296,6 +1311,7 @@ class SubtitleAgentBridge(_PluginBase):
             "message": message,
         }
 
+    # 声明下载、验证码与回填汇总通知类型。
     def get_notification_types(self) -> Optional[List[Any]]:
         try:
             from app.schemas.message import PluginNotificationSample, PluginNotificationType
@@ -1331,6 +1347,7 @@ class SubtitleAgentBridge(_PluginBase):
             ),
         ]
 
+    # 为当前插件实例注册管理员可用的字幕工具。
     def get_agent_tools(self) -> List[Type[Any]]:
         try:
             from app.agent.tools.base import MoviePilotTool
@@ -1343,12 +1360,14 @@ class SubtitleAgentBridge(_PluginBase):
 
         plugin_ref = weakref.ref(self)
 
+        # 通过弱引用检查插件是否仍然有效且已启用。
         def _get_active_plugin() -> Optional["SubtitleAgentBridge"]:
             inst = plugin_ref()
             if inst is None or not inst.get_state():
                 return None
             return inst
 
+        # 优先交给宿主调度阻塞操作，避免占用事件循环。
         async def _call_blocking(tool_self: Any, func: Any, *args: Any, **kwargs: Any) -> Any:
             runner = getattr(tool_self, "run_blocking", None)
             if callable(runner):
@@ -1380,6 +1399,7 @@ class SubtitleAgentBridge(_PluginBase):
         _max_redact_depth = 4
         _truncate_list_keys = {"items", "skipped_files", "missing_files", "errors", "downloaded"}
 
+        # 对查询参数中的敏感字段做遮蔽处理。
         def _redact_query_pairs(query: str, _depth: int = 0) -> Tuple[str, bool]:
             if not query:
                 return query, False
@@ -1424,6 +1444,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return query, False
             return urlencode(cleaned_pairs), True
 
+        # 清除单个链接中的凭据及敏感参数。
         def _redact_single_url(match: re.Match, _depth: int = 0) -> str:
             raw_url = match.group(0)
             if _depth >= _max_redact_depth:
@@ -1476,6 +1497,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return raw_url
             return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
+        # 处理工具输出中可能包含链接的字符串。
         def _redact_url_value(value: str, _depth: int = 0) -> str:
             if not value or "://" not in value:
                 return value
@@ -1483,6 +1505,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return "[REDACTED_URL]"
             return _url_pattern.sub(lambda m: _redact_single_url(m, _depth=_depth), value)
 
+        # 限制递归深度并清理嵌套结果中的敏感信息。
         def _sanitize_tool_data(value: Any, *, truncate_lists: bool = False) -> Any:
             if isinstance(value, dict):
                 out: Dict[str, Any] = {}
@@ -1501,6 +1524,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return _redact_url_value(value)
             return value
 
+        # 只读查询字幕代理概况或指定任务。
         class SubtitleAgentStatusTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
             required_channel_scopes: ClassVar[tuple[str, ...]] = ()
@@ -1513,10 +1537,12 @@ class SubtitleAgentBridge(_PluginBase):
             require_admin: bool = Field(default=True, description="仅管理员可调用")
             args_schema: Type[BaseModel] = Field(default=_SubtitleStatusInput, description="输入参数")
 
+            # 提供查询状态时的工具进度提示。
             def get_tool_message(self, **kwargs: object) -> Optional[str]:
                 job_id = str(kwargs.get("job_id") or "").strip()
                 return f"查询字幕任务 {job_id} 状态" if job_id else "查询 Subtitle Agent Bridge 运行状态"
 
+            # 按任务编号选择查询范围并清理返回数据。
             async def run(self, job_id: str = "", **kwargs: object) -> str:
                 del kwargs
                 inst = _get_active_plugin()
@@ -1537,6 +1563,7 @@ class SubtitleAgentBridge(_PluginBase):
                 snap = await _call_blocking(self, inst._SubtitleAgentBridge__build_status_snapshot)
                 return json.dumps({"success": True, "data": _sanitize_tool_data(snap)}, ensure_ascii=False, default=str)
 
+        # 为管理员提供单条字幕下载能力。
         class SubtitleAgentDownloadTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
             required_channel_scopes: ClassVar[tuple[str, ...]] = ()
@@ -1549,10 +1576,12 @@ class SubtitleAgentBridge(_PluginBase):
             require_admin: bool = Field(default=True, description="仅管理员可调用")
             args_schema: Type[BaseModel] = Field(default=_SubtitleDownloadInput, description="输入参数")
 
+            # 提供本次下载的工具进度提示。
             def get_tool_message(self, **kwargs: object) -> Optional[str]:
                 title = str(kwargs.get("title") or "").strip()
                 return f"提交字幕下载任务：{title}" if title else "提交字幕下载任务"
 
+            # 在已启用的实例上提交下载并清理返回数据。
             async def run(
                 self,
                 title: str,
@@ -1589,6 +1618,7 @@ class SubtitleAgentBridge(_PluginBase):
                     default=str,
                 )
 
+        # 为管理员提供可预演的目录回填能力。
         class SubtitleAgentBackfillTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
             required_channel_scopes: ClassVar[tuple[str, ...]] = ()
@@ -1601,11 +1631,13 @@ class SubtitleAgentBridge(_PluginBase):
             require_admin: bool = Field(default=True, description="仅管理员可调用")
             args_schema: Type[BaseModel] = Field(default=_SubtitleBackfillInput, description="输入参数")
 
+            # 提供本次扫描的工具进度提示。
             def get_tool_message(self, **kwargs: object) -> Optional[str]:
                 directory = str(kwargs.get("directory") or "").strip()
                 action = "预演扫描" if kwargs.get("dry_run", True) else "补齐字幕"
                 return f"{action}目录：{directory}" if directory else f"{action}目录"
 
+            # 按文件上限和预演开关执行回填。
             async def run(
                 self,
                 directory: str,
@@ -1652,6 +1684,7 @@ class SubtitleAgentBridge(_PluginBase):
         self._agent_tool_classes = (MoviePilotTool, classes)
         return list(classes)
 
+    # 停止后台任务并释放实例关联的资源。
     def stop_service(self):
         self._agent_tool_classes = None
         self._db_ready_engine = None
@@ -1661,6 +1694,7 @@ class SubtitleAgentBridge(_PluginBase):
         """释放后台定时补字幕线程资源。"""
         self.stop_service()
 
+    # 依据扫描配置启动后台线程，避免重复调度。
     def __start_periodic_worker(self) -> None:
         if not self._enabled or not self._periodic_enabled:
             return
@@ -1694,6 +1728,7 @@ class SubtitleAgentBridge(_PluginBase):
                 f"单次最多扫描 {self._periodic_max_files} 个文件"
             )
 
+    # 通知工作线程退出并等待停止。
     def __stop_periodic_worker(self) -> None:
         stop_event = self._periodic_stop_event
         thread = self._periodic_thread
@@ -1704,6 +1739,7 @@ class SubtitleAgentBridge(_PluginBase):
         self._periodic_stop_event = None
         self._periodic_thread = None
 
+    # 按间隔或每日时刻等待下一轮回填。
     def __periodic_worker_loop(self, stop_event: threading.Event) -> None:
         mode = self.__normalize_periodic_mode(self._periodic_mode)
         if mode == "daily":
@@ -1720,6 +1756,7 @@ class SubtitleAgentBridge(_PluginBase):
             if stop_event.wait(interval_seconds):
                 break
 
+    # 使用定时任务配置执行一轮目录扫描。
     def __run_periodic_backfill_once(self) -> None:
         if not self._enabled or not self._periodic_enabled:
             return
@@ -1769,6 +1806,7 @@ class SubtitleAgentBridge(_PluginBase):
             self._periodic_run_lock.release()
 
     if _USER_MESSAGE_EVENT is not None:
+        # 从用户消息识别字幕指令和验证码回复。
         @eventmanager.register(_USER_MESSAGE_EVENT)
         def handle_user_message(self, event: Event):
             if not self._enabled or not self._host:
@@ -1853,6 +1891,7 @@ class SubtitleAgentBridge(_PluginBase):
                 message_context=message_context,
             )
 
+    # 将已注册的插件动作分发给对应指令处理器。
     @eventmanager.register(EventType.PluginAction)
     def handle_plugin_action(self, event: Event):
         if not self._enabled or not self._host or not event or not event.event_data:
@@ -1946,6 +1985,7 @@ class SubtitleAgentBridge(_PluginBase):
             message_context=message_context,
         )
 
+    # 仅对符合条件的本地视频入库事件尝试下载字幕。
     @eventmanager.register(EventType.TransferComplete)
     def download_on_transfer_complete(self, event: Event):
         if not self._enabled:
@@ -2215,6 +2255,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         )
 
+    # 创建后台下载任务并返回可供查询的编号。
     def download_subtitle_async(
         self,
         title: str,
@@ -2293,6 +2334,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         )
 
+    # 查询指定手动下载任务的进度。
     def job_status(self, apikey: Optional[str] = None, job_id: str = "") -> Response:
         if apikey and not self.__safe_eq(apikey, settings.API_TOKEN):
             return Response(success=False, message="API密钥错误")
@@ -2311,6 +2353,7 @@ class SubtitleAgentBridge(_PluginBase):
         entries.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
         return Response(success=True, message="ok", data={"total": len(entries), "jobs": entries[:30]})
 
+    # 通过通知渠道报告当前运行状态。
     def notify_status(self, apikey: Optional[str] = None, text: str = "", title: str = "Subtitle Agent 状态") -> Response:
         if apikey and not self.__safe_eq(apikey, settings.API_TOKEN):
             return Response(success=False, message="API密钥错误")
@@ -2327,6 +2370,7 @@ class SubtitleAgentBridge(_PluginBase):
         )
         return Response(success=True, message="通知已发送")
 
+    # 将任务记录整理成聊天消息。
     def __render_manual_job_status(self, job_id: str = "") -> str:
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
@@ -2367,6 +2411,7 @@ class SubtitleAgentBridge(_PluginBase):
             )
         return "\n".join(lines)
 
+    # 将内部任务状态转换为可读文本。
     @staticmethod
     def __human_job_status(status: Any) -> str:
         key = str(status or "").strip().lower()
@@ -2390,6 +2435,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "失败"
         return key or "未知"
 
+    # 在后台执行下载并更新任务结果。
     def __run_manual_download_job(
         self,
         *,
@@ -2484,12 +2530,14 @@ class SubtitleAgentBridge(_PluginBase):
                     text=f"任务ID: {job_id}\n媒体: {media_name}\n{message}",
                 )
 
+    # 接收经 API 鉴权的验证码提交请求。
     def submit_captcha(self, task_id: str, code: str, apikey: Optional[str] = None, request: FastAPIRequest = None) -> Response:
         if apikey and not self.__safe_eq(apikey, settings.API_TOKEN):
             return Response(success=False, message="API密钥错误")
         self.__remember_web_base_url(request)
         return self.__submit_captcha_task(task_id=task_id, code=code)
 
+    # 校验短期令牌或 API Key 后展示并处理验证码表单。
     def captcha_web(
         self,
         token: str = "",
@@ -2951,6 +2999,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         )
 
+    # 按名称关键词筛选扫描候选文件。
     def __match_name_filter(
         self,
         *,
@@ -2974,6 +3023,7 @@ class SubtitleAgentBridge(_PluginBase):
             or (full_path and key in full_path)
         )
 
+    # 为成功记录生成目标媒体标识。
     def __format_success_target(self, raw: Any) -> str:
         text = str(raw or "").strip()
         if not text:
@@ -2983,6 +3033,7 @@ class SubtitleAgentBridge(_PluginBase):
             return text
         return Path(main).name or main
 
+    # 格式化单条回填成功记录。
     def __format_backfill_success_detail(self, item: Dict[str, Any]) -> str:
         video_name = Path(str(item.get("video") or "")).name
         subtitle_name = Path(str(item.get("subtitle") or "")).name
@@ -2993,6 +3044,7 @@ class SubtitleAgentBridge(_PluginBase):
             detail = f"{detail} ({sync_note})"
         return detail
 
+    # 汇总成功明细并控制展示数量。
     def __render_success_details(self, details: List[str]) -> List[str]:
         clean = [str(item).strip() for item in details if str(item).strip()]
         if not clean:
@@ -3040,6 +3092,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         )
 
+    # 为扫描到的单个视频检索字幕并处理写入结果。
     def __download_for_media_file(self, media_file: str, mediainfo: Any, meta: Any) -> Tuple[bool, str]:
         payload = self.__build_search_payload(mediainfo=mediainfo, meta=meta)
         items, message = self.__search_items(payload)
@@ -3100,6 +3153,7 @@ class SubtitleAgentBridge(_PluginBase):
         logger.info(f"[SubtitleAgentBridge] 字幕下载完成: {subtitle_file}")
         return True, subtitle_path
 
+    # 将宿主媒体身份与季集信息转换为代理搜索参数。
     def __build_search_payload(self, mediainfo: Any, meta: Any) -> Dict[str, Any]:
         media_type = "movie"
         if getattr(mediainfo, "type", None) == MediaType.TV:
@@ -3131,6 +3185,7 @@ class SubtitleAgentBridge(_PluginBase):
         }
         return payload
 
+    # 请求字幕代理并区分候选结果与请求错误。
     def __search_items(self, payload: Dict[str, Any]) -> Tuple[List[dict], Optional[str]]:
         search_url = self.__compose_url(self._search_path)
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -3173,6 +3228,7 @@ class SubtitleAgentBridge(_PluginBase):
         items = body.get("items") if isinstance(body, dict) else []
         return items if isinstance(items, list) else [], None
 
+    # 按配置的语言顺序选择候选，未匹配时采用首项。
     def __pick_item(self, items: List[dict], preferred_languages: Optional[List[str]] = None) -> dict:
         preferred_langs = preferred_languages or self.__split_languages(self._languages)
         for lang in preferred_langs:
@@ -3181,6 +3237,7 @@ class SubtitleAgentBridge(_PluginBase):
                     return item
         return items[0]
 
+    # 获取候选字幕内容并保留需要验证码的响应信息。
     def __download_item(self, item: dict) -> Tuple[Optional[bytes], str, Optional[str], Optional[dict]]:
         download_url = item.get("download_url")
         if not download_url:
@@ -3218,6 +3275,7 @@ class SubtitleAgentBridge(_PluginBase):
         subtitle_format = str(item.get("format") or item.get("subtitle_format") or "srt").lower()
         return content, subtitle_format, None, None
 
+    # 在有可用参考字幕时尝试校准时间轴。
     def __maybe_auto_sync_timing(
         self,
         *,
@@ -3287,6 +3345,7 @@ class SubtitleAgentBridge(_PluginBase):
         note = f"自动校时 {best_offset_ms / 1000:+.1f}s, 参考 {best_ref_name}, 匹配 {best_score}"
         return shifted_text.encode("utf-8"), note
 
+    # 选择同一视频的参考字幕，最多保留八份。
     def __collect_reference_subtitles(self, media_file: Path, subtitle_file: Path) -> List[Path]:
         refs: List[Path] = []
         prefix = media_file.stem
@@ -3301,6 +3360,7 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
             refs.append(candidate)
 
+        # 优先选择英文参考字幕，同级按文件大小降序排列。
         def sort_key(path: Path) -> Tuple[int, int]:
             name = path.name.lower()
             prefer_en = 0 if any(tag in name for tag in [".en.", ".eng.", "english", "英文"]) else 1
@@ -3313,6 +3373,7 @@ class SubtitleAgentBridge(_PluginBase):
         refs.sort(key=sort_key)
         return refs[:8]
 
+    # 尝试将字幕字节解码为可解析文本。
     @staticmethod
     def __decode_subtitle_text(content: bytes) -> str:
         encodings = ("utf-8-sig", "utf-16", "utf-16le", "utf-16be", "gb18030", "cp936", "big5", "cp950")
@@ -3323,6 +3384,7 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
         return content.decode("utf-8", errors="ignore")
 
+    # 从支持的字幕格式提取时间点供对齐使用。
     def __extract_cue_times(self, text: str, subtitle_format: str) -> List[int]:
         fmt = str(subtitle_format or "").strip().lower()
         if fmt == "srt":
@@ -3345,6 +3407,7 @@ class SubtitleAgentBridge(_PluginBase):
         cleaned = sorted(value for value in values if value >= 0)
         return cleaned[:600]
 
+    # 根据字幕时间分布估算整体偏移量。
     @staticmethod
     def __estimate_offset_ms(
         source_times: List[int],
@@ -3370,6 +3433,7 @@ class SubtitleAgentBridge(_PluginBase):
         if not src_bins or not ref_bins:
             return None
 
+        # 以平移后各时间段重合的字幕条数计分。
         def score_for(shift: int) -> int:
             score = 0
             for key, count in src_bins.items():
@@ -3397,6 +3461,7 @@ class SubtitleAgentBridge(_PluginBase):
             return None
         return best_shift * bin_ms, best_score
 
+    # 按字幕格式选择时间轴调整方式。
     def __shift_subtitle_text(self, text: str, subtitle_format: str, offset_ms: int) -> str:
         fmt = str(subtitle_format or "").strip().lower()
         if fmt == "srt":
@@ -3407,11 +3472,13 @@ class SubtitleAgentBridge(_PluginBase):
             return self.__shift_vtt_text(text, offset_ms)
         return text
 
+    # 平移 SRT 字幕的起止时间。
     def __shift_srt_text(self, text: str, offset_ms: int) -> str:
         pattern = re.compile(
             r"(?m)(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})"
         )
 
+        # 替换匹配到的 SRT 时间段。
         def repl(match: re.Match) -> str:
             start_ms = self.__parse_srt_time(match.group(1))
             end_ms = self.__parse_srt_time(match.group(2))
@@ -3421,6 +3488,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return pattern.sub(repl, text)
 
+    # 平移 ASS 对白的时间轴。
     def __shift_ass_text(self, text: str, offset_ms: int) -> str:
         pattern = re.compile(
             r"(?m)^(?P<prefix>(?:Dialogue|Comment):\s*\d+,)"
@@ -3429,6 +3497,7 @@ class SubtitleAgentBridge(_PluginBase):
             r"(?P<suffix>,.*)$"
         )
 
+        # 更新 ASS 对白行的时间字段。
         def repl(match: re.Match) -> str:
             start_ms = self.__parse_ass_time_ms(match.group("start"))
             end_ms = self.__parse_ass_time_ms(match.group("end"))
@@ -3443,12 +3512,14 @@ class SubtitleAgentBridge(_PluginBase):
 
         return pattern.sub(repl, text)
 
+    # 平移 WebVTT 字幕的时间轴。
     def __shift_vtt_text(self, text: str, offset_ms: int) -> str:
         pattern = re.compile(
             r"(?m)(\d{2}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s*-->\s*"
             r"(\d{2}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})"
         )
 
+        # 替换 WebVTT 时间段并保留文本内容。
         def repl(match: re.Match) -> str:
             start_ms = self.__parse_vtt_time(match.group(1))
             end_ms = self.__parse_vtt_time(match.group(2))
@@ -3458,6 +3529,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return pattern.sub(repl, text)
 
+    # 将 SRT 时间码转换为毫秒数。
     @staticmethod
     def __parse_srt_time(value: str) -> int:
         match = re.match(r"^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})$", str(value).strip())
@@ -3469,6 +3541,7 @@ class SubtitleAgentBridge(_PluginBase):
         millisecond = int(match.group(4))
         return ((hour * 3600 + minute * 60 + second) * 1000) + millisecond
 
+    # 按 SRT 的逗号分隔格式输出毫秒时间码。
     @staticmethod
     def __format_srt_time(value_ms: int) -> str:
         total = max(0, int(value_ms))
@@ -3477,6 +3550,7 @@ class SubtitleAgentBridge(_PluginBase):
         second, millisecond = divmod(remain, 1000)
         return f"{hour:02d}:{minute:02d}:{second:02d},{millisecond:03d}"
 
+    # 将 ASS 时间码转换为毫秒数。
     @staticmethod
     def __parse_ass_time_ms(value: str) -> int:
         match = re.match(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$", str(value).strip())
@@ -3488,6 +3562,7 @@ class SubtitleAgentBridge(_PluginBase):
         centisecond = int(match.group(4))
         return ((hour * 3600 + minute * 60 + second) * 1000) + centisecond * 10
 
+    # 按 ASS 的百分秒精度输出时间码。
     @staticmethod
     def __format_ass_time_ms(value_ms: int) -> str:
         total = max(0, int(value_ms))
@@ -3506,6 +3581,7 @@ class SubtitleAgentBridge(_PluginBase):
                     minute = 0
         return f"{hour}:{minute:02d}:{second:02d}.{centisecond:02d}"
 
+    # 解析 WebVTT 时间码。
     @staticmethod
     def __parse_vtt_time(value: str) -> int:
         text = str(value).strip()
@@ -3527,6 +3603,7 @@ class SubtitleAgentBridge(_PluginBase):
         millisecond = int(sec_parts[1].ljust(3, "0")[:3])
         return ((hour * 3600 + minute * 60 + second) * 1000) + millisecond
 
+    # 生成 WebVTT 使用的时间码。
     @staticmethod
     def __format_vtt_time(value_ms: int) -> str:
         total = max(0, int(value_ms))
@@ -3535,6 +3612,7 @@ class SubtitleAgentBridge(_PluginBase):
         second, millisecond = divmod(remain, 1000)
         return f"{hour:02d}:{minute:02d}:{second:02d}.{millisecond:03d}"
 
+    # 根据支持的视频扩展名筛选文件。
     @staticmethod
     def __is_video_file(path: str) -> bool:
         ext = Path(path).suffix.lower()
@@ -3551,6 +3629,7 @@ class SubtitleAgentBridge(_PluginBase):
             ".webm",
         }
 
+    # 按递归设置遍历目录内的视频。
     def __iter_video_files(self, root: Path, recursive: bool) -> Iterator[Path]:
         iterator = root.rglob("*") if recursive else root.iterdir()
         for path in iterator:
@@ -3560,10 +3639,12 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
             yield path
 
+    # 仅返回字幕检测结论，供快速判断是否需要回填。
     def __has_subtitle(self, media_file: Path) -> bool:
         present, _ = self.__has_subtitle_detail(media_file)
         return present
 
+    # 返回字幕检测结论及对应匹配依据。
     def __has_subtitle_detail(self, media_file: Path) -> Tuple[bool, Dict[str, Any]]:
         prefix = media_file.stem
         subtitle_prefix = f"{prefix}."
@@ -3643,6 +3724,7 @@ class SubtitleAgentBridge(_PluginBase):
             return True, debug
         return False, debug
 
+    # 从文件名提取用于比对的季集标识。
     def __season_episode_key(self, value: str) -> str:
         match = self._season_episode_pattern.search(str(value or ""))
         if not match:
@@ -3651,6 +3733,7 @@ class SubtitleAgentBridge(_PluginBase):
         episode = int(match.group(2))
         return f"s{season:02d}e{episode:02d}"
 
+    # 构造视频与外挂字幕可共用的匹配键。
     def __subtitle_match_keys(self, raw_name: str) -> set:
         cleaned = self.__clean_title_text(raw_name)
         if not cleaned:
@@ -3668,6 +3751,7 @@ class SubtitleAgentBridge(_PluginBase):
             variants.add(first_part)
         return variants
 
+    # 规范化文件名以减少字幕标记对匹配的影响。
     def __normalize_subtitle_name_for_match(self, value: str) -> str:
         text = str(value or "").strip().lower()
         if not text:
@@ -3691,6 +3775,7 @@ class SubtitleAgentBridge(_PluginBase):
         normalized = re.sub(r"\s+", " ", normalized).strip(" -")
         return normalized
 
+    # 根据媒体信息与跳过规则给出排除原因。
     def __skip_reason_for_media(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> str:
         manual_hit = self.__match_manual_skip_keyword(media_file=media_file, parsed=parsed)
         if manual_hit:
@@ -3721,6 +3806,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "媒体含中文音轨"
         return ""
 
+    # 查找用户配置中命中的跳过关键词。
     def __match_manual_skip_keyword(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> str:
         keywords = self.__split_csv(self._manual_skip_keywords)
         if not keywords:
@@ -3750,6 +3836,7 @@ class SubtitleAgentBridge(_PluginBase):
                     return raw_text
         return ""
 
+    # 根据媒体库路径判断是否属于华语目录。
     def __is_chinese_library_path(self, normalized_path: str) -> bool:
         if any(marker in normalized_path for marker in self._chinese_library_markers):
             return True
@@ -3759,6 +3846,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return True
         return False
 
+    # 结合关联的 NFO 文件判断华语媒体。
     def __is_chinese_by_nfo(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> bool:
         cache_key = self.__nfo_cache_key(media_file=media_file, parsed=parsed)
         if cache_key and cache_key in self._nfo_chinese_cache:
@@ -3777,6 +3865,7 @@ class SubtitleAgentBridge(_PluginBase):
             self._nfo_chinese_cache[cache_key] = result
         return result
 
+    # 为 NFO 识别结果生成缓存标识。
     def __nfo_cache_key(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> str:
         context = parsed or {}
         media_type = str(context.get("type") or "").lower()
@@ -3788,12 +3877,14 @@ class SubtitleAgentBridge(_PluginBase):
                     break
         return self.__normalize_path(str(base_dir))
 
+    # 收集当前视频及其所属剧集的元数据文件。
     def __related_nfo_files(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> List[Path]:
         context = parsed or {}
         media_type = str(context.get("type") or "").lower()
         candidates: List[Path] = []
         seen = set()
 
+        # 去重并登记待检查的 NFO 路径。
         def add_candidate(path: Path) -> None:
             try:
                 key = self.__normalize_path(str(path))
@@ -3833,6 +3924,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return candidates
 
+    # 限制元数据读取量并兼容文件不可读的情况。
     @staticmethod
     def __read_text_file_safe(path: Path, max_bytes: int = 262_144) -> str:
         try:
@@ -3847,6 +3939,7 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
         return raw.decode("latin-1", errors="ignore").lower()
 
+    # 从 NFO 文本识别华语媒体线索。
     def __nfo_indicates_chinese(self, text: str) -> bool:
         lowered = str(text or "").lower()
         if not lowered:
@@ -3866,6 +3959,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return False
 
+    # 根据名称和路径推断未分类的中日韩剧集。
     def __is_likely_unclassified_cjk_series(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> bool:
         context = parsed or {}
         if str(context.get("type") or "").lower() != "series":
@@ -3890,6 +3984,7 @@ class SubtitleAgentBridge(_PluginBase):
             return False
         return True
 
+    # 结合目录与文件名判断中日韩纪录片。
     def __is_likely_cjk_documentary(self, media_file: Path, parsed: Optional[Dict[str, Any]] = None) -> bool:
         if not self._auto_skip_cjk_documentary:
             return False
@@ -3923,6 +4018,7 @@ class SubtitleAgentBridge(_PluginBase):
         show_name = re.sub(r"\s+", " ", show_name).strip()
         return self.__is_mostly_cjk_text(show_name)
 
+    # 从同目录文件寻找内嵌字幕线索。
     def __has_embedded_subtitle_sibling_hint(self, media_file: Path) -> bool:
         season_dir = media_file.parent
         season_key = self.__normalize_path(str(season_dir))
@@ -3959,9 +4055,11 @@ class SubtitleAgentBridge(_PluginBase):
         self._season_embedded_hint_cache[season_key] = hint
         return hint
 
+    # 根据路径判断是否位于动漫媒体库。
     def __is_anime_library_path(self, normalized_path: str) -> bool:
         return any(marker in normalized_path for marker in self._anime_library_markers)
 
+    # 估算标题是否以中日韩字符为主。
     @staticmethod
     def __is_mostly_cjk_text(text: str) -> bool:
         value = str(text or "").strip()
@@ -3974,6 +4072,7 @@ class SubtitleAgentBridge(_PluginBase):
         # Avoid skipping titles with obvious latin content.
         return len(latin) == 0
 
+    # 结合缓存和可用的探测方式获取媒体流信息。
     def __probe_media_streams(self, media_file: Path) -> Dict[str, Any]:
         cache_key = self.__media_probe_cache_key(media_file)
         if cache_key and cache_key in self._media_probe_cache:
@@ -4033,6 +4132,7 @@ class SubtitleAgentBridge(_PluginBase):
             self._media_probe_cache[cache_key] = result
         return result
 
+    # 解析 ffprobe 输出中的字幕流和音轨。
     def __probe_with_ffprobe(self, media_file: Path) -> Optional[Dict[str, bool]]:
         cmd = [
             "ffprobe",
@@ -4077,6 +4177,7 @@ class SubtitleAgentBridge(_PluginBase):
                 break
         return result
 
+    # 解析 MediaInfo 返回的媒体轨道信息。
     def __probe_with_mediainfo(self, media_file: Path) -> Optional[Dict[str, bool]]:
         cmd = ["mediainfo", "--Output=JSON", str(media_file)]
         proc = subprocess.run(
@@ -4115,6 +4216,7 @@ class SubtitleAgentBridge(_PluginBase):
                 break
         return result
 
+    # 从 FFmpeg 的媒体描述中识别音轨与字幕。
     def __probe_with_ffmpeg(self, media_file: Path) -> Optional[Dict[str, bool]]:
         cmd = ["ffmpeg", "-hide_banner", "-i", str(media_file)]
         proc = subprocess.run(
@@ -4145,6 +4247,7 @@ class SubtitleAgentBridge(_PluginBase):
                 break
         return result
 
+    # 采样文件首尾片段，通过容器标识推断媒体流。
     def __probe_with_signature(self, media_file: Path) -> Optional[Dict[str, bool]]:
         try:
             size = media_file.stat().st_size
@@ -4182,6 +4285,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return {"has_embedded_subtitle": True, "has_chinese_embedded_subtitle": False, "has_chinese_audio": False}
 
+    # 根据字幕轨道信息识别中文。
     def __is_chinese_subtitle_stream(self, language: str, title: str) -> bool:
         lang = str(language or "").strip().lower().replace("_", "-")
         if lang in self._chinese_subtitle_lang_aliases or lang.startswith("zh"):
@@ -4191,6 +4295,7 @@ class SubtitleAgentBridge(_PluginBase):
             return True
         return False
 
+    # 根据音轨信息识别中文。
     def __is_chinese_audio_stream(self, language: str, title: str) -> bool:
         lang = str(language or "").strip().lower().replace("_", "-")
         if lang in self._chinese_audio_lang_aliases or lang.startswith("zh"):
@@ -4200,6 +4305,7 @@ class SubtitleAgentBridge(_PluginBase):
             return True
         return False
 
+    # 生成用于复用媒体探测结果的文件标识。
     @staticmethod
     def __media_probe_cache_key(media_file: Path) -> str:
         try:
@@ -4208,6 +4314,7 @@ class SubtitleAgentBridge(_PluginBase):
         except Exception:
             return ""
 
+    # 汇集可用于字幕检索的片名候选。
     def __build_title_candidates(
         self,
         parsed_title: Any,
@@ -4236,6 +4343,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return candidates
 
+    # 判断文件名关键词是否适合参与检索。
     @staticmethod
     def __should_use_name_keyword(value: Any) -> bool:
         text = str(value or "").strip()
@@ -4244,6 +4352,7 @@ class SubtitleAgentBridge(_PluginBase):
         compact = re.sub(r"\s+", "", text)
         return len(compact) >= 3
 
+    # 清理标题中的发布和文件命名标记。
     def __clean_title_text(self, title: str) -> str:
         value = str(title or "")
         value = re.sub(r"[\[\(\{][^\]\)\}]*[\]\)\}]", " ", value)
@@ -4263,6 +4372,7 @@ class SubtitleAgentBridge(_PluginBase):
         value = re.sub(r"\s+", " ", value).strip(" -._")
         return value
 
+    # 识别无法有效区分媒体的通用标题。
     @staticmethod
     def __is_generic_title(value: str) -> bool:
         text = str(value or "").strip().lower()
@@ -4278,6 +4388,7 @@ class SubtitleAgentBridge(_PluginBase):
             return True
         return False
 
+    # 从剧集文件所在目录推断剧名。
     def __extract_series_title(self, media_file: Path) -> str:
         for parent in media_file.parents[:3]:
             title = self.__clean_title_text(parent.name)
@@ -4288,6 +4399,7 @@ class SubtitleAgentBridge(_PluginBase):
             return title
         return ""
 
+    # 从本地视频路径提取搜索所需的媒体信息。
     def __parse_media_context_from_file(self, media_file: Path, forced_media_type: str = "") -> Dict[str, Any]:
         raw_name = media_file.stem
         cleaned = re.sub(r"[\[\(\{][^\]\)\}]*[\]\)\}]", " ", raw_name)
@@ -4321,6 +4433,7 @@ class SubtitleAgentBridge(_PluginBase):
             "episode": episode if media_kind == "series" else None,
         }
 
+    # 将语言标识转换为字幕文件名使用的标签。
     @staticmethod
     def __normalize_subtitle_language_tag(language: Any, fallback: str = "zh") -> str:
         raw = str(language or "").strip().lower().replace("_", "-")
@@ -4345,6 +4458,7 @@ class SubtitleAgentBridge(_PluginBase):
             return token
         return str(fallback or "zh").strip().lower() or "zh"
 
+    # 在视频同目录按语言和格式构造字幕路径。
     @classmethod
     def __build_subtitle_path(cls, media_file: str, subtitle_format: str, language: Any = "zh") -> str:
         fmt = (subtitle_format or "srt").strip().lower()
@@ -4355,6 +4469,7 @@ class SubtitleAgentBridge(_PluginBase):
             return str(Path(media_file).with_suffix(f".{fmt}"))
         return str(Path(media_file).with_suffix(f".{lang}.{fmt}"))
 
+    # 根据指定路径与媒体信息确定实际写入目标。
     def __resolve_target_file_for_write(
         self,
         *,
@@ -4428,6 +4543,7 @@ class SubtitleAgentBridge(_PluginBase):
             return str(best_path)
         return raw_target
 
+    # 按标题、年份和季集等信息评估目标文件匹配度。
     def __score_target_candidate(
         self,
         *,
@@ -4480,6 +4596,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         return score
 
+    # 判断指定路径是否还需要定位到具体视频。
     def __should_resolve_target_file(self, target_file: str) -> bool:
         normalized = self.__normalize_path(target_file)
         if not normalized:
@@ -4492,10 +4609,12 @@ class SubtitleAgentBridge(_PluginBase):
         path = Path(target_file)
         return not path.exists()
 
+    # 拆分逗号分隔的配置项。
     @staticmethod
     def __split_csv(value: Any) -> List[str]:
         return [item.strip() for item in str(value or "").split(",") if item and item.strip()]
 
+    # 合并多组逗号分隔的配置值。
     @staticmethod
     def __merge_csv_values(*values: Any) -> List[str]:
         merged: List[str] = []
@@ -4509,6 +4628,7 @@ class SubtitleAgentBridge(_PluginBase):
                 merged.append(item.strip())
         return merged
 
+    # 整理用户提供的标题别名映射。
     def __merge_title_aliases(self, *values: Any) -> Dict[str, List[str]]:
         alias_map: Dict[str, List[str]] = {}
         for value in values:
@@ -4537,6 +4657,7 @@ class SubtitleAgentBridge(_PluginBase):
                 alias_map[source.lower()] = aliases
         return alias_map
 
+    # 按当前片名查找可用于检索的别名。
     def __lookup_alias_titles(self, parsed_title: Any, media_file: Path, alias_map: Dict[str, List[str]]) -> List[str]:
         if not alias_map:
             return []
@@ -4560,6 +4681,7 @@ class SubtitleAgentBridge(_PluginBase):
                 aliases.append(item)
         return aliases
 
+    # 优先使用包含目录，过滤无效和重复的扫描根目录。
     def __collect_scan_roots(self, directory: str, include_paths: List[str]) -> List[Path]:
         candidates = include_paths if include_paths else [directory]
         roots: List[Path] = []
@@ -4575,10 +4697,12 @@ class SubtitleAgentBridge(_PluginBase):
             roots.append(path)
         return roots
 
+    # 将语言设置拆分为按优先级排列的标签。
     @staticmethod
     def __split_languages(languages: str) -> List[str]:
         return SubtitleAgentBridge.__split_csv(languages)
 
+    # 使用设备号和 inode 识别指向同一文件的路径。
     @staticmethod
     def __file_identity(path: Path) -> str:
         try:
@@ -4587,6 +4711,7 @@ class SubtitleAgentBridge(_PluginBase):
         except Exception:
             return ""
 
+    # 判断视频路径是否符合包含目录限制。
     def __is_included_path(self, media_file: Path, include_paths: List[str]) -> bool:
         if not include_paths:
             return True
@@ -4599,6 +4724,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return True
         return False
 
+    # 根据排除目录与关键词过滤视频。
     def __is_excluded_path(self, media_file: Path, excluded_paths: List[str], excluded_keywords: List[str]) -> bool:
         normalized_file = self.__normalize_path(str(media_file))
         for raw_path in excluded_paths:
@@ -4614,6 +4740,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return True
         return False
 
+    # 生成供通知展示的媒体名称。
     @staticmethod
     def __format_media_name(
         *,
@@ -4631,11 +4758,13 @@ class SubtitleAgentBridge(_PluginBase):
             base = f"{base} ({int(year)})"
         return base
 
+    # 判断候选字幕是否需要用户手动下载。
     @staticmethod
     def __requires_manual_download_notice(message: str) -> bool:
         lowered = str(message or "").strip().lower()
         return bool(lowered)
 
+    # 在需要人工处理时发送候选链接和导入提示。
     def __maybe_notify_manual_download(
         self,
         *,
@@ -4732,6 +4861,7 @@ class SubtitleAgentBridge(_PluginBase):
                 text="\n".join(text_lines),
             )
 
+    # 记录手动导入所需的目标媒体与任务上下文。
     def __create_manual_import_job(
         self,
         *,
@@ -4779,6 +4909,7 @@ class SubtitleAgentBridge(_PluginBase):
         self.__save_manual_job(job_id=job_id, payload=payload)
         return job_id
 
+    # 筛选用于手动下载通知的字幕候选。
     def __pick_manual_notice_items(
         self,
         items: List[dict],
@@ -4812,6 +4943,7 @@ class SubtitleAgentBridge(_PluginBase):
                 break
         return selected
 
+    # 归一化字幕提供方以便按来源分组。
     @staticmethod
     def __provider_family(provider: Any) -> str:
         text = str(provider or "").strip().lower()
@@ -4819,6 +4951,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "subhd-family"
         return text or "unknown"
 
+    # 选取可供用户打开的下载链接。
     def __manual_item_link(self, item: dict) -> str:
         raw_link = str(item.get("page_link") or "").strip()
         if raw_link:
@@ -4828,6 +4961,7 @@ class SubtitleAgentBridge(_PluginBase):
             return self.__compose_url(raw_download)
         return ""
 
+    # 生成手动下载候选的去重标识。
     def __manual_item_dedup_key(self, item: dict) -> str:
         provider = self.__provider_family(item.get("provider"))
         subtitle_id = str(item.get("subtitle_id") or item.get("id") or "").strip()
@@ -4836,6 +4970,7 @@ class SubtitleAgentBridge(_PluginBase):
             return f"{provider}|{subtitle_id}"
         return f"{provider}|{title}"
 
+    # 整理代理错误信息供用户查看。
     @staticmethod
     def __normalize_failure_message(message: Any, default: str) -> str:
         text = str(message or "").strip()
@@ -4864,6 +4999,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "验证码错误或已过期，请使用网页回填重试"
         return text
 
+    # 识别同一上下文短时间内的重复验证码提交。
     def __is_duplicate_captcha_submit(
         self,
         *,
@@ -4896,6 +5032,7 @@ class SubtitleAgentBridge(_PluginBase):
             self._recent_captcha_submits[dedup_key] = now
         return False
 
+    # 从代理错误响应中提取验证码信息。
     @staticmethod
     def __extract_captcha_payload(error_data: Any) -> Optional[dict]:
         if not isinstance(error_data, dict):
@@ -4903,6 +5040,7 @@ class SubtitleAgentBridge(_PluginBase):
         captcha = error_data.get("captcha")
         return captcha if isinstance(captcha, dict) else None
 
+    # 构造待验证任务的接口响应数据。
     def __captcha_task_response_data(
         self,
         *,
@@ -4941,6 +5079,7 @@ class SubtitleAgentBridge(_PluginBase):
             "reply_format": f"/subcap {task_data.get('task_id')} 图中字母",
         }
 
+    # 创建或复用验证任务并为网页访问分配随机令牌。
     def __create_captcha_task(
         self,
         *,
@@ -5026,6 +5165,7 @@ class SubtitleAgentBridge(_PluginBase):
         task["web_url"] = self.__compose_web_url(self.__build_captcha_web_path(web_token))
         return task
 
+    # 在有效任务中查找网页令牌对应的编号。
     def __find_captcha_task_id_by_web_token(self, token: str) -> str:
         normalized = str(token or "").strip().lower()
         if not normalized:
@@ -5039,6 +5179,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return str(task_id or "").strip().lower()
         return ""
 
+    # 准备网页显示数据并兼容未分配令牌的旧任务。
     def __captcha_task_view_data(self, *, task_id: str, task: Optional[dict]) -> Optional[dict]:
         if not isinstance(task, dict):
             return None
@@ -5094,6 +5235,7 @@ class SubtitleAgentBridge(_PluginBase):
             return ""
         return text
 
+    # 生成验证码表单或任务状态提示页。
     def __render_captcha_web_html(
         self,
         *,
@@ -5205,6 +5347,7 @@ class SubtitleAgentBridge(_PluginBase):
                     self._db_ready_engine = engine
         return handle
 
+    # 清理已完成迁移的旧版存储项。
     def __clear_legacy_data_key(self, key: str) -> None:
         deleter = getattr(self, "del_data", None)
         if callable(deleter):
@@ -5212,6 +5355,7 @@ class SubtitleAgentBridge(_PluginBase):
         else:
             self.save_data(key, {})
 
+    # 根据记录时间与保留期限判断是否过期。
     @staticmethod
     def __is_timestamp_expired(created_text: Any, *, ttl_hours: int, now: datetime) -> bool:
         text = str(created_text or "").strip()
@@ -5221,6 +5365,7 @@ class SubtitleAgentBridge(_PluginBase):
             return True
         return (now - created_at) > timedelta(hours=ttl_hours)
 
+    # 解析数据库中保存的任务详情。
     @staticmethod
     def __decode_payload_json(raw_json: Any, fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if isinstance(raw_json, str) and raw_json:
@@ -5232,6 +5377,7 @@ class SubtitleAgentBridge(_PluginBase):
                 pass
         return dict(fallback or {})
 
+    # 将手动任务转换为插件表记录。
     @classmethod
     def __manual_job_row(cls, job_id: str, payload: Dict[str, Any]) -> SubtitleManualJob:
         item = dict(payload or {})
@@ -5249,6 +5395,7 @@ class SubtitleAgentBridge(_PluginBase):
             updated_at=str(item.get("updated_at") or item.get("created_at") or now_text).strip()[:32],
         )
 
+    # 将验证码任务转换为带令牌索引的表记录。
     @classmethod
     def __captcha_task_row(cls, task_id: str, payload: Dict[str, Any]) -> SubtitleCaptchaTask:
         item = dict(payload or {})
@@ -5335,6 +5482,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         self._legacy_db_migrated = True
 
+    # 从插件存储读取验证码任务集合。
     def __load_captcha_tasks(self) -> Dict[str, Dict[str, Any]]:
         with self._captcha_task_lock:
             self.__cleanup_captcha_tasks()
@@ -5361,6 +5509,7 @@ class SubtitleAgentBridge(_PluginBase):
                     clean_legacy[key] = dict(payload)
             return clean_legacy
 
+    # 将验证码任务集合的变更同步到存储。
     def __save_captcha_tasks(self, tasks: Dict[str, Dict[str, Any]]) -> None:
         with self._captcha_task_lock:
             handle = self.__get_db_handle()
@@ -5400,6 +5549,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 按任务编号插入或更新验证码记录。
     def __upsert_captcha_task(self, *, task_id: str, payload: Dict[str, Any]) -> None:
         key = str(task_id or "").strip()
         if not key or len(key) > self._MAX_DB_PK_LEN or not isinstance(payload, dict):
@@ -5429,6 +5579,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 移除指定编号的验证码任务。
     def __delete_captcha_task(self, *, task_id: str) -> None:
         key = str(task_id or "").strip()
         if not key or len(key) > self._MAX_DB_PK_LEN:
@@ -5449,6 +5600,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 清理过期的验证码记录。
     def __cleanup_captcha_tasks(self) -> None:
         with self._captcha_task_lock:
             handle = self.__get_db_handle()
@@ -5498,6 +5650,7 @@ class SubtitleAgentBridge(_PluginBase):
             if changed:
                 self.save_data("captcha_tasks", valid)
 
+    # 从插件存储读取手动任务集合。
     def __load_manual_jobs(self) -> Dict[str, Dict[str, Any]]:
         with self._manual_job_lock:
             handle = self.__get_db_handle()
@@ -5528,6 +5681,7 @@ class SubtitleAgentBridge(_PluginBase):
                 clean_legacy[key] = item
             return clean_legacy
 
+    # 持久化手动任务集合的变更。
     def __save_manual_jobs(self, jobs: Dict[str, Dict[str, Any]]) -> None:
         with self._manual_job_lock:
             handle = self.__get_db_handle()
@@ -5571,6 +5725,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 按保留规则清理手动任务。
     def __cleanup_manual_jobs(self) -> None:
         with self._manual_job_lock:
             handle = self.__get_db_handle()
@@ -5620,6 +5775,7 @@ class SubtitleAgentBridge(_PluginBase):
             if changed:
                 self.save_data("manual_jobs", valid)
 
+    # 保存单条手动任务记录。
     def __save_manual_job(self, *, job_id: str, payload: Dict[str, Any]) -> None:
         normalized = str(job_id or "").strip()
         if not normalized or len(normalized) > self._MAX_DB_PK_LEN:
@@ -5654,6 +5810,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 在现有手动任务上更新进度或结果。
     def __update_manual_job(self, *, job_id: str, status: str, message: str, result_data: Optional[dict] = None) -> None:
         normalized = str(job_id or "").strip()
         if not normalized or len(normalized) > self._MAX_DB_PK_LEN:
@@ -5700,6 +5857,7 @@ class SubtitleAgentBridge(_PluginBase):
                     session.rollback()
                     raise
 
+    # 向代理提交验证码并根据最新任务状态处理下载结果。
     def __submit_captcha_task(
         self,
         *,
@@ -5872,6 +6030,7 @@ class SubtitleAgentBridge(_PluginBase):
             )
         return response
 
+    # 请求更新指定任务的验证码。
     def __refresh_captcha_task(self, *, task_id: str) -> Response:
         normalized_task_id = str(task_id or "").strip().lower()
         with self._captcha_task_lock:
@@ -5918,6 +6077,7 @@ class SubtitleAgentBridge(_PluginBase):
         fallback_message = self.__normalize_failure_message(message, "验证码刷新失败，请稍后重试")
         return Response(success=False, message=fallback_message, data=fallback_data)
 
+    # 获取验证码验证后的下载响应。
     def __solve_captcha_download(
         self,
         *,
@@ -5972,6 +6132,7 @@ class SubtitleAgentBridge(_PluginBase):
         )
         return content, subtitle_format, None, None
 
+    # 优先从响应文件名推断格式，缺失时再检查内容类型。
     @staticmethod
     def __subtitle_format_from_response(
         *,
@@ -5990,6 +6151,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "ass"
         return fallback
 
+    # 保留回复消息需要的渠道与用户信息。
     @staticmethod
     def __extract_message_context(event_data: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -5998,6 +6160,7 @@ class SubtitleAgentBridge(_PluginBase):
             "userid": event_data.get("userid") or event_data.get("user") or event_data.get("user_id"),
         }
 
+    # 从不同消息载荷中取得用户输入。
     @staticmethod
     def __extract_user_message_text(event_data: Dict[str, Any]) -> str:
         for key in ("text", "content", "message"):
@@ -6006,14 +6169,17 @@ class SubtitleAgentBridge(_PluginBase):
                 return str(value).strip()
         return ""
 
+    # 识别中文字幕指令。
     @staticmethod
     def __is_subtitle_zh_command(text: str) -> bool:
         return bool(re.match(r"^\s*/?字幕(?:\s+.*)?$", str(text or "").strip()))
 
+    # 识别英文字幕指令。
     @staticmethod
     def __is_sub_ascii_command(text: str) -> bool:
         return bool(re.match(r"^\s*/?sub(?:\s+.*)?$", str(text or "").strip(), re.IGNORECASE))
 
+    # 生成聊天端可用的字幕指令说明。
     @staticmethod
     def __subtitle_command_help_text(error_only: bool = False) -> str:
         if error_only:
@@ -6028,6 +6194,7 @@ class SubtitleAgentBridge(_PluginBase):
             "兼容旧命令：/subcap /substatus /subscan /字幕"
         )
 
+    # 分发英文字幕指令的各个子命令。
     def __handle_sub_ascii_command(
         self,
         *,
@@ -6126,6 +6293,7 @@ class SubtitleAgentBridge(_PluginBase):
             message_context=message_context,
         )
 
+    # 解析中文指令并调用对应的字幕操作。
     def __handle_subtitle_zh_command(
         self,
         *,
@@ -6221,6 +6389,7 @@ class SubtitleAgentBridge(_PluginBase):
             message_context=message_context,
         )
 
+    # 处理手动导入请求并汇报匹配结果。
     def __handle_manual_subtitle_import_command(
         self,
         *,
@@ -6256,6 +6425,7 @@ class SubtitleAgentBridge(_PluginBase):
             message_context=message_context,
         )
 
+    # 从收件目录选择字幕源并关联导入任务。
     def __import_manual_subtitle_from_inbox(self, *, job_id: str = "", file_hint: str = "") -> Response:
         inbox_dir_text = str(self._manual_subtitle_inbox_dir or "").strip()
         if not inbox_dir_text:
@@ -6370,6 +6540,7 @@ class SubtitleAgentBridge(_PluginBase):
             },
         )
 
+    # 按用户指定条件选择待导入的任务。
     def __pick_manual_import_job(self, *, job_id: str = "") -> Optional[Dict[str, Any]]:
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
@@ -6400,6 +6571,7 @@ class SubtitleAgentBridge(_PluginBase):
             return payload
         return None
 
+    # 在收件目录中定位要导入的字幕或压缩包。
     def __pick_inbox_subtitle_source(self, *, inbox_dir: Path, file_hint: str = "") -> Tuple[Optional[Path], bool]:
         candidates = self.__iter_manual_inbox_candidates(inbox_dir=inbox_dir, file_hint=file_hint)
         if not candidates:
@@ -6418,6 +6590,7 @@ class SubtitleAgentBridge(_PluginBase):
             return recent[0], False
         return candidates[0], True
 
+    # 枚举收件目录中的可用字幕源。
     def __iter_manual_inbox_candidates(self, *, inbox_dir: Path, file_hint: str = "") -> List[Path]:
         hint = str(file_hint or "").strip().lower()
         files: List[Path] = []
@@ -6430,6 +6603,7 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
             files.append(candidate)
 
+        # 获取候选文件修改时间供排序使用。
         def _mtime(path: Path) -> float:
             try:
                 return float(path.stat().st_mtime)
@@ -6444,10 +6618,12 @@ class SubtitleAgentBridge(_PluginBase):
             files = files[:2000]
         return files
 
+    # 按扩展名判断能否作为手动导入来源。
     def __is_manual_subtitle_source(self, path: Path) -> bool:
         suffix = path.suffix.lower()
         return suffix in self._subtitle_suffixes or suffix in self._subtitle_archive_suffixes
 
+    # 收集符合目标路径和季号条件的视频。
     def __collect_manual_target_videos(self, *, target_path: Path, season_hint: Optional[int]) -> List[Path]:
         videos = [target_path]
         if season_hint is None:
@@ -6471,6 +6647,7 @@ class SubtitleAgentBridge(_PluginBase):
             deduped.append(path)
         return sorted(deduped, key=lambda item: item.name.lower())
 
+    # 为指定任务准备字幕源与目标视频。
     def __import_subtitles_for_job(
         self,
         *,
@@ -6503,6 +6680,7 @@ class SubtitleAgentBridge(_PluginBase):
             subtitle_language=subtitle_language,
         )
 
+    # 将字幕源匹配到目标视频并记录各文件写入结果。
     def __apply_subtitle_sources_to_targets(
         self,
         *,
@@ -6623,6 +6801,7 @@ class SubtitleAgentBridge(_PluginBase):
             )
         return imported, skipped, unmatched, ""
 
+    # 将单份字幕匹配到对应剧集文件。
     def __match_subtitle_to_episode_target(
         self,
         *,
@@ -6652,6 +6831,7 @@ class SubtitleAgentBridge(_PluginBase):
             return only_episode, target, 20
         return None
 
+    # 从文件名提取用于手动匹配的集号。
     @staticmethod
     def __extract_episode_hint_from_name(value: str) -> Optional[int]:
         text = str(value or "")
@@ -6669,6 +6849,7 @@ class SubtitleAgentBridge(_PluginBase):
                 continue
         return None
 
+    # 在多个可用字幕源中选择优先项。
     def __pick_best_subtitle_source(self, *, subtitle_sources: List[Path], target_video: Path) -> Optional[Path]:
         if not subtitle_sources:
             return None
@@ -6697,12 +6878,14 @@ class SubtitleAgentBridge(_PluginBase):
                 best_score = score
         return best_item
 
+    # 从文件名标记判断字幕是否为中文。
     def __is_chinese_subtitle_name(self, value: str) -> bool:
         text = str(value or "").strip().lower()
         if not text:
             return False
         return any(marker in text for marker in self._chinese_subtitle_title_markers)
 
+    # 解包并收集扩展名受支持的字幕文件。
     def __extract_archive_subtitles(self, *, archive_file: Path, output_dir: Path) -> Tuple[List[Path], str]:
         suffix = archive_file.suffix.lower()
         if suffix == ".zip":
@@ -6728,6 +6911,7 @@ class SubtitleAgentBridge(_PluginBase):
         subtitles.sort(key=lambda item: item.name.lower())
         return subtitles, ""
 
+    # 调用本地可用的解压工具并返回失败原因。
     def __extract_archive_with_commands(self, *, archive_file: Path, output_dir: Path) -> Tuple[bool, str]:
         seven_zip = (
             shutil.which("7z")
@@ -6754,6 +6938,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return False, f"解压失败(unrar): {stderr[:240]}"
         return False, "当前环境缺少压缩包解压工具，请安装 7z（或 rar 场景安装 unrar）"
 
+    # 启动聊天触发的后台扫描并保留回复上下文。
     def __start_chat_backfill_job(
         self,
         *,
@@ -6825,6 +7010,7 @@ class SubtitleAgentBridge(_PluginBase):
         )
         worker.start()
 
+    # 执行聊天回填任务并向原渠道反馈结果。
     def __run_chat_backfill_job(
         self,
         *,
@@ -6902,6 +7088,7 @@ class SubtitleAgentBridge(_PluginBase):
         finally:
             self._periodic_run_lock.release()
 
+    # 从指令参数或原始消息中提取操作内容。
     @staticmethod
     def __extract_command_args(command: str, arg_str: str, fallback_text: str) -> str:
         text = str(arg_str or "").strip()
@@ -6912,6 +7099,7 @@ class SubtitleAgentBridge(_PluginBase):
             return ""
         return re.sub(rf"^\s*/?{re.escape(command)}\b", "", fallback, flags=re.IGNORECASE).strip()
 
+    # 从聊天回复中识别验证码与关联任务。
     @staticmethod
     def __parse_captcha_reply(text: str) -> Optional[Tuple[str, str]]:
         matched = re.match(
@@ -6978,6 +7166,7 @@ class SubtitleAgentBridge(_PluginBase):
                     return member
             return None
 
+    # 按原消息渠道和用户上下文发送回复。
     def __post_message_to_context(
         self,
         *,
@@ -7008,6 +7197,7 @@ class SubtitleAgentBridge(_PluginBase):
                 payload["userid"] = userid
         self.post_message(**payload)
 
+    # 兼容配置和事件载荷中的整数文本。
     @staticmethod
     def __to_int(value: Any) -> Optional[int]:
         if value in [None, "", 0, "0"]:
@@ -7017,6 +7207,7 @@ class SubtitleAgentBridge(_PluginBase):
         except Exception:
             return None
 
+    # 将配置中的不同开关表示转换为布尔值。
     @staticmethod
     def __to_bool(value: Any, default: bool = False) -> bool:
         if isinstance(value, bool):
@@ -7030,6 +7221,7 @@ class SubtitleAgentBridge(_PluginBase):
             return False
         return default
 
+    # 约束定时扫描的调度模式。
     @staticmethod
     def __normalize_periodic_mode(value: Any) -> str:
         mode = str(value or "").strip().lower()
@@ -7037,6 +7229,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "daily"
         return "interval"
 
+    # 规范化内嵌字幕的跳过策略。
     @staticmethod
     def __normalize_embedded_subtitle_skip_mode(value: Any) -> str:
         mode = str(value or "").strip().lower()
@@ -7048,6 +7241,7 @@ class SubtitleAgentBridge(_PluginBase):
             return "off"
         return "chinese"
 
+    # 校验每日执行时间并处理无效配置。
     @staticmethod
     def __normalize_daily_time(value: Any) -> str:
         text = str(value or "").strip()
@@ -7058,6 +7252,7 @@ class SubtitleAgentBridge(_PluginBase):
         minute = max(0, min(int(match.group(2)), 59))
         return f"{hour:02d}:{minute:02d}"
 
+    # 计算距离下一次每日扫描的等待秒数。
     def __seconds_until_daily_run(self, daily_time: str) -> int:
         normalized = self.__normalize_daily_time(daily_time)
         hour, minute = (int(part) for part in normalized.split(":"))
@@ -7067,6 +7262,7 @@ class SubtitleAgentBridge(_PluginBase):
             next_run = next_run + timedelta(days=1)
         return max(1, int((next_run - now).total_seconds()))
 
+    # 将媒体类型转换为代理使用的标识。
     @staticmethod
     def __normalize_media_type(value: Any) -> str:
         text = str(value or "").strip().lower()
@@ -7076,10 +7272,12 @@ class SubtitleAgentBridge(_PluginBase):
             return "movie"
         return ""
 
+    # 统一路径表示以便匹配目录规则。
     @staticmethod
     def __normalize_path(value: Any) -> str:
         return str(value or "").replace("\\", "/").strip().rstrip("/").lower()
 
+    # 补齐服务地址协议并清理末尾斜杠。
     @staticmethod
     def __normalize_host(host: Any) -> str:
         if not host:
@@ -7093,6 +7291,7 @@ class SubtitleAgentBridge(_PluginBase):
             value = value[:-1]
         return value
 
+    # 保留完整链接，将相对接口路径拼接到代理地址。
     def __compose_url(self, path: str) -> str:
         if str(path).startswith("http://") or str(path).startswith("https://"):
             return str(path)
@@ -7100,6 +7299,7 @@ class SubtitleAgentBridge(_PluginBase):
             return str(path)
         return urljoin(f"{self._host}/", str(path).lstrip("/"))
 
+    # 优先使用配置的网页地址生成通知链接。
     def __compose_web_url(self, path: str) -> str:
         value = str(path or "").strip()
         if value.startswith("http://") or value.startswith("https://"):
@@ -7109,12 +7309,14 @@ class SubtitleAgentBridge(_PluginBase):
             return value
         return urljoin(f"{base}/", value.lstrip("/"))
 
+    # 仅使用任务令牌生成验证码网页路径。
     def __build_captcha_web_path(self, web_token: str) -> str:
         token = str(web_token or "").strip()
         if not token:
             return "/api/v1/plugin/SubtitleAgentBridge/captcha_web"
         return f"/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={token}"
 
+    # 未显式配置网页地址时记录当前请求的访问入口。
     def __remember_web_base_url(self, request: Optional[FastAPIRequest]) -> None:
         if self._web_base_url:
             return

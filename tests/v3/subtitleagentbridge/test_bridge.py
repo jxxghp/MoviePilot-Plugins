@@ -310,15 +310,24 @@ def test_plugin_database_migration_pk_guard_and_rollback(plugin, monkeypatch: py
     # 提交失败回滚保留旧键
     plugin.save_data("captcha_tasks", {"cap_rb": {"challenge_id": "crb", "web_token": "trb", "created_at": fresh_ts}})
 
+    # 包装真实会话以模拟数据库提交失败。
     class _FailCommitSession:
+        # 保留底层会话用于查询和回滚。
         def __init__(self, inner): self._inner = inner
+        # 进入底层会话并让测试继续使用包装对象。
         def __enter__(self): self._inner.__enter__(); return self
+        # 委托底层会话清理事务。
         def __exit__(self, *args): return self._inner.__exit__(*args)
+        # 将未拦截的操作交给真实会话。
         def __getattr__(self, name): return getattr(self._inner, name)
+        # 固定抛出异常以验证失败后的数据隔离。
         def commit(self): raise RuntimeError("commit fail")
 
+    # 保留真实引擎，仅替换会话的提交行为。
     class _FailCommitHandle:
+        # 复用原句柄及数据库引擎。
         def __init__(self, inner): self._inner = inner; self.engine = inner.engine
+        # 为每次会话请求注入提交失败。
         def session(self): return _FailCommitSession(self._inner.session())
 
     with monkeypatch.context() as mp:
