@@ -681,3 +681,191 @@ def test_image_failure_has_separate_stats(demo, monkeypatch):
     assert season.resolve(item, {"image"}) == ({}, {})
     assert season.reason == "网络异常"
     assert season.catalog.counts["TMDB API剧照"]["errors"] == 1
+
+
+def test_upgrade_arrival(tmp_path, monkeypatch):
+    old = {"days": 30, "cron": "0 3 * * *", "dry": False, "limit": 100}
+    p = plugin(tmp_path, monkeypatch, old)
+    assert p.cfg["auto"] and p.cfg["limit"] == 100 and not p.cfg["dry"]
+    p.update_config.assert_called_once()
+    p.init_plugin({**p.cfg, "auto": False})
+    assert not p.cfg["auto"]
+    p.update_config.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "target,season,episode",
+    [("", 1, 1), ("甲|乙", 1, None), ("甲", "", 2), ("甲", 0, 1), ("甲", 1, -1)],
+)
+def test_invalid_scope(demo, target, season, episode):
+    run, _side, _, api = demo
+    with pytest.raises(ValueError):
+        run(target=target, season=season, episode=episode)
+    api.assert_not_called()
+
+
+def test_episode_filter_stats(demo, tmp_path):
+    run, _side, _, _ = demo
+    assert not run(target="测试剧", season=2)
+    assert not run(target="测试剧", season=1, episode=2)
+    assert run(target="测试剧", season="01", episode="1", dry=True)
+    assert engine.read(tmp_path / "totals.json")["attempts"] == 0
+    assert run(target="测试剧", season="01", episode="1")
+    stats = engine.read(tmp_path / "totals.json")
+    assert stats["attempts"] == stats["complete"] == 1
+    assert stats["sources"]["Emby"]["written"] == 2
+
+
+def test_previous_queue(demo, tmp_path):
+    run, side, _item, _ = demo
+    q = tmp_path / ("queue-" + engine.scope_id({}, [side.parent]) + ".json")
+    old = {"group": "3", "due": 9999999999, "count": 5}
+    engine.save(q, {"jobs": {"2": old}})
+    assert not run(kind="full")
+    assert engine.read(q)["jobs"]["2"] == {**old, "season": 1, "episode": 1}
+    assert run(kind="retry", _group="3")
+
+
+def test_stagger():
+    jobs = {str(i): {"due": 1, "group": str(i % 15)} for i in range(279)}
+    jobs["278"]["refresh"] = True
+    jobs["279"] = {"due": 2}
+    first = engine.retry_batch(jobs, 1)
+    assert len(first) == 24 and "278" in first and "279" not in first
+    deadlines = {
+        engine.retry(
+            {"count": 5, "reason": "暂无独立标题"},
+            1,
+            "暂无独立标题",
+            item={"SeriesId": str(i)},
+        )["due"]
+        for i in range(15)
+    }
+    assert len(deadlines) > 10 and min(deadlines) >= 28 * 86400
+
+
+def test_details():
+    from app.plugins.episodefill import dashboard
+
+    data = dashboard.view(
+        {"attempts": 4, "complete": 3},
+        {
+            "jobs": {
+                "42": {
+                    "season": 2,
+                    "episode": 3,
+                    "due": 1,
+                    "missing": ["title"],
+                    "reason": "暂无独立标题",
+                }
+            }
+        },
+        "Asia/Shanghai",
+    )
+    assert all(k in str(data) for k in ("75.0%", "S02E03", "标题", "暂无独立标题"))
+
+
+def test_cover_fallback(demo, monkeypatch):
+    _, _, item, _ = demo
+    s = metadata.Season({"ProviderIds": {"Tmdb": "11"}}, 1, "test")
+    url = "https://image.tmdb.org/t/p/w780/demo.jpg"
+    monkeypatch.setattr(metadata, "official", lambda *_: {1: ("", "", url, "", "20")})
+    fetch = Mock(side_effect=[ValueError("HTTP 404"), b"jpg"])
+    monkeypatch.setattr(sources, "picture", fetch)
+    assert s.resolve(item, {"image"})[0] == {"image": b"jpg"}
+    assert [c.args[0] for c in fetch.call_args_list] == [url, url.replace("780", "300")]
+
+
+def test_album_links(monkeypatch):
+    from bs4 import BeautifulSoup
+
+    show = {
+        "Name": "测试",
+        "ExternalUrls": [{"Url": "https://m.iqiyi.com/a_demo.html?abc=1"}],
+    }
+    assert sources.album(show, 1) == "https://www.iqiyi.com/a_demo.html"
+    html = '<title>测试-电视剧</title><script>{"episodeList":[null,{"order":"1","shortTitle":"测试第1集","subtitle":"归来"}]}</script>'
+    monkeypatch.setattr(sources, "page", lambda _: BeautifulSoup(html, "html.parser"))
+    assert sources.iqiyi(show, 1)[1][0] == "归来"
+    show["ExternalUrls"].append({"Url": "https://www.iqiyi.com/a_other.html"})
+    assert not sources.album(show, 1)
+
+
+def test_backoff_reset():
+    job = engine.retry({"count": 9, "reason": "网络异常"}, 100, "暂无独立标题")
+    assert job["due"] == 100 + 7 * 86400 and job["title_retries"] == 1
+    assert engine.retry(job, 200, "网络异常")["title_retries"] == 0
+
+
+def test_same_title_different_series(demo):
+    run, side, item, api = demo
+    call = api.side_effect
+
+    def items(path="Items", **kw):
+        if path == "Items":
+            return [item, {**item, "SeriesId": "33", "Id": "44"}]
+        return call(path, **kw)
+
+    api.side_effect = items
+    before = side.read_bytes()
+    with pytest.raises(ValueError, match="同名剧"):
+        run(target="测试剧", season=1)
+    assert side.read_bytes() == before
+
+
+@pytest.mark.parametrize("phase,action", [("已结束", "retry"), ("补全中", "stop")])
+def test_task_actions_spacing(tmp_path, monkeypatch, phase, action):
+    p = plugin(tmp_path, monkeypatch)
+    engine.save(tmp_path / "progress.json", {"phase": phase, "total": 8, "done": 4})
+    (tmp_path / "history.log").write_text("完成\n")
+    page = p.get_page()
+    header = page[0]["content"]
+    buttons = header[-1]
+    assert {"d-flex", "flex-wrap", "ga-3", "my-4"} <= set(
+        buttons["props"]["class"].split()
+    )
+    assert [v["events"]["click"]["api"] for v in buttons["content"]] == [
+        "plugin/EpisodeFill/" + action,
+        "plugin/EpisodeFill/check",
+    ]
+    bars = [v for v in header if v["component"] == "VProgressLinear"]
+    assert [v["props"]["modelValue"] for v in bars] == (
+        [50] if action == "stop" else []
+    )
+    assert "运行日志" in str(page[-2]) and page[-2]["component"] == "VExpansionPanels"
+
+
+def test_due_batches_keep_future_jobs(demo, tmp_path):
+    """连续两轮只处理已到期条目，下一轮不重复提交。"""
+    run, side, item, api = demo
+    queue = tmp_path / ("queue-" + engine.scope_id({}, [side.parent]) + ".json")
+    rows = {}
+    jobs = {}
+    for n in range(1, 27):
+        video = side.with_name(f"E{n:02}.mkv")
+        video.touch()
+        video.with_suffix(".nfo").write_bytes(side.read_bytes())
+        rows[str(n)] = {**item, "Id": str(n), "Path": "/shows/" + video.name}
+        jobs[str(n)] = {"group": "3", "due": 0 if n <= 25 else 9999999999}
+    engine.save(queue, {"jobs": jobs})
+    call = api.side_effect
+
+    def items(*args, **kwargs):
+        if "Ids" in kwargs:
+            return [rows[k] for k in kwargs["Ids"].split(",")]
+        return call(*args, **kwargs)
+
+    api.side_effect = items
+    first = run(kind="due", fields=["title"])
+    second = run(kind="due", fields=["title"])
+    assert len(first) == 24 and len(second) == 1
+    assert set(first).isdisjoint(second)
+    assert not run(kind="due", fields=["title"])
+    assert engine.read(queue)["jobs"] == {"26": jobs["26"]}
+    totals = engine.read(tmp_path / "totals.json")
+    assert (
+        totals["attempts"]
+        == totals["complete"]
+        == totals["sources"]["Emby"]["written"]
+        == 25
+    )

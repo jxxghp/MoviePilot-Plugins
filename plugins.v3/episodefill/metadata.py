@@ -20,7 +20,7 @@ LABELS = {"title": "标题", "plot": "简介", "image": "剧照", "date": "上�
 def date(value):
     try:
         return dt.date.fromisoformat((value or "")[:10]).isoformat()
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return ""
 
 
@@ -135,6 +135,8 @@ class Season:
         todo = missing - set(values)
         n = item["IndexNumber"]
 
+        tried = set()
+
         def take(name, row):
             if not row:
                 return
@@ -155,9 +157,19 @@ class Season:
             ):
                 values["plot"] = plot.strip()
             if "image" in todo and img:
-                picture = self.catalog.get(name + "剧照", None, src.picture, img)
-                if picture:
-                    values["image"] = picture
+                for url in src.pictures(img):
+                    if url in tried:
+                        continue
+                    tried.add(url)
+                    before_errors = len(self.catalog.events)
+                    picture = self.catalog.get(name + "剧照", None, src.picture, url)
+                    if picture:
+                        values["image"] = picture
+                        break
+                    if self.catalog.events[before_errors:] and self.catalog.events[
+                        -1
+                    ] in ("来源限流", "来源冷却"):
+                        break
             for _ in todo.intersection(values):
                 self.catalog.add(name, "used")
             for field in todo.intersection(values):
@@ -194,7 +206,8 @@ class Season:
                     return {}, {}
                 take(name, row)
         if todo - {"date"}:
-            if "爱奇艺" not in self.rows:
+            if "TMDB" not in self.rows:
+                album = src.album(self.show, self.season)
                 with ThreadPoolExecutor(max_workers=self.workers) as pool:
                     tasks = [
                         (
@@ -202,18 +215,19 @@ class Season:
                             pool.submit(
                                 self.catalog.get,
                                 name,
-                                cache_key,
+                                (cache_key, album) if name == "爱奇艺" else cache_key,
                                 fn,
                                 self.show,
                                 self.season,
                             ),
                         )
                         for name, fn in (("爱奇艺", src.iqiyi), ("TMDB", src.tmdb))
+                        if name != "爱奇艺" or album
                     ]
                     for name, future in tasks:
                         self.add(name, future.result())
             for name in ("爱奇艺", "TMDB"):
-                take(name, self.rows[name].get(n))
+                take(name, self.rows.get(name, {}).get(n))
         if todo - {"date"}:
             if self.guide is None:
                 self.guide = (

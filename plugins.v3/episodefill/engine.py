@@ -326,7 +326,7 @@ def backups(base, include_restored=False):
             data = read(path)
             if data.get("after") and (include_restored or not data.get("restored")):
                 yield folder, data
-        except (ValueError, OSError):
+        except ValueError, OSError:
             continue
 
 
@@ -425,10 +425,50 @@ def due(base, scope):
     return any(j["due"] <= time.time() for j in state.get("jobs", {}).values())
 
 
+def retry_batch(jobs, now, size=24):
+    """先补发刷新，再按到期时间选择，按剧聚合，限制每轮请求数。"""
+    ready = [k for k, j in jobs.items() if j["due"] <= now]
+    ready.sort(
+        key=lambda k: (
+            not jobs[k].get("refresh", False),
+            jobs[k]["due"],
+            jobs[k].get("group", ""),
+            k,
+        )
+    )
+    return set(ready[:size])
+
+
+def selection(cfg, target):
+    season, episode = (
+        str(cfg[k]).strip() if cfg.get(k) is not None else ""
+        for k in ("season", "episode")
+    )
+    if not season and not episode:
+        return None, None
+    if (
+        len(target) != 1
+        or not season.isdecimal()
+        or len(season) > 5
+        or not int(season)
+        or (
+            episode
+            and (not episode.isdecimal() or len(episode) > 6 or not int(episode))
+        )
+    ):
+        raise ValueError("请指定一个剧名和正整数季号，集号须为正整数或留空")
+    return int(season), int(episode) if episode else None
+
+
 def retry(job, now, reason="暂无匹配资料", missing=(), item=None):
     """短期按首次缺项计时，后续按周复查。"""
     first = job.get("first", now)
     n = job.get("count", 0)
+    title_retries = (
+        job.get("title_retries", n if job.get("reason") == "暂无独立标题" else 0)
+        if reason == "暂无独立标题"
+        else 0
+    )
     item = item or {}
     show = str(item.get("SeriesId") or item.get("Id") or job.get("group", ""))
     recent = False
@@ -455,16 +495,25 @@ def retry(job, now, reason="暂无匹配资料", missing=(), item=None):
     elif reason in ("编号或文件异常", "分集编号不符", "暂不可访问") or (
         reason == "暂无独立标题" and n >= 2 and not recent
     ):
-        due = now + 604800
+        due = (
+            now + (28 if reason == "暂无独立标题" and title_retries >= 5 else 7) * 86400
+        )
     elif n < 3:
         due = max(now + 3600, first + (6, 24, 72)[n] * 3600)
     elif recent and now - first < 14 * 86400:
         due = now + 86400
     else:
         due = now + 604800
+    if show:
+        # 同剧共用季资料，错开不同作品，短时网络故障最多多等五分钟。
+        window = min(300 if due - now <= 21600 else 21600, int((due - now) / 3))
+        due += int(digest(show.encode())[:8], 16) % max(1, window)
     return dict(  # noqa: C408
+        season=item.get("ParentIndexNumber", job.get("season")),
+        episode=item.get("IndexNumber", job.get("episode")),
         first=first,
         count=n + 1,
+        title_retries=title_retries + 1 if reason == "暂无独立标题" else 0,
         due=due,
         reason=reason,
         missing=sorted(missing) or job.get("missing", []),
@@ -483,6 +532,8 @@ def history(base, stats):
     days[day] = days.get(day, 0) + stats["matched"]
     data["total"] = data.get("total", 0) + stats["matched"]
     data["days"] = {k: days[k] for k in sorted(days)[-31:]}
+    for key in ("attempts", "complete"):
+        data[key] = data.get(key, 0) + stats.get(key, 0)
     for name, values in stats.get("sources", {}).items():
         dest = data.setdefault("sources", {}).setdefault(name, {})
         for k, v in values.items():
@@ -502,6 +553,8 @@ def run(base, config, available, roots, server, stop):
             "phase": "检查中",
             "scanned": 0,
             "matched": 0,
+            "attempts": 0,
+            "complete": 0,
             "skipped": 0,
             "failed": 0,
             "pending": 0,
@@ -535,6 +588,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
     if not fields:
         raise ValueError("请至少选择一个字段")
     target = {s.strip() for s in (cfg.get("target") or "").split("|") if s.strip()}
+    select_season, select_episode = selection(cfg, target)
     scope = scope_id(server, roots)
     queue_file = base / f"queue-{scope}.json"
     state = read(queue_file)
@@ -577,6 +631,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
         cleanup(base, int(cfg.get("retention") or 0), instance, roots)
     candidates = []
     visited = set()
+    selected_series = set()
     shows = {}
     seasons = OrderedDict()
     group = cfg.get("_group")
@@ -586,6 +641,8 @@ def scan(base, cfg, available, roots, server, stop, stats):
         if (not group or j.get("group") == group)
         and (kind == "retry" or j["due"] <= start)
     }
+    if kind in ("scheduled", "full", "due") and cfg.get("retry", True):
+        wanted = retry_batch(jobs, start)
     paths = {Path(v) for v in cfg.get("_paths", [])} if kind == "transfer" else set()
     remaining = paths.copy()
     restricted = kind in ("retry", "due")
@@ -653,6 +710,15 @@ def scan(base, cfg, available, roots, server, stop, stats):
                         or local / raw_path.relative_to(remote) not in remaining
                     ):
                         continue
+                if (
+                    kind == "full"
+                    and ident in jobs
+                    and jobs[ident].get("group") == group_id
+                    and x["Type"] == "Episode"
+                ):
+                    jobs[ident].update(
+                        season=x.get("ParentIndexNumber"), episode=x.get("IndexNumber")
+                    )
                 created = meta.date(x.get("DateCreated"))
                 if cutoff and not restricted:
                     if not created:
@@ -662,16 +728,32 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     if dt.date.fromisoformat(created) < cutoff:
                         break
                 if (
-                    kind in ("scheduled", "transfer")
+                    (
+                        kind in ("scheduled", "transfer")
+                        or (kind == "full" and cfg.get("retry", True))
+                    )
                     and ident in jobs
                     and ident not in wanted
                 ):
                     continue
                 if target and (x.get("SeriesName") or x.get("Name")) not in target:
                     continue
+                if select_season is not None and (
+                    x.get("Type") != "Episode"
+                    or x.get("ParentIndexNumber") != select_season
+                    or (
+                        select_episode is not None
+                        and x.get("IndexNumber") != select_episode
+                    )
+                ):
+                    continue
                 video = translate(x.get("Path", ""), remote, local, root)
                 if not video:
                     continue
+                if select_season is not None:
+                    selected_series.add(group_id)
+                    if len(selected_series) > 1:
+                        raise ValueError("所选范围有同名剧，请用文件夹限定到单部作品")
                 remaining.discard(video)
                 visited.add(ident)
                 stats["scanned"] += 1
@@ -682,7 +764,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     continue
                 try:
                     info = inspect(x, video, cfg.get("create", False))
-                except (ValueError, OSError, KeyError, ET.ParseError, TypeError):
+                except ValueError, OSError, KeyError, ET.ParseError, TypeError:
                     info = None
                 if not info:
                     if ident in jobs:
@@ -755,6 +837,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 if not missing:
                     continue
                 info = (f, digest(raw) if raw is not None else None, missing)
+            stats["attempts"] += 1
             f, expected, missing = info
             if f.is_symlink() or f.resolve() != f:
                 raise ValueError("路径变化")
@@ -776,7 +859,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                         show = api(
                             Ids=sid,
                             IncludeItemTypes="Series",
-                            Fields=FIELDS + ",People",
+                            Fields=FIELDS + ",People,ExternalUrls",
                         )[0]
                         if show["Id"] != sid:
                             raise ValueError("剧集不匹配")
@@ -823,6 +906,9 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 jobs[ident] = retry(job, start, reason, missing - set(labels), x)
             else:
                 jobs.pop(ident, None)
+                stats["complete"] += 1
+            for source in labels.values():
+                catalog.add(source, "written")
             changed[ident] = values
             stats["matched"] += 1
             old = ET.fromstring(raw) if raw else None
