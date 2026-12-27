@@ -1511,6 +1511,26 @@
     "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/watchedcleanup/README.md",
     "release": true
   },
+  "MultiRatingsRecommend": {
+    "name": "全平台低分保护",
+    "description": "统一接管 MoviePilot 的推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。",
+    "labels": "推荐,搜索,TMDB,IMDb,豆瓣,Bangumi,评分",
+    "version": "3.3.1",
+    "icon": "Moviepilot_A.png",
+    "author": "jun9100",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v3.3.1": "将插件数据库时间戳列升级为 BigInteger 以兼容 PostgreSQL；统一豆瓣缓存键截断逻辑避免超长键迁移冲突；改为数据库提交成功后再更新内存缓存；强化 URL 脱敏与递归深度保护。",
+      "v3.3.0": "将豆瓣本地评分缓存与网页未命中冷却状态迁移至 MoviePilot V3 插件自有数据库（单行增量读写与一次性旧数据迁移/回退兼容，保留 IMDb 大文件独立 SQLite 原子重建）。",
+      "v3.2.0": "新增 MoviePilot V3 仪表板、移动端桌面小组件及管理员级 AI Agent 工具。",
+      "v3.1.1": "加固异步事件循环关闭时的异常隔离与清理逻辑。",
+      "v3.1.0": "适配 MoviePilot V3 统一媒体身份、音乐直通保护、AniList/IMDb 来源转换与共享 asyncio 事件循环优化。",
+      "v3.0.0": "新增 MoviePilot V3 专用实现，保留推荐、搜索、详情评分补全及工作流过滤功能。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/multiratingsrecommend/README.md",
+    "release": true
+  },
   "SubtitleAgentBridge": {
     "name": "Subtitle Agent Bridge",
     "description": "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。",
