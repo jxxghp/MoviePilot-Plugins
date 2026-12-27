@@ -29,7 +29,7 @@ class SpeedLimiter(_PluginBase):
     # 插件图标
     plugin_icon = "Librespeed_A.png"
     # 插件版本
-    plugin_version = "2.4.0"
+    plugin_version = "2.4.1"
     # 插件作者
     plugin_author = "Shurelol"
     # 作者主页
@@ -76,6 +76,8 @@ class SpeedLimiter(_PluginBase):
         self._library_items_at = 0.0
         self._original = {}
         self._applied = {}
+        # qB 备用速度模式与全局/备用限速原始值，供停播后按原样还原
+        self._qb_states = {}
         self._last_playing = None
         self._playback_started = None
         self._session_positions = {}
@@ -117,6 +119,7 @@ class SpeedLimiter(_PluginBase):
         """读取限速和分配设置。"""
         self._original = self._original or self.get_data("original_limits") or {}
         self._applied = self._applied or self.get_data("applied_limits") or {}
+        self._qb_states = self._qb_states or self.get_data("qb_state") or {}
         self._downloader = list(dict.fromkeys(self._downloader + list(self._original)))
         self.stop_service()
         self._stopping = False
@@ -207,8 +210,10 @@ class SpeedLimiter(_PluginBase):
             if stale:
                 self._original = {k: v for k, v in self._original.items() if k not in stale}
                 self._applied = {k: v for k, v in self._applied.items() if k not in stale}
+                self._qb_states = {k: v for k, v in self._qb_states.items() if k not in stale}
                 self.save_data("original_limits", self._original)
                 self.save_data("applied_limits", self._applied)
+                self.save_data("qb_state", self._qb_states)
                 logger.info(f"已清理失效下载器快照：{', '.join(sorted(stale))}")
 
     def get_state(self) -> bool:
@@ -1352,12 +1357,55 @@ class SpeedLimiter(_PluginBase):
                 "upload": up / 1024 if unit == 1024 else up}
 
     @staticmethod
+    def _read_qb_state(service) -> Optional[dict]:
+        """读取 qB 的备用速度模式与全局/备用限速原始值，单位字节/秒。
+
+        客户端未提供备用速度接口时返回 None，退回只写全局限速的旧行为。
+        """
+        if service.type != "qbittorrent":
+            return None
+        qbc = service.instance.qbc
+        preferences = getattr(qbc, "app_preferences", None)
+        mode = getattr(qbc.transfer, "speed_limits_mode", None)
+        if not callable(preferences) or mode is None:
+            return None
+        prefs = preferences()
+        return {
+            "mode": str(mode),
+            "up_limit": int(prefs.get("up_limit") or 0),
+            "dl_limit": int(prefs.get("dl_limit") or 0),
+            "alt_up_limit": int(prefs.get("alt_up_limit") or 0),
+            "alt_dl_limit": int(prefs.get("alt_dl_limit") or 0),
+        }
+
+    @staticmethod
+    def _write_qb_state(service, state: dict) -> dict:
+        """还原 qB 的全局限速与备用速度模式，不改写备用带宽数值。"""
+        qbc = service.instance.qbc
+        # 先退出备用模式，transfer 限速接口才指向全局限速。
+        qbc.transfer.set_speed_limits_mode(False)
+        qbc.transfer.upload_limit = int(state["up_limit"])
+        qbc.transfer.download_limit = int(state["dl_limit"])
+        qbc.transfer.set_speed_limits_mode(state["mode"] == "1")
+        actual = SpeedLimiter._read_qb_state(service)
+        if (actual is None
+                or actual["mode"] != state["mode"]
+                or actual["up_limit"] != state["up_limit"]
+                or actual["dl_limit"] != state["dl_limit"]):
+            raise RuntimeError("下载器未恢复原始限速设置")
+        return actual
+
+    @staticmethod
     def _write_limits(service, down: float, up: float):
         """按下载器原生单位写入，再读回确认；下载参数为空时保持原值。"""
         if service.type == "qbittorrent":
-            service.instance.qbc.transfer.upload_limit = int(up * 1024)
+            qbc = service.instance.qbc
+            # 备用模式开启时 transfer 限速接口读写的是备用带宽，先退出模式再写全局限速。
+            if str(getattr(qbc.transfer, "speed_limits_mode", "0")) == "1":
+                qbc.transfer.set_speed_limits_mode(False)
+            qbc.transfer.upload_limit = int(up * 1024)
             if down is not None:
-                service.instance.qbc.transfer.download_limit = int(down * 1024)
+                qbc.transfer.download_limit = int(down * 1024)
         else:
             args = {"speed_limit_up": int(up), "speed_limit_up_enabled": bool(up)}
             if down is not None:
@@ -1384,6 +1432,11 @@ class SpeedLimiter(_PluginBase):
                     original = {**self._original, name: actual}
                     self.save_data("original_limits", original)
                     self._original = original
+                    qb_state = self._read_qb_state(service)
+                    if qb_state is not None and name not in self._qb_states:
+                        states = {**self._qb_states, name: qb_state}
+                        self.save_data("qb_state", states)
+                        self._qb_states = states
                 cap = self._caps.get(name, self._original[name]["upload"] or self._noplay_up_speed)
                 unit = 1000 if service.type == "transmission" else 1024
                 # 没有原始上限时以本轮总预算作为该下载器的上限。
@@ -1439,14 +1492,28 @@ class SpeedLimiter(_PluginBase):
             all_restored &= int(target / unit) == up
             # 未配置下载限速时保留现有下载设置。
             down = download_limit if download_limit else None
+            state = self._qb_states.get(name)
+            # 目标值等于快照里的备用带宽时直接沿用备用限速：播放算出的限速不低于
+            # 备用带宽、以及停播还原，都不改写全局限速，保持/切回备用模式。
+            restore_state = bool(
+                state and name not in self._caps and down is None
+                and state["mode"] == "1"
+                and abs(up - state["alt_up_limit"] / 1024) < 1
+            )
             desired = {"upload": up, "download": down}
             try:
                 actual = self._read_limits(service)
                 if abs(actual["upload"] - up) < 1 and (down is None or abs(actual["download"] - down) < 1):
-                    continue
+                    # 数值达标但 qB 还停在普通模式（全局限速）时，仍需切回备用模式。
+                    if not (restore_state
+                            and str(service.instance.qbc.transfer.speed_limits_mode) != "1"):
+                        continue
                 self._applied[name] = desired
                 self.save_data("applied_limits", self._applied)
-                self._write_limits(service, down, up)
+                if restore_state:
+                    self._write_qb_state(service, state)
+                else:
+                    self._write_limits(service, down, up)
                 logger.info(f"{name} {limit_type}上传限速：{up} KB/s")
                 changes.append((name, up))
             except Exception:
@@ -1541,10 +1608,16 @@ class SpeedLimiter(_PluginBase):
                     if applied and abs(actual["upload"] - applied["upload"]) < 1:
                         down = original["download"] if (applied.get("download") is not None
                                 and abs(actual["download"] - applied["download"]) < 1) else None
-                        self._write_limits(services[name], down, original["upload"])
+                        state = self._qb_states.get(name)
+                        if state:
+                            self._write_qb_state(services[name], state)
+                        else:
+                            self._write_limits(services[name], down, original["upload"])
                     self._original.pop(name)
                     self._applied.pop(name, None)
+                    self._qb_states.pop(name, None)
                 except Exception:
                     logger.warning(f"恢复下载器 {name} 限速失败，保留恢复记录")
             self.save_data("original_limits", self._original)
             self.save_data("applied_limits", self._applied)
+            self.save_data("qb_state", self._qb_states)
