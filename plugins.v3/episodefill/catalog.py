@@ -52,7 +52,7 @@ class Catalog:
                         result = {int(k): v for k, v in data["rows"].items()}
                         self.add(source, "cache")
                         return result
-                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                except OSError, ValueError, TypeError, KeyError, AttributeError:
                     pass
         if self.until.get(source, 0) > now:
             self.add(source, "paused")

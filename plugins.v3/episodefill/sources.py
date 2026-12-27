@@ -137,11 +137,33 @@ def tmdb(series, season):
     return data
 
 
+def album(series, season):
+    """限定已关联的爱奇艺专辑，移除分享参数。"""
+    if season != 1:
+        return ""
+    urls = [
+        (series.get("ProviderIds") or {}).get("Official Website"),
+        series.get("HomePageUrl"),
+    ]
+    urls.extend(
+        x.get("Url") for x in series.get("ExternalUrls") or [] if isinstance(x, dict)
+    )
+    paths = set()
+    for url in urls:
+        m = re.fullmatch(
+            r"https?://(?:m|www)[.]iqiyi[.]com/(a_[a-zA-Z0-9_]+[.]html)(?:[?#].*)?",
+            str(url),
+        )
+        if m:
+            paths.add(m[1])
+    return "https://www.iqiyi.com/" + paths.pop() if len(paths) == 1 else ""
+
+
 def iqiyi(series, season):
     """只读取公开专辑中的正片条目。"""
     if season != 1:
         return {}
-    url = series["ProviderIds"].get("Official Website", "")
+    url = album(series, season)
     if not re.fullmatch(r"https?://www\.iqiyi\.com/a_\w+\.html", url):
         return {}
     soup = page(url.replace("http:", "https:"))
@@ -157,10 +179,20 @@ def iqiyi(series, season):
         return {}
     data = {}
     html = str(soup)
-    for match in re.finditer(r'"epsodelist"\s*:\s*', html):
-        for x in json.JSONDecoder().raw_decode(html[match.end() :])[0]:
+    for match in re.finditer(r'"(?:epsodelist|episodeList)"\s*:\s*', html):
+        try:
+            entries = json.JSONDecoder().raw_decode(html[match.end() :])[0]
+        except ValueError:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for x in entries:
+            if not isinstance(x, dict) or not re.fullmatch(
+                "[1-9][0-9]{0,4}", str(x.get("order"))
+            ):
+                continue
             n = int(x["order"])
-            if re.sub(r"\s", "", x.get("shortTitle", "")) != name + f"第{n}集":
+            if re.sub(r"\s", "", str(x.get("shortTitle") or "")) != name + f"第{n}集":
                 continue
             data[n] = (
                 x.get("subtitle") or "",
@@ -271,6 +303,19 @@ class Guide:
             + ("。" if paragraphs else ""),
             img.get("src", "") if img else "",
         )
+
+
+def pictures(url):
+    """同一个 TMDB 文件优先使用官方图片域名。"""
+    match = re.fullmatch(
+        r"https://(?:media[.]themoviedb[.]org|image[.]tmdb[.]org)/t/p/[a-zA-Z0-9_]+/([a-zA-Z0-9_-]+[.]jpg)",
+        url,
+    )
+    if match:
+        for size in ("w780", "w300"):
+            yield "https://image.tmdb.org/t/p/" + size + "/" + match[1]
+    else:
+        yield url
 
 
 def picture(url):

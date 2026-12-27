@@ -23,7 +23,7 @@ class EpisodeFill(_PluginBase):
     plugin_name = "智能元数据补全"
     plugin_desc = "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "formqi"
     author_url = "https://github.com/formqi/moviepilot-plugins"
     plugin_config_prefix = "episodefill_"
@@ -35,6 +35,8 @@ class EpisodeFill(_PluginBase):
         "dry": True,
         "once": False,
         "target": "",
+        "season": "",
+        "episode": "",
         "cron": "0 3 * * *",
         "fullcron": "",
         "days": 0,
@@ -73,6 +75,17 @@ class EpisodeFill(_PluginBase):
         self.cancel = Event()
         self.cfg = {**self.defaults, **(config or {})}
         self.cfg["libraries"] = self.cfg["libraries"] or []
+        # 只有旧版已启用定时且选定范围的实例才迁移，保留明确关闭的设置。
+        legacy = (
+            config
+            and "auto" not in config
+            and config.get("enabled")
+            and (config.get("libraries") or config.get("folders"))
+            and "days" in config
+            and config.get("cron")
+        )
+        if legacy:
+            self.cfg["auto"] = True
         self.arrival = 0
         self.arrival_lock = Lock()
         self.transfers = {}
@@ -87,6 +100,8 @@ class EpisodeFill(_PluginBase):
                 retry=True,
                 preset="custom",
             )
+            self.update_config(self.cfg)
+        elif legacy and not (self.cfg["once"] or self.cfg["restore"]):
             self.update_config(self.cfg)
         if self.cfg["once"] or self.cfg["restore"]:
             kind = "restore" if self.cfg["restore"] else "manual"
@@ -117,7 +132,7 @@ class EpisodeFill(_PluginBase):
             if key not in servers:
                 raise ValueError("请选择已启用的 Emby 服务")
             if kind != "manual":
-                cfg["target"] = ""
+                cfg.update(target="", season="", episode="")
             if kind != "scheduled":
                 cfg["days"] = 0
             cfg["zone"] = settings.TZ
@@ -398,8 +413,10 @@ class EpisodeFill(_PluginBase):
                 field(
                     "VTextField",
                     "target",
-                    "仅本次指定片名或剧名，可留空，多个用 | 分隔",
-                )
+                    "手动指定片名或剧名，多个用 | 分隔",
+                ),
+                field("VTextField", "season", "季号（须指定单剧，从 1 开始）"),
+                field("VTextField", "episode", "集号（须指定季，留空整季）"),
             ),
             {
                 "component": "VAlert",
@@ -565,7 +582,7 @@ class EpisodeFill(_PluginBase):
             )
         except BlockingIOError:
             return Response(success=False, message="任务进行中，请稍后再试")
-        except (ValueError, OSError):
+        except ValueError, OSError:
             return Response(success=False, message="范围或队列已变化，请刷新")
 
     def api_prepare(self, token: str):
@@ -622,55 +639,11 @@ class EpisodeFill(_PluginBase):
         """显示进度、操作和逐项变更。"""
         base = self.get_data_path()
         stats = engine.read(base / "progress.json")
-        msg = engine.summary(stats)
-        if stats.get("eta") is not None:
-            msg += (
-                f" · 进度 {stats['done']}/{stats['total']} · 预计剩余 {stats['eta']} 秒"
-            )
-        result = [
-            {
-                "component": "VAlert",
-                "props": {"type": "info", "variant": "tonal"},
-                "text": msg,
-            }
-        ]
-        if stats.get("total"):
-            result.append(
-                {
-                    "component": "VProgressLinear",
-                    "props": {
-                        "modelValue": 100 * stats.get("done", 0) / stats["total"],
-                        "color": "primary",
-                    },
-                }
-            )
-        result.append(
-            {
-                "component": "div",
-                "content": [
-                    {
-                        "component": "VBtn",
-                        "text": title,
-                        "props": {"variant": "tonal", "color": color},
-                        "events": {
-                            "click": {
-                                "api": f"plugin/{self.__class__.__name__}/{key}",
-                                "method": "post",
-                                "params": {},
-                            }
-                        },
-                    }
-                    for key, title, color in (
-                        ("stop", "停止任务", "warning"),
-                        ("retry", "重试缺项", "primary"),
-                    )
-                ],
-            }
-        )
+        result = [dashboard.task(stats)]
         try:
             _, _, _, q = self.context()
             queue = engine.read(q)
-        except (ValueError, OSError):
+        except ValueError, OSError:
             queue = {}
         result.extend(
             dashboard.view(engine.read(base / "totals.json"), queue, str(settings.TZ))
@@ -700,25 +673,31 @@ class EpisodeFill(_PluginBase):
                     ],
                 )
             )
-        result.append(dashboard.button("检测配置", "check"))
         result.append(
-            {
-                "component": "VBtn",
-                "props": {
-                    "href": "https://github.com/formqi/moviepilot-plugins#readme",
-                    "target": "_blank",
-                    "variant": "text",
+            dashboard.actions(
+                {
+                    "component": "VBtn",
+                    "props": {
+                        "href": "https://github.com/formqi/moviepilot-plugins#readme",
+                        "target": "_blank",
+                        "variant": "text",
+                    },
+                    "text": "使用说明与更新记录",
                 },
-                "text": "使用说明与更新记录",
-            }
+            )
         )
         path = base / "history.log"
         if path.exists():
             with path.open(encoding="utf-8", errors="replace") as stream:
-                result.extend(
-                    {"component": "div", "text": line.strip()}
-                    for line in reversed(deque(stream, 60))
-                )
+                entries = [
+                    dashboard.line(item.strip(), "text-body-2 py-2 text-break")
+                    for item in reversed(deque(stream, 60))
+                ]
+                if entries:
+                    result.insert(
+                        -1,
+                        dashboard.panels(f"运行日志 · 最近 {len(entries)} 条", entries),
+                    )
         return result
 
     def stop_service(self):
