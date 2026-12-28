@@ -1404,6 +1404,73 @@ def test_download_template_extracts_passkey_from_encoded_rss_target(reseed):
         "https://www.example.org/download.php?id=42&passkey=encoded999")
 
 
+def test_rss_passkey_from_foreign_host_is_ignored(reseed):
+    """RSS 链接属于第三方域名时，不把其中的 passkey 当作本站凭证。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "cookie": "test-cookie",
+        "rss": "https://mirror.other.net/torrentrss.php?passkey=foreign1234"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42")
+    assert reseed.torrent.download_torrent.call_args.kwargs["cookie"] == "test-cookie"
+
+
+def test_encoded_rss_passkey_from_foreign_target_is_ignored(reseed):
+    """target 解码后是第三方域名时，同样不采用其中的 passkey。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": ("https://www.example.org/link.php?target="
+                "https%3A%2F%2Fmirror.other.net%2Frss%3Fpasskey%3Dforeign1234")}
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    reseed.torrent.download_torrent.assert_not_called()
+    assert plugin._enclosure_error == "站点Cookie未配置"
+    assert plugin._credential_sites == {"示例站"}
+
+
+def test_encoded_rss_passkey_from_site_subdomain_is_accepted(reseed):
+    """编码 target 的域名是站点子域时，按同一站点域名接受 passkey。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": ("https://www.example.org/link.php?target="
+                "https%3A%2F%2Frss.example.org%2Frss%3Fpasskey%3Dsubdomain999")}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=subdomain999")
+
+
+def test_outer_rss_passkey_is_accepted_with_foreign_target(reseed):
+    """passkey 是站点链接自身的参数时，即使 target 指向第三方域名也应采用。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/link.php?target=https://mirror.other.net/rss&passkey=outerkey999"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=outerkey999")
+
+
 def test_site_config_passkey_takes_priority_over_rss(reseed):
     """站点配置里已有 passkey 时优先使用配置值。"""
     plugin = reseed.plugin

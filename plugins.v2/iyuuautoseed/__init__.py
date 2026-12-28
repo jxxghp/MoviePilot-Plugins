@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from threading import Event, Lock
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -110,7 +110,7 @@ class IYUUAutoSeed(_PluginBase):
     _hash_names = {}
     # 站点 RSS 的 rsskey 缓存，按域名索引
     _rss_keys = {}
-    # 站点 passkey 缓存，按域名索引，优先从已配置的 RSS 链接提取
+    # 站点 passkey 缓存，按域名索引；仅使用站点配置或本站域名下 RSS 链接中的值
     _passkeys = {}
     # 各站点可用的 API 端点，按域名索引；本次任务内失败的记为空，避免逐个种子重复试探
     _api_bases = {}
@@ -3206,7 +3206,7 @@ class IYUUAutoSeed(_PluginBase):
                 # 模板带站点侧签名参数，本地生成不了，只能从详情页取种
                 return __page_torrent_url()
             if "passkey" in placeholders and "download" not in template:
-                # 非 download 形态的模板要带 passkey；站点配置没有时从 RSS 链接提取
+                # 非 download 形态的模板要带 passkey；站点配置没有时从本站域名下的 RSS 链接提取
                 passkey = self.__get_passkey(site)
                 if not passkey:
                     return __page_torrent_url()
@@ -3518,14 +3518,34 @@ class IYUUAutoSeed(_PluginBase):
         """
         return re.sub(r"[\s\-_.·]+", "", (text or "").lower())
 
+    def __rss_passkey(self, rssurl: str, domains: set) -> Optional[str]:
+        """
+        从 RSS 链接中取属于站点配置域名的 passkey，第三方域名中的值不采用
+
+        :param rssurl: 站点配置的 RSS 链接
+        :param domains: 站点配置的域名主体集合
+        :return: 属于本站的 passkey，未命中时返回 None
+        """
+        if not domains:
+            return None
+        for scheme in re.finditer(r"https?://", rssurl, flags=re.IGNORECASE):
+            candidate = re.split(r"[\s\"'<>]", rssurl[scheme.start():], maxsplit=1)[0]
+            parsed = urlparse(candidate)
+            passkey = dict(parse_qsl(parsed.query, keep_blank_values=True)).get("passkey")
+            if not passkey or not re.fullmatch(r"[A-Za-z0-9_-]{8,}", passkey):
+                continue
+            if self.__domain_body(parsed.hostname) in domains:
+                return passkey
+        return None
+
     def __get_passkey(self, site: dict) -> Optional[str]:
         """
-        取站点的 passkey：优先读站点配置，缺失时从已配置的 RSS 链接提取
+        取站点的 passkey：优先读站点配置，缺失时从本站域名下的 RSS 链接提取
 
-        MoviePilot 站点配置不保存 passkey，RSS 链接通常带有当前账号的 passkey，
-        直接解析即可拼出带凭证的下载链接，不额外访问站点。
+        MoviePilot 站点配置不保存 passkey，RSS 链接通常带有当前账号的 passkey；
+        只采用与站点配置 domain/url 同域（允许子域）的链接，不额外访问站点。
 
-        :param site: MoviePilot 维护的站点信息，需包含 rss、url
+        :param site: MoviePilot 维护的站点信息，需包含 domain、url、rss
         :return: passkey，取不到时返回 None
         """
         configured = str(site.get("passkey") or "").strip()
@@ -3535,12 +3555,12 @@ class IYUUAutoSeed(_PluginBase):
         cached = self.__dict__.setdefault("_passkeys", {})
         if domain and domain in cached:
             return cached.get(domain)
+        domains = self.__site_domains(site)
         rssurl = str(site.get("rss") or "").strip()
         passkey = None
         for _ in range(3):
-            match = re.search(r"[?&]passkey=([A-Za-z0-9_-]{8,})", rssurl, flags=re.IGNORECASE)
-            if match:
-                passkey = match.group(1)
+            passkey = self.__rss_passkey(rssurl, domains)
+            if passkey:
                 break
             decoded = unquote(rssurl)
             if decoded == rssurl:
