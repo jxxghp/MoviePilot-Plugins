@@ -1367,6 +1367,133 @@ def test_login_only_template_with_cookie_still_reseeds(reseed):
     assert reseed.torrent.download_torrent.call_args.kwargs["cookie"] == "test-cookie"
 
 
+def test_download_template_fills_passkey_from_rss_url(reseed):
+    """站点配置不保存 passkey 时，从 RSS 链接提取 passkey 拼出带凭证的下载链接。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/torrentrss.php?rows=50&passkey=abc12345def"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=abc12345def")
+    assert reseed.torrent.download_torrent.call_args.kwargs["cookie"] is None
+    assert plugin._credential_sites == set()
+    assert plugin._enclosure_error == ""
+    assert plugin.success == 1
+
+
+def test_download_template_extracts_passkey_from_encoded_rss_target(reseed):
+    """RSS 链接的外层 target 参数带编码 passkey 时也能解码后提取。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": ("https://www.example.org/link.php?sign=deadbeef&target="
+                "https%3A%2F%2Fwww.example.org%2Frss%3Fpasskey%3Dencoded999")}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=encoded999")
+
+
+def test_site_config_passkey_takes_priority_over_rss(reseed):
+    """站点配置里已有 passkey 时优先使用配置值。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "passkey": "configured123",
+        "rss": "https://www.example.org/torrentrss.php?passkey=rssvalue999"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=configured123")
+
+
+def test_filled_passkey_is_kept_when_stripping_empty_params(reseed):
+    """清理空 uid 时不能误删后接的 passkey 值。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/torrentrss.php?passkey=abc12345def"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org",
+                     "download.php?id={}&passkey={passkey}&uid={uid}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/download.php?id=42&passkey=abc12345def")
+
+
+def test_passkey_template_without_download_uses_rss_passkey(reseed):
+    """dl/{}/{passkey} 这类非 download 模板提取到 passkey 后直接拼链接，不走详情页。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/torrentrss.php?passkey=dlpass1234"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "dl/{}/{passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["url"] == (
+        "https://www.example.org/dl/42/dlpass1234")
+    reseed.request.return_value.get_res.assert_not_called()
+
+
+def test_rss_passkey_is_masked_in_failure_log(reseed, monkeypatch):
+    """含 passkey 的取种失败日志不能泄露原始 passkey。"""
+    plugin = reseed.plugin
+    recorder = _LogRecorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/torrentrss.php?passkey=abc12345def"}
+    reseed.torrent.download_torrent.return_value = (
+        None, None, None, None, "下载种子出错，状态码：404")
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    logs = "\n".join(recorder.errors + recorder.infos)
+    assert "passkey=<masked>" in logs
+    assert "abc12345def" not in logs
+
+
+def test_path_passkey_is_masked_in_failure_log(reseed, monkeypatch):
+    """路径段携带的 passkey 在取种失败日志里同样要抹掉。"""
+    plugin = reseed.plugin
+    recorder = _LogRecorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/",
+        "rss": "https://www.example.org/torrentrss.php?passkey=dlpass1234"}
+    reseed.torrent.download_torrent.return_value = (
+        None, None, None, None, "下载种子出错，状态码：404")
+
+    assert _download(reseed, "example.org", "dl/{}/{passkey}") is False
+
+    logs = "\n".join(recorder.errors + recorder.infos)
+    assert "/dl/42/<masked>" in logs
+    assert "dlpass1234" not in logs
+
+
 def test_page_fallback_without_cookie_makes_no_request(reseed):
     """签名模板要详情页兜底，站点没配 Cookie 时连详情页都不必打。"""
     plugin = reseed.plugin
