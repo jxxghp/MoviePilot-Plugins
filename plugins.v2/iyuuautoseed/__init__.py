@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from threading import Event, Lock
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -75,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.46"
+    plugin_version = "2.47"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -110,13 +110,15 @@ class IYUUAutoSeed(_PluginBase):
     _hash_names = {}
     # 站点 RSS 的 rsskey 缓存，按域名索引
     _rss_keys = {}
+    # 站点 passkey 缓存，按域名索引；仅使用站点配置或本站域名下 RSS 链接中的值
+    _passkeys = {}
     # 各站点可用的 API 端点，按域名索引；本次任务内失败的记为空，避免逐个种子重复试探
     _api_bases = {}
     # 取种链接获取失败的具体原因，供上层打印可操作的排查指引
     _enclosure_error = ""
     # 结构化凭据标记保留给取链接阶段使用，不再参与失败判定
     _enclosure_credential = None
-    # 缺的是站点 Cookie：只挡依赖登录态的取种档，同站免凭证档继续
+    # 缺的是站点 Cookie：只挡依赖登录态的取种档，自带下载凭证的取种档继续
     _enclosure_need_cookie = False
     # downhash 兑换未果的原因，只进回退日志，不参与判定
     _downhash_note = ""
@@ -1479,6 +1481,7 @@ class IYUUAutoSeed(_PluginBase):
             r"(?i)((?:passkey|torrent_pass|authkey|downhash|sign|credential|rsskey|uid"
             r"|token|apikey|api_key|auth|key)=)[^&\s\"']*",
             r"\1<masked>", url or "")
+        masked = re.sub(r"(?i)(/dl/[^/?#\s]+/)[^/?#\s]+", r"\1<masked>", masked)
         masked = re.sub(r"(?i)^(?:https?:)?//[^/]+", "", masked)
         return masked[:180]
 
@@ -1757,9 +1760,10 @@ class IYUUAutoSeed(_PluginBase):
         self.iyuu_helper.reset_sites()
         # 只上报本机已配置的站点，未维护的站点即便上报也取不到种
         self.iyuu_helper.set_report_sids(self.__report_sids())
-        # 端点失败与 rsskey 缓存只在单次任务内有效，避免一次失败固化为长期失败
+        # 端点失败、rsskey 与 passkey 缓存只在单次任务内有效，避免一次失败固化为长期失败
         self._api_bases = {key: value for key, value in self._api_bases.items() if isinstance(value, str)}
         self._rss_keys = {}
+        self._passkeys = {}
         # 暂态失败同样每轮重开，站点恢复后就能重试；确认失效的种子仍留在永久桶
         self._error_caches = {}
         self._iyuu_aborted = False
@@ -2621,7 +2625,7 @@ class IYUUAutoSeed(_PluginBase):
                 self.__skip("凭据或取种链接", site_info.get('name'))
                 self._credential_sites.add(site_info.get("name") or site_domain)
                 if self._enclosure_need_cookie:
-                    # 只缺 Cookie：同站免凭证取种档还能命中，不必整站停手
+                    # 只缺 Cookie：同站自带下载凭证的取种档还能命中，不必整站停手
                     if self.__repeat_skip_log_ready(f"{site_info.get('name')} 未配置Cookie"):
                         logger.error(f"{site_info.get('name')} 未配置站点Cookie，"
                                      f"依赖登录态的取种档本轮逐条跳过")
@@ -2967,7 +2971,8 @@ class IYUUAutoSeed(_PluginBase):
         """
         按 IYUU 返回的下载地址模板拼装种子下载链接
 
-        取种方式由模板形态决定，不判断站点域名，站点更换域名时无需改代码。
+        取种方式由模板形态决定，不按站点域名分派，站点更换域名时无需改代码；
+        RSS 链接中的 passkey 仅在与站点配置域名同域时采用。
 
         :param local_only: 仅使用本地可解析的直连模板，禁止换票与详情页回退
         :return: 下载链接与下载时是否需要携带站点 Cookie
@@ -3006,6 +3011,16 @@ class IYUUAutoSeed(_PluginBase):
             for key in ("id", "uid", "passkey", "hash", "downHash", "rsskey"):
                 url = url.replace("{%s}" % key, str(values.get(key) or ""))
             return url, __placeholders(url)
+
+        def __strip_empty_params(download_url: str, keys: Tuple[str, ...]) -> str:
+            """
+            只移除值为空的 passkey/uid 参数，保留已填充的 passkey 等真实凭据
+            """
+            pattern = r"[&?](?:" + "|".join(keys) + r")=(?=&|$)"
+            download_url = re.sub(pattern, "", download_url, flags=re.IGNORECASE)
+            if "?" not in download_url and "&" in download_url:
+                download_url = download_url.replace("&", "?", 1)
+            return download_url
 
         def __login_only_blocked(download_url: str = "") -> bool:
             """
@@ -3192,19 +3207,26 @@ class IYUUAutoSeed(_PluginBase):
                 # 模板带站点侧签名参数，本地生成不了，只能从详情页取种
                 return __page_torrent_url()
             if "passkey" in placeholders and "download" not in template:
-                # 非 download 形态的模板要带 passkey，而 v3 站点配置不保存 passkey，只能从详情页取种
-                return __page_torrent_url()
+                # 非 download 形态的模板要带 passkey；站点配置没有时从本站域名下的 RSS 链接提取
+                passkey = self.__get_passkey(site)
+                if not passkey:
+                    return __page_torrent_url()
+                download_url, rest = __fill({"id": seed.get("torrent_id"),
+                                             "passkey": passkey})
+                if rest:
+                    return __page_torrent_url()
+                return urljoin(site.get('url') or "", download_url), True
             download_url, rest = __fill({
                 "id": seed.get("torrent_id"),
                 "uid": site.get("uid"),
-                "passkey": site.get("passkey"),
+                "passkey": self.__get_passkey(site),
             })
             if rest:
                 if local_only:
                     return None, True
                 logger.warn(f"当前站点的下载模板不支持，URL 转换失败：{seed}")
                 return None
-            download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
+            download_url = __strip_empty_params(download_url, ("passkey", "uid"))
             if __login_only_blocked(download_url):
                 return None, True
             return urljoin(site.get('url') or "", download_url), True
@@ -3496,6 +3518,58 @@ class IYUUAutoSeed(_PluginBase):
         :return: 归一化后的文本
         """
         return re.sub(r"[\s\-_.·]+", "", (text or "").lower())
+
+    def __rss_passkey(self, rssurl: str, domains: set) -> Optional[str]:
+        """
+        从 RSS 链接中取属于站点配置域名的 passkey，第三方域名中的值不采用
+
+        :param rssurl: 站点配置的 RSS 链接
+        :param domains: 站点配置的域名主体集合
+        :return: 属于本站的 passkey，未命中时返回 None
+        """
+        if not domains:
+            return None
+        for scheme in re.finditer(r"https?://", rssurl, flags=re.IGNORECASE):
+            candidate = re.split(r"[\s\"'<>]", rssurl[scheme.start():], maxsplit=1)[0]
+            parsed = urlparse(candidate)
+            passkey = dict(parse_qsl(parsed.query, keep_blank_values=True)).get("passkey")
+            if not passkey or not re.fullmatch(r"[A-Za-z0-9_-]{8,}", passkey):
+                continue
+            if self.__domain_body(parsed.hostname) in domains:
+                return passkey
+        return None
+
+    def __get_passkey(self, site: dict) -> Optional[str]:
+        """
+        取站点的 passkey：优先读站点配置，缺失时从本站域名下的 RSS 链接提取
+
+        MoviePilot 站点配置不保存 passkey，RSS 链接通常带有当前账号的 passkey；
+        只采用与站点配置 domain/url 同域（允许子域）的链接，不额外访问站点。
+
+        :param site: MoviePilot 维护的站点信息，需包含 domain、url、rss
+        :return: passkey，取不到时返回 None
+        """
+        configured = str(site.get("passkey") or "").strip()
+        if configured:
+            return configured
+        domain = site.get("domain") or site.get("url") or ""
+        cached = self.__dict__.setdefault("_passkeys", {})
+        if domain and domain in cached:
+            return cached.get(domain)
+        domains = self.__site_domains(site)
+        rssurl = str(site.get("rss") or "").strip()
+        passkey = None
+        for _ in range(3):
+            passkey = self.__rss_passkey(rssurl, domains)
+            if passkey:
+                break
+            decoded = unquote(rssurl)
+            if decoded == rssurl:
+                break
+            rssurl = decoded
+        if passkey and domain:
+            cached[domain] = passkey
+        return passkey
 
     def __get_rss_key(self, site: dict, local_only: bool = False) -> Optional[str]:
         """
