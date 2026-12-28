@@ -1454,3 +1454,25 @@ def test_content_error_page_without_login_form_still_defers(reseed, monkeypatch)
     assert plugin._credential_sites == set()
     assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
     assert plugin.dead == 0
+
+
+def test_logged_in_error_page_with_password_box_is_not_login_page(reseed, monkeypatch):
+    """带已登录标记的页面即使内嵌密码框也不算登录页，不因此停站。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "cookie": "test-cookie"}
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "种子数据有误，请确认链接是否正确")
+    page = (b'<html><body><a href="logout.php">\xe9\x80\x80\xe5\x87\xba</a>'
+            b'<form><input type="password" name="password"></form>'
+            b'<h1>404 \xe7\xa7\x8d\xe5\xad\x90\xe4\xb8\x8d\xe5\xad\x98\xe5\x9c\xa8</h1></body></html>')
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__refetch_torrent", Mock(return_value=page))
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    assert plugin._site_down == set()
+    assert plugin._credential_sites == set()
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0

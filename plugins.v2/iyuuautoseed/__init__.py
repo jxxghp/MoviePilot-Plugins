@@ -227,8 +227,19 @@ class IYUUAutoSeed(_PluginBase):
                           "站点限流", "触发站点流控")
     # 站点把种子换成错误页或登录页，可能是这个种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
-    # 登录页判据与宿主站点管理连接测试同源：页面出现密码输入框即为未登录
+    # 登录页判据与宿主站点管理连接测试同源：有密码输入框且没有已登录标记
     _login_form_xpath = "//input[@type='password']"
+    _logged_in_xpaths = (
+        '//a[contains(@href, "logout")'
+        ' or contains(@data-url, "logout")'
+        ' or contains(@href, "mybonus")'
+        ' or contains(@onclick, "logout")'
+        ' or contains(@href, "usercp")'
+        ' or contains(@lay-on, "logout")]',
+        '//form[contains(@action, "logout")]',
+        '//div[@class="user-info-side"]',
+        '//a[@id="myitem"]',
+    )
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
     _credential_error_markers = ("未获取到站点的下载地址模板", "站点存取令牌未配置",
                                  "站点的apikey未配置", "下载链接接口无响应")
@@ -1549,12 +1560,14 @@ class IYUUAutoSeed(_PluginBase):
 
     @classmethod
     def __looks_like_login_page(cls, raw: bytes) -> bool:
-        """复核内容里有密码输入框才算打回登录页，判据与宿主站点连接测试一致。"""
+        """复核内容有密码输入框且没有已登录标记才算打回登录页，判据与宿主站点连接测试同源。"""
         if not raw:
             return False
         try:
             html = etree.HTML(cls.__maybe_decompress(raw).decode("utf-8", "ignore"))
-            return bool(html is not None and html.xpath(cls._login_form_xpath))
+            if html is None or not html.xpath(cls._login_form_xpath):
+                return False
+            return not any(html.xpath(xpath) for xpath in cls._logged_in_xpaths)
         except Exception:
             return False
 
