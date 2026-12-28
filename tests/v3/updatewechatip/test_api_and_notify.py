@@ -8,7 +8,7 @@ import threading
 from fastapi import HTTPException
 
 from app.plugins.updatewechatip import UpdateLogDto, UpdateWeChatIp
-from app.schemas.types import NotificationChannel
+from app.schemas.types import MessageType, NotificationChannel
 
 
 def _build_plugin() -> UpdateWeChatIp:
@@ -209,6 +209,22 @@ def test_ip_update_failure_message_reports_total() -> None:
     plugin._notify_ip_update(results)
 
     assert "共 5 个应用失败" in posted[0]["text"]
+
+
+def test_notify_messages_declare_plugin_type() -> None:
+    """
+    IP 更新与登录失效提醒都需携带插件通知类型，否则渠道通知规则无法匹配会被静默丢弃。
+    """
+    plugin = _build_plugin()
+    plugin._ip = "1.2.3.4"
+    posted = []
+    plugin.post_message = lambda **kwargs: posted.append(kwargs)
+
+    plugin._notify_ip_update([SimpleNamespace(status=True, app_id="1000002", result=None)])
+    plugin._notify_login_invalid(first=True)
+
+    assert len(posted) == 2
+    assert all(item.get("mtype") == MessageType.Plugin for item in posted)
 
 
 def test_captcha_text_input_without_sms_state() -> None:

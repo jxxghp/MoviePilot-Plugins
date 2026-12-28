@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from requests import RequestException, Response as RequestsResponse
 
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
-from app.schemas.types import EventType, ModuleType, NotificationChannel
+from app.schemas.types import EventType, MessageType, ModuleType, NotificationChannel
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils
 from app.sdk.events import eventmanager, Event
@@ -38,7 +38,7 @@ class UpdateWeChatIp(_PluginBase):
     # 插件图标
     plugin_icon = "Wecom_A.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "2.0.3"
+    plugin_version = "2.0.4"
     # 作者信息
     plugin_author = "书小白,iamchq"
     author_url = "https://github.com/thshu/MoviePilot-Plugins"
@@ -1277,13 +1277,13 @@ class UpdateWeChatIp(_PluginBase):
             # 不指定渠道：宿主按各渠道实例投递，NoticeMessage 事件的 channel 为空，
             # 聚合消息通知等第三方渠道插件也能收到
             try:
-                self.post_message(title=title, text=text)
+                self.post_message(mtype=MessageType.Plugin, title=title, text=text)
             except Exception as e:
                 logger.debug(f"首次登录失效提醒失败: {e}")
             return
         for channel in self._enabled_notify_channels():
             try:
-                self.post_message(channel=channel, title=title, text=text)
+                self.post_message(mtype=MessageType.Plugin, channel=channel, title=title, text=text)
             except Exception as e:
                 logger.debug(f"{channel.name} 渠道提醒失败: {e}")
 
@@ -1798,7 +1798,7 @@ class UpdateWeChatIp(_PluginBase):
         else:
             text = (f"IP更新部分失败，最新IP为：{self._ip}；成功 {len(results) - len(failed)} 个，"
                     f"失败 {len(failed)} 个（{'、'.join(row.app_id for row in failed[:3])}）")
-        self.post_message(title='企业微信IP更新', text=text)
+        self.post_message(mtype=MessageType.Plugin, title='企业微信IP更新', text=text)
 
     def _run_check_safe(self):
         """Timer 线程里安全执行 check()，避免异常导致线程静默退出。"""
