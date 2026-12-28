@@ -855,6 +855,7 @@ class UpdateWeChatIp(_PluginBase):
         ]
 
         def _empty_row(display_class: str) -> dict:
+            """按桌面或移动端的可见范围渲染更新记录空态。"""
             return {"component": "div",
                     "props": {"class": f"{display_class} text-center text-medium-emphasis py-8"},
                     "text": "暂无 IP 更新记录"}
@@ -1270,7 +1271,7 @@ class UpdateWeChatIp(_PluginBase):
         return notify, first
 
     def _notify_login_invalid(self, first: bool):
-        """登录失效提醒交由宿主路由：站内只在首次提醒，其它渠道按间隔重复。"""
+        """按插件通知路由登录失效提醒，站内仅在首次投递。"""
         title = "企业微信登录状态失效"
         text = '企业微信登录状态失效，请发送 /update_wechat_ip 获取二维码重新登录'
         if first:
@@ -1782,7 +1783,7 @@ class UpdateWeChatIp(_PluginBase):
         return missing
 
     def _notify_ip_update(self, results: List['UpdateLogDto']) -> None:
-        """按各应用的真实结果通知，全部失败时不再报告成功。"""
+        """汇总各应用的实际更新结果并发送插件通知。"""
         if not results:
             return
         failed = [row for row in results if not row.status]
