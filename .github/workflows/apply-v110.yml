@@ -1,0 +1,48 @@
+name: Apply AutoMissSubscribe v110
+
+on:
+  push:
+    paths:
+      - .github/automiss-v110.trigger
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: pr-automisssubscribe
+      - name: Download plugin files
+        run: |
+          set -e
+          curl -fL --retry 3 -o plugins.v3/automisssubscribe/__init__.py https://aka.doubaocdn.com/s/OJcgmCuhKY
+          curl -fL --retry 3 -o plugins.v3/automisssubscribe/page.py https://aka.doubaocdn.com/s/W7Rimmax85
+          curl -fL --retry 3 -o plugins.v3/automisssubscribe/README.md https://aka.doubaocdn.com/s/xAUNtQfVEa
+          mkdir -p tests/v3/automisssubscribe
+          curl -fL --retry 3 -o tests/v3/automisssubscribe/test_automisssubscribe.py https://aka.doubaocdn.com/s/CnIaFOGICR
+      - name: Update package entry
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('package.v3.json')
+          d = json.loads(p.read_text(encoding='utf-8'))
+          entry = d['AutoMissSubscribe']
+          entry['version'] = '1.1.0'
+          entry['history'] = {
+              'v1.1.0': '新增订阅范围（仅缺集季/全部已播季）；修复清空日志；TMDB 按季缓存并发与 Emby 整库索引提速；精简缓存、订阅索引与结果明细降低内存占用。',
+              'v1.0.0': '首次发布：扫描 Emby 剧集缺集、自动创建订阅，详情页展示缺集明细、订阅状态与运行日志。',
+          }
+          p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          PY
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugins.v3/automisssubscribe tests/v3/automisssubscribe package.v3.json
+          git diff --cached --quiet || git commit -m "feat(automisssubscribe): 升级至 v1.1.0（订阅范围/清日志/提速/省内存）"
+          git push origin HEAD:pr-automisssubscribe
