@@ -232,7 +232,7 @@ def test_enclosure_429_stops_fallback_without_penalizing_seed(reseed, template, 
     plugin._rss_keys = {}
     reseed.sites.get_indexer.return_value = {
         "id": 6, "name": "示例站", "domain": "example.org", "url": "https://www.example.org/",
-        "apikey": "test-key",
+        "apikey": "test-key", "cookie": "test-cookie",
     }
     # requests 的 429 响应布尔值为假，仍需区分限流与无响应。
     response = Response()
@@ -907,7 +907,8 @@ def outgoing(reseed, monkeypatch, tmp_path):
     from app.application.torrent import download
     from app.plugins.iyuuautoseed import site_limit
 
-    site = {"id": 6, "name": "A", "domain": "a.example", "url": "https://a.example/"}
+    site = {"id": 6, "name": "A", "domain": "a.example", "url": "https://a.example/",
+            "cookie": "test-cookie"}
     reseed.sites.get_indexer.return_value = site
     reseed.plugin._site_healthy["a.example"] = True
     monkeypatch.setattr(reseed.plugin, "get_data_path", lambda: tmp_path)
@@ -1221,3 +1222,235 @@ def test_cache_only_reuses_local_rss_key(reseed, outgoing):
     assert _download(reseed, "a.example", "download/{id}/{rsskey}")
     assert outgoing.calls == [0]
     reseed.request.assert_not_called()
+
+
+def _search_response(*items):
+    """构造站点 API 的下载凭证兑换响应。"""
+    response = Mock(status_code=200)
+    response.json.return_value = {"data": list(items)}
+    return response
+
+
+class _LogRecorder:
+    """收集插件日志，用于断言回退原因有没有写给用户。"""
+
+    def __init__(self):
+        self.infos = []
+        self.errors = []
+
+    def info(self, message, *args, **kwargs):
+        self.infos.append(str(message))
+
+    def error(self, message, *args, **kwargs):
+        self.errors.append(str(message))
+
+    def warning(self, message, *args, **kwargs):
+        pass
+
+    def warn(self, message, *args, **kwargs):
+        pass
+
+    def debug(self, message, *args, **kwargs):
+        pass
+
+
+def test_downhash_falls_back_to_site_torrent_id(reseed):
+    """站点重封装后 info_hash 与 IYUU 记录不一致，按 IYUU 给的站点种子ID仍能换到下载凭证。"""
+    plugin = reseed.plugin
+    plugin._hash_names = {SEED_HASH: "Example title"}
+    site = {"id": 6, "name": "示例站", "domain": "example.org",
+            "url": "https://www.example.org/", "apikey": "test-key"}
+    reseed.request.return_value.post_res.return_value = _search_response(
+        {"id": 77, "info_hash": "a" * 40, "downhash": "OTHERHASH"},
+        {"id": 42, "info_hash": "b" * 40, "downhash": "SITEHASH"},
+    )
+
+    url = plugin._IYUUAutoSeed__get_downhash_torrent_url(
+        seed={"torrent_id": 42, "info_hash": SEED_HASH},
+        site=site, base_url="download.php?id={}&uid={uid}&hash={hash}")
+
+    assert url == "https://www.example.org/download.php?id=42&downhash=SITEHASH"
+    assert plugin._downhash_note == ""
+
+
+def test_downhash_still_prefers_info_hash_match(reseed):
+    """同一页里 info_hash 一致的候选优先，站点种子ID命中的只作兜底。"""
+    plugin = reseed.plugin
+    plugin._hash_names = {SEED_HASH: "Example title"}
+    site = {"id": 6, "name": "示例站", "domain": "example.org",
+            "url": "https://www.example.org/", "apikey": "test-key"}
+    reseed.request.return_value.post_res.return_value = _search_response(
+        {"id": 42, "info_hash": "b" * 40, "downhash": "BYID"},
+        {"id": 99, "info_hash": SEED_HASH, "downhash": "BYHASH"},
+    )
+
+    url = plugin._IYUUAutoSeed__get_downhash_torrent_url(
+        seed={"torrent_id": 42, "info_hash": SEED_HASH},
+        site=site, base_url="download.php?id={}&hash={hash}")
+
+    assert url.endswith("download.php?id=99&downhash=BYHASH")
+
+
+def test_downhash_miss_reason_is_recorded(reseed):
+    """换不到凭证要留下原因，否则回退日志只剩“未取得下载凭证”一句猜不动。"""
+    plugin = reseed.plugin
+    site = {"id": 6, "name": "示例站", "domain": "example.org",
+            "url": "https://www.example.org/", "apikey": "test-key"}
+    plugin._hash_names = {}
+
+    assert plugin._IYUUAutoSeed__get_downhash_torrent_url(
+        seed={"torrent_id": 42, "info_hash": SEED_HASH}, site=site,
+        base_url="download.php?id={}&hash={hash}") is None
+
+    assert plugin._downhash_note == "无可用种子名称"
+    reseed.request.return_value.post_res.assert_not_called()
+
+    plugin._hash_names = {SEED_HASH: "Example title"}
+    reseed.request.return_value.post_res.return_value = _search_response(
+        {"id": 77, "info_hash": "c" * 40, "downhash": "OTHERHASH"})
+
+    assert plugin._IYUUAutoSeed__get_downhash_torrent_url(
+        seed={"torrent_id": 42, "info_hash": SEED_HASH}, site=site,
+        base_url="download.php?id={}&hash={hash}") is None
+
+    assert plugin._downhash_note == "站点上未搜到该种子"
+
+
+def test_repacked_seed_resedes_by_site_torrent_id_without_cookie(reseed):
+    """站点重封装且用户只配 apikey：按站点种子ID换凭证取种，不再退回登录页判种子失效。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    plugin._hash_names = {SEED_HASH: "Example title"}
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "高清杜比", "domain": "example.org",
+        "url": "https://www.example.org/", "apikey": "test-key"}
+    reseed.request.return_value.post_res.return_value = _search_response(
+        {"id": 42, "info_hash": "f" * 40, "downhash": "SITEHASH"})
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&uid={uid}&hash={hash}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["cookie"] is None
+    assert plugin._credential_sites == set()
+    assert plugin.success == 1
+
+
+def test_login_only_template_without_cookie_skips_as_credential(reseed):
+    """模板靠登录态取种而站点没配 Cookie：按凭据缺失跳过，不拿登录页凑成种子失效。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org", "url": "https://www.example.org/"}
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    reseed.torrent.download_torrent.assert_not_called()
+    assert plugin._enclosure_error == "站点Cookie未配置"
+    assert plugin._credential_sites == {"示例站"}
+    assert plugin._skip_reasons["凭据或取种链接"] == 1
+    assert plugin.fail == 0
+    assert not plugin._permanent_error_caches and not plugin._error_caches
+    assert not plugin._site_down, "只缺 Cookie 时同站免凭证取种档仍要能试"
+
+
+def test_login_only_template_with_cookie_still_reseeds(reseed):
+    """补上站点 Cookie 后，同一模板照常取种。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "cookie": "test-cookie"}
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is True
+
+    assert reseed.torrent.download_torrent.call_args.kwargs["cookie"] == "test-cookie"
+
+
+def test_page_fallback_without_cookie_makes_no_request(reseed):
+    """签名模板要详情页兜底，站点没配 Cookie 时连详情页都不必打。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org", "url": "https://www.example.org/"}
+
+    assert _download(reseed, "example.org", "download.php?id={}&sign={sign}") is False
+
+    reseed.request.return_value.get_res.assert_not_called()
+    reseed.torrent.download_torrent.assert_not_called()
+    assert plugin._enclosure_error == "站点Cookie未配置"
+    assert plugin._credential_sites == {"示例站"}
+
+
+def test_uid_fallback_reports_credential_reason(reseed, monkeypatch):
+    """hash 档换不到凭证时回退日志要写清原因；站点没 Cookie 则按凭据缺失跳过。"""
+    plugin = reseed.plugin
+    recorder = _LogRecorder()
+    monkeypatch.setattr(iyuuautoseed, "logger", recorder)
+    plugin._site_healthy["example.org"] = True
+    plugin._hash_names = {}
+    site = {"id": 6, "name": "示例站", "domain": "example.org",
+            "url": "https://www.example.org/", "apikey": "test-key", "uid": "12345"}
+    reseed.sites.get_indexer.return_value = site
+    template = "download.php?id={}&uid={uid}&hash={hash}"
+
+    assert _download(reseed, "example.org", template) is False
+
+    assert plugin._enclosure_error == "站点Cookie未配置"
+    reseed.torrent.download_torrent.assert_not_called()
+    assert not plugin._permanent_error_caches
+
+    site["cookie"] = "test-cookie"
+    reseed.torrent.download_torrent.return_value = (None, TORRENT_CONTENT, None, None, None)
+
+    assert _download(reseed, "example.org", template) is True
+
+    assert any("未取得下载凭证（无可用种子名称）" in line for line in recorder.infos)
+
+
+_LOGIN_PAGE = (
+    b'<html><body><form action="login.php">'
+    b'<input type="text" name="username">'
+    b'<input type="password" name="password"></form></body></html>'
+)
+
+
+def test_expired_cookie_login_page_stops_site_as_credential(reseed, monkeypatch):
+    """Cookie 已配但过期：复核到登录页按整站凭据停手，不把活种判失效。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "cookie": "expired-cookie"}
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "种子数据有误，请确认链接是否正确")
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__refetch_torrent",
+                        Mock(return_value=_LOGIN_PAGE))
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    assert plugin._site_down_reason["example.org"] == "credential"
+    assert plugin._credential_sites == {"示例站"}
+    assert plugin.fail == 1
+    assert plugin.dead == 0
+    assert SEED_HASH not in plugin._permanent_error_caches
+
+
+def test_content_error_page_without_login_form_still_defers(reseed, monkeypatch):
+    """复核到的普通错误页没有登录框，不按凭据处理，仍走按次数复验。"""
+    plugin = reseed.plugin
+    plugin._site_healthy["example.org"] = True
+    reseed.sites.get_indexer.return_value = {
+        "id": 6, "name": "示例站", "domain": "example.org",
+        "url": "https://www.example.org/", "cookie": "test-cookie"}
+    reseed.torrent.download_torrent.return_value = (
+        None, None, "", [], "种子数据有误，请确认链接是否正确")
+    monkeypatch.setattr(plugin, "_IYUUAutoSeed__refetch_torrent",
+                        Mock(return_value=b"<html><body><h1>404 \xe7\xa7\x8d\xe5\xad\x90\xe4\xb8\x8d\xe5\xad\x98\xe5\x9c\xa8</h1></body></html>"))
+
+    assert _download(reseed, "example.org", "download.php?id={}&passkey={passkey}") is False
+
+    assert plugin._site_down == set()
+    assert plugin._credential_sites == set()
+    assert plugin._permanent_error_caches[SEED_HASH]["tries"] == 1
+    assert plugin.dead == 0
