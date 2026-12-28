@@ -8,7 +8,7 @@ import threading
 from fastapi import HTTPException
 
 from app.plugins.updatewechatip import UpdateLogDto, UpdateWeChatIp
-from app.schemas.types import NotificationChannel
+from app.schemas.types import MessageType, NotificationChannel
 
 
 def _build_plugin() -> UpdateWeChatIp:
@@ -120,6 +120,7 @@ def test_login_defers_wait_to_background_thread() -> None:
     handled = threading.Event()
 
     def worker(*_args) -> None:
+        """记录后台线程已接手登录校验。"""
         handled.set()
 
     plugin._login_worker = worker
@@ -209,6 +210,25 @@ def test_ip_update_failure_message_reports_total() -> None:
     plugin._notify_ip_update(results)
 
     assert "共 5 个应用失败" in posted[0]["text"]
+
+
+def test_notify_messages_declare_plugin_type() -> None:
+    """IP 更新、首次登录失效和按渠道重试都应携带插件通知类型。"""
+    plugin = _build_plugin()
+    plugin._ip = "1.2.3.4"
+    plugin._enabled_notify_channels = lambda: [NotificationChannel.Wechat]
+    posted = []
+    plugin.post_message = lambda **kwargs: posted.append(kwargs)
+
+    plugin._notify_ip_update([SimpleNamespace(status=True, app_id="1000002", result=None)])
+    plugin._notify_login_invalid(first=True)
+    plugin._notify_login_invalid(first=False)
+
+    assert [(item["title"], item.get("channel"), item.get("mtype")) for item in posted] == [
+        ("企业微信IP更新", None, MessageType.Plugin),
+        ("企业微信登录状态失效", None, MessageType.Plugin),
+        ("企业微信登录状态失效", NotificationChannel.Wechat, MessageType.Plugin),
+    ]
 
 
 def test_captcha_text_input_without_sms_state() -> None:
