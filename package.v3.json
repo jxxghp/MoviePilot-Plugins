@@ -1551,5 +1551,20 @@
     },
     "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/subtitleagentbridge/README.md",
     "release": true
+  },
+  "MalSync": {
+    "name": "MAL列表同步订阅",
+    "description": "把 MyAnimeList 里想看、在看的动漫自动加到订阅，并提供按 MAL 关注人数排序的中文新番订阅页。",
+    "labels": "订阅,动漫,新番,MyAnimeList,Bangumi",
+    "version": "1.0.0",
+    "icon": "malsync.png",
+    "author": "st666xiao",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.2.10,<4",
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/malsync/README.md",
+    "history": {
+      "v1.0.0": "首个版本：自动同步 MAL 公开列表到订阅，新番订阅页一键订阅整季。"
+    }
   }
 }
