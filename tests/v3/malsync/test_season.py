@@ -30,6 +30,15 @@ def test_page_is_parsed_and_sorted_by_members():
     assert (normal["date"], normal["episodes"], normal["section"], normal["score"]) == ("2027-01-10", 12, "TV 新番", 7.5)
 
 
+@pytest.mark.parametrize(("text", "members"), [("123,456", 123456), ("", 0), ("N/A", 0)])
+def test_unexpected_member_format_does_not_break_the_page(text, members):
+    """一部番的人数格式不对，不能让整页读不出来。"""
+    cards = _CARD.format(mal_id=1, title="a", members=text, genre="Action")
+    cards += _CARD.format(mal_id=2, title="b", members=9, genre="Action")
+    rows = {row["mal_id"]: row["members"] for row in season.parse_season(f"<html><body>{cards}</body></html>")}
+    assert rows == {1: members, 2: 9}
+
+
 @pytest.mark.parametrize(
     ("text", "expected"), [("坂本日常", True), ("姫騎士様のヒモ", False), ("SEKIRO", False), (None, False)]
 )

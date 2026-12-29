@@ -335,11 +335,16 @@ class MalSync(_PluginBase):
         return "subscribed", target, decision.reason
 
     @staticmethod
-    def _same(sub: Any, decision: core.Decision) -> bool:
-        """判断现有订阅（不分用户）是否就是同一季。"""
-        if str(sub.media_source) != str(MediaSource.TMDB) or str(sub.media_id) != str(decision.tmdb_id):
-            return False
-        return decision.kind == "movie" or sub.season == decision.season
+    def _key(sub: Any) -> tuple:
+        """订阅对应的 (类型, TMDB 编号, 季)。TMDB 的电影和剧集分开编号，编号相同也可能是两部作品。"""
+        movie = str(sub.type) == str(MediaType.MOVIE.value)
+        return "movie" if movie else "tv", str(sub.media_id), None if movie else sub.season
+
+    @classmethod
+    def _same(cls, sub: Any, decision: core.Decision) -> bool:
+        """判断现有订阅（不分用户）是否就是同一部电影或同一季。"""
+        season = None if decision.kind == "movie" else decision.season
+        return str(sub.media_source) == str(MediaSource.TMDB) and cls._key(sub) == (decision.kind, str(decision.tmdb_id), season)
 
     # ---- 整季订阅 ----
 
@@ -536,15 +541,10 @@ class MalSync(_PluginBase):
 
     # ---- 页面接口 ----
 
-    @staticmethod
-    def _live() -> dict[tuple, Any]:
+    @classmethod
+    def _live(cls) -> dict[tuple, Any]:
         """MP 当前的订阅，按 TMDB 条目和季索引。"""
-        result = {}
-        for sub in SubscribeChain().subscription_repository.list():
-            if str(sub.media_source) == str(MediaSource.TMDB):
-                movie = str(sub.type) == str(MediaType.MOVIE.value)
-                result[("movie" if movie else "tv", str(sub.media_id), None if movie else sub.season)] = sub
-        return result
+        return {cls._key(sub): sub for sub in SubscribeChain().subscription_repository.list() if str(sub.media_source) == str(MediaSource.TMDB)}
 
     @staticmethod
     def _status(row: dict, record: dict, live: dict) -> ItemState:

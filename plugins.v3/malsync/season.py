@@ -105,6 +105,12 @@ def _cls(name: str) -> str:
     return f"contains(concat(' ',normalize-space(@class),' '),' {name} ')"
 
 
+def _count(text: str) -> int:
+    """读数字，允许千分位逗号；不是数字时算 0，不影响其他条目。"""
+    digits = text.replace(",", "")
+    return int(digits) if re.fullmatch(r"[0-9]+", digits) else 0
+
+
 def parse_season(source: str) -> list[dict]:
     """解析页面里的全部条目，保留 MAL 自己的关注人数。"""
     root = lxml_html.fromstring(source)
@@ -130,8 +136,8 @@ def parse_season(source: str) -> list[dict]:
             synopsis = _text(_one(card, ".//p[contains(@class,'preline')]"))
             result.setdefault(mal_id, {
                 "mal_id": mal_id, "title": _text(link), "english": _text(_one(card, f".//h3[{_cls('h3_anime_subtitle')}]")),
-                "section": SECTIONS.get(section, section), "members": int(_text(_one(card, f".//span[{_cls('js-members')}]")) or 0),
-                "score": float(score) if re.fullmatch(r"[\d.]+", score) else 0.0,
+                "section": SECTIONS.get(section, section), "members": _count(_text(_one(card, f".//span[{_cls('js-members')}]"))),
+                "score": float(score) if re.fullmatch(r"[0-9]+(\.[0-9]+)?", score) else 0.0,
                 "date": f"{start[:4]}-{start[4:6]}-{start[6:8]}" if re.fullmatch(r"\d{8}", start) else "",
                 "episodes": int(episodes.group(1)) if episodes else 0,
                 "image": (image.get("src") or image.get("data-src") or "") if image is not None else "",

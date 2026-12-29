@@ -24,10 +24,17 @@ class _Host:
         self.listed = [1, 2]
         self.airing = 3
 
-    def subscribe(self, media_id: str, season: int = 1, total: int = 12, start: Optional[int] = None) -> SimpleNamespace:
+    def subscribe(
+        self,
+        media_id: str,
+        season: Optional[int] = 1,
+        total: int = 12,
+        start: Optional[int] = None,
+        mtype: MediaType = MediaType.TV,
+    ) -> SimpleNamespace:
         """放入一条现有订阅。"""
         row = SimpleNamespace(
-            id=len(self.subscriptions) + 1, type=MediaType.TV.value, media_source=MediaSource.TMDB.value,
+            id=len(self.subscriptions) + 1, type=mtype.value, media_source=MediaSource.TMDB.value,
             media_id=media_id, season=season, start_episode=start, total_episode=total, lack_episode=total,
             manual_total_episode=None,
         )  # fmt: skip
@@ -39,7 +46,10 @@ class _Host:
 
         def add(**kwargs: Any) -> tuple:
             self.added.append(kwargs)
-            return self.subscribe(kwargs["media_id"], kwargs["season"], start=kwargs.get("start_episode")).id, ""
+            row = self.subscribe(
+                kwargs["media_id"], kwargs["season"], start=kwargs.get("start_episode"), mtype=kwargs["mtype"]
+            )
+            return row.id, ""
 
         return SimpleNamespace(add=add, subscription_repository=SimpleNamespace(list=lambda: self.subscriptions))
 
@@ -216,6 +226,25 @@ def test_other_season_is_still_subscribed(plugin, host):
     host.subscribe("101", season=2)
     plugin.sync()
     assert {row["media_id"] for row in host.added} == {"101", "102"}
+
+
+def test_movie_and_show_with_same_id_are_different(plugin, host):
+    """TMDB 的电影和剧集分开编号，编号相同也不是同一部。"""
+    host.listed = [1]
+    plugin.config["overrides"] = "1=movie:500"
+    host.subscribe("500", season=1)
+    plugin.sync()
+    assert [(row["media_id"], row["mtype"]) for row in host.added] == [("500", MediaType.MOVIE)]
+
+
+def test_existing_movie_is_skipped(plugin, host):
+    """已经订阅的电影不重复添加。"""
+    host.listed = [1]
+    plugin.config["overrides"] = "1=movie:500"
+    host.subscribe("500", season=None, mtype=MediaType.MOVIE)
+    plugin.sync()
+    assert host.added == []
+    assert _states(plugin) == {"1": "exists"}
 
 
 def test_empty_list_glitch_keeps_records(plugin, host):

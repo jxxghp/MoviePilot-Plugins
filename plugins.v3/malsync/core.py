@@ -7,7 +7,7 @@ from datetime import date
 from typing import Any, Callable, Iterable, Optional
 
 PAGE_SIZE = 300
-MAX_PAGES = 20
+MAX_PAGES = 100  # 每个状态最多读 3 万部
 SEASON_TOLERANCE = 10  # 季首播日允许的误差（天），容纳先行放送和深夜档跨日
 EPISODE_TOLERANCE = 3  # 分割放送按单集对日期，周更间隔 7 天，不能放得更宽
 MAPPED_TOLERANCE = 60  # 对照表已给出季数时，日期只用来排除明显错误
@@ -117,6 +117,8 @@ def fetch_list(get: Callable[[str], tuple[int, Any]], username: str, statuses: I
                 )
             if len(rows) < PAGE_SIZE:
                 break
+        else:
+            raise MalError(f"MAL 列表太长，一个状态超过 {MAX_PAGES * PAGE_SIZE} 部，没有读完")
     return list(entries.values())
 
 

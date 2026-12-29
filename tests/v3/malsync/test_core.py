@@ -67,6 +67,12 @@ def test_list_failure_is_never_treated_as_partial_list():
         core.fetch_list(get, "u", [6])
 
 
+def test_list_longer_than_the_limit_is_not_truncated_silently():
+    """超过能读的上限时报错，不能把前面一部分当成完整列表。"""
+    with pytest.raises(core.MalError, match="太长"):
+        core.fetch_list(lambda _: (200, [_row(i) for i in range(core.PAGE_SIZE)]), "u", [6])
+
+
 def test_private_list_explains_the_cause():
     """列表没公开时，提示里要说明原因。"""
     with pytest.raises(core.MalError, match="公开"):
