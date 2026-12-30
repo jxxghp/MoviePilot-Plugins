@@ -47,7 +47,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.22"
+    plugin_version = "3.0.23"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -838,22 +838,20 @@ class AutoSignIn(_PluginBase):
                 login_site_data[site_name] = []
             login_site_data[site_name].append(record)
 
-        # 补齐已配置但暂无历史记录的站点，详情页能直接看出未记录项。
-        for site_id in self._resolve_site_ids(self._sign_sites):
-            site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
-            if not site_name:
-                continue
-            signin_site_data.setdefault(site_name, [])
-        for site_id in self._resolve_site_ids(self._login_sites):
-            site_name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
-            if not site_name:
-                continue
-            login_site_data.setdefault(site_name, [])
-
         display_dates = date_list[:7]
         today_label = self._date_label(day=date_list[0])
-        signin_stats = self._calculate_day_stats(site_data=signin_site_data, date_label=today_label)
-        login_stats = self._calculate_day_stats(site_data=login_site_data, date_label=today_label)
+
+        def today_stats(selected: list, history: dict) -> dict:
+            """矩阵保留历史并补齐未记录站点，今日摘要只统计当前选中的站点。"""
+            current = {}
+            for site_id in self._resolve_site_ids(selected):
+                name = self._get_site_display_name(site_id=site_id, sites_info=sites_info)
+                if name:
+                    current[name] = history.setdefault(name, [])
+            return self._calculate_day_stats(site_data=current, date_label=today_label)
+
+        signin_stats = today_stats(self._sign_sites, signin_site_data)
+        login_stats = today_stats(self._login_sites, login_site_data)
 
         # 添加紧凑状态矩阵样式
         return [

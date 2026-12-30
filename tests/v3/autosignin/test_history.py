@@ -137,6 +137,32 @@ def test_fallback_diagnostics_preserve_retry_and_skip_semantics(history_plugin, 
     plugin.post_message.assert_called_once()
 
 
+@pytest.mark.parametrize("sign_sites,login_sites,sign_counts,login_counts", [
+    ([2], [1], (0, 1), (1, 1)),  # 站点 1 的签到记录仍能证明登录成功
+    ([1, 2], [2], (1, 2), (1, 1)),
+    ([], [], (0, 0), (0, 0)),
+])
+def test_today_summary_uses_current_actions_only(
+        history_plugin, monkeypatch, sign_sites, login_sites, sign_counts, login_counts):
+    """今日按当前动作统计，取消选择的记录仍保留在历史矩阵。"""
+    plugin, storage, clock = history_plugin
+    today = datetime(2026, 10, 2)
+    clock.now.return_value = today
+    storage.update(day_records(today))
+    plugin._sign_sites = sign_sites
+    plugin._login_sites = login_sites
+    summary = Mock(wraps=plugin._build_summary)
+    monkeypatch.setattr(plugin, "_build_summary", summary)
+
+    nodes = list(page_nodes(plugin.get_page()))
+    for key, expected in (("signin_stats", sign_counts), ("login_stats", login_counts)):
+        stats = summary.call_args.kwargs[key]
+        assert (stats["success"], stats["total"]) == expected
+        assert stats["none"] == expected[1] - expected[0]
+    titles = {node.get("props", {}).get("title") for node in nodes}
+    assert {"10月2日 签到成功", "10月2日 模拟登录成功"} <= titles
+
+
 def test_legacy_reused_login_is_displayed_without_signin_claim(history_plugin):
     """仅修正旧登录记录的展示，不改写原始历史。"""
     plugin, storage, clock = history_plugin
@@ -333,7 +359,8 @@ def test_confirmed_login_is_preserved_without_becoming_signin_success(history_pl
     stats = summary.call_args.kwargs
     assert stats["signin_stats"]["success"] == 0 and stats["signin_stats"]["error"] == 0
     assert stats["signin_stats"]["warning"] == 1
-    assert stats["login_stats"]["success"] == 1
+    # 登录证据仍在历史中，但没有配置登录站点，今日登录摘要应为空。
+    assert stats["login_stats"]["total"] == stats["login_stats"]["success"] == 0
     dots = [node for node in nodes if node.get("props", {}).get("class", "").startswith("autosignin-dot ")]
     assert any(node["props"]["title"] == "10月2日 登录成功" and node["props"]["class"].endswith("--success") for node in dots)
     assert any(node["props"]["title"] == "10月2日 登录成功，签到未确认" and node["props"]["class"].endswith("--warning") for node in dots)
