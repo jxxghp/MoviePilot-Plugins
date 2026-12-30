@@ -31,6 +31,7 @@ def _make_plugin() -> DownloadSiteTag:
     plugin._category_anime = "动漫"
     plugin._downloaders = ["qb"]
     plugin._site_prefix = ""
+    plugin._site_tag_aliases = {}
     plugin._media_prefix = ""
     plugin._tracker_mappings = {}
     plugin._event = threading.Event()
@@ -49,9 +50,10 @@ def test_v3_metadata_and_host_floor_are_declared() -> None:
     legacy_package = json.loads((ROOT / "package.v2.json").read_text(encoding="utf-8"))
     metadata = package["DownloadSiteTag"]
 
-    assert DownloadSiteTag.plugin_version == "3.3.1"
+    assert DownloadSiteTag.plugin_version == "3.4.0"
     assert metadata["version"] == DownloadSiteTag.plugin_version
     assert metadata["system_version"] == ">=3.0.0"
+    assert metadata["history"]["v3.4.0"]
     assert metadata["history"]["v3.2.0"]
     assert legacy_package["DownloadSiteTag"]["v3"] is False
 
@@ -451,3 +453,63 @@ def test_recognition_exception_is_retried_without_poisoning_cache() -> None:
         assert plugin._recognize_media_title("release") is None
         plugin.save_data.assert_not_called()
         assert plugin._recognize_media_title("release") == "恢复后标题"
+
+
+def test_site_tag_alias_parser_and_prefix() -> None:
+    """仅替换完整站点名，忽略空值、注释及非法别名，并保留前缀。"""
+    plugin = _make_plugin()
+    plugin._site_tag_aliases = plugin._parse_site_tag_aliases(
+        "# comment\n 馒头 -> MT \n 观众 -> AUD\n无效\n空 -> \n站点 -> A,B\n"
+    )
+    assert plugin._site_tag_aliases == {"馒头": "MT", "观众": "AUD"}
+    assert plugin._generate_site_tag("馒头") == "MT"
+    assert plugin._generate_site_tag("站点") == "站点"
+    assert plugin._generate_site_tag(None) == ""
+    plugin._site_prefix = "PT-"
+    assert plugin._generate_site_tag("馒头") == "PT-MT"
+    assert plugin._generate_site_tag("站点") == "PT-站点"
+
+
+def test_download_added_uses_site_tag_alias() -> None:
+    """下载事件写入别名，而不是改写宿主站点名。"""
+    plugin = _make_plugin()
+    plugin._site_tag_aliases = {"馒头": "MT"}
+    plugin._set_torrent_info = MagicMock()
+    context = SimpleNamespace(
+        torrent_info=SimpleNamespace(site_name="馒头"),
+        media_info=SimpleNamespace(type=None, title=None, genre_ids=None),
+    )
+    event = SimpleNamespace(event_data={"downloader": "qb", "context": context, "hash": "abc"})
+    with patch.object(type(plugin), "service_infos", new_callable=PropertyMock,
+                      return_value={"qb": _make_service(MagicMock())}):
+        plugin.download_added(event)
+    assert plugin._set_torrent_info.call_args.kwargs["_tags"] == ["MT"]
+    assert context.torrent_info.site_name == "馒头"
+
+
+def test_complemented_history_updates_original_site_tag_only() -> None:
+    """补全已知站点旧标签，保留第三方插件标签；别名存在时不重复写入。"""
+    plugin = _make_plugin()
+    plugin._site_tag_aliases = {"馒头": "MT"}
+    plugin._site_prefix = "PT-"
+    downloader = MagicMock()
+    torrent = {"hash": "abc", "size": 100, "name": "example", "added_on": 1,
+               "tags": "PT-馒头,刷流-馒头", "category": "", "trackers": []}
+    downloader.get_torrents.return_value = ([torrent], None)
+    record = SimpleNamespace(torrent_site="馒头", media_id="123", media_source="tmdb",
+                             type="电视剧", title="示例剧")
+    plugin._set_torrent_info = MagicMock()
+    with patch.object(type(plugin), "service_infos", new_callable=PropertyMock,
+                      return_value={"qb": _make_service(downloader)}), patch(
+        "app.plugins.downloadsitetag.SitesHelper"
+    ) as sites_helper, patch("app.plugins.downloadsitetag.DownloadHistoryOper") as history_oper:
+        sites_helper.return_value.get_indexers.return_value = [{"name": "馒头"}]
+        history_oper.return_value.get_by_hash.return_value = record
+        plugin._complemented_history()
+        assert plugin._set_torrent_info.call_args.kwargs["_tags"] == ["PT-MT"]
+        assert plugin._set_torrent_info.call_args.kwargs["_tags_to_remove"] == ["PT-馒头"]
+        assert record.torrent_site == "馒头"
+        plugin._set_torrent_info.reset_mock()
+        torrent["tags"] = "PT-MT,刷流-馒头"
+        plugin._complemented_history()
+        plugin._set_torrent_info.assert_not_called()
