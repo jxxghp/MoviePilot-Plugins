@@ -4,18 +4,20 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
 
-for name in ("app","app.sdk","app.sdk.plugin","app.sdk.logging","app.sdk.events",
-             "app.schemas","app.schemas.types","app.plugins","apscheduler",
-             "apscheduler.triggers","apscheduler.triggers.cron"):
-    sys.modules[name] = ModuleType(name)
-sys.modules["app.plugins"].__path__ = [str(Path(__file__).resolve().parents[3]/"plugins.v3")]
-sys.modules["app.sdk.plugin"]._PluginBase = object
-sys.modules["app.sdk.logging"].logger = logging.getLogger()
-sys.modules["app.sdk.events"].eventmanager = Mock(register=lambda e: lambda f:f)
-sys.modules["app.schemas.types"].EventType = Mock()
-sys.modules["apscheduler.triggers.cron"].CronTrigger = Mock()
-jobs = sys.modules["app.sdk"].scheduler = Mock()
-from app.plugins.themelink import ThemeLink, scan
+# Restore the host modules before pytest collects other plugins.
+with patch.dict(sys.modules):
+    for name in ("app","app.sdk","app.sdk.plugin","app.sdk.logging","app.sdk.events",
+                 "app.schemas","app.schemas.types","app.plugins","apscheduler",
+                 "apscheduler.triggers","apscheduler.triggers.cron"):
+        sys.modules[name] = ModuleType(name)
+    sys.modules["app.plugins"].__path__ = [str(Path(__file__).resolve().parents[3]/"plugins.v3")]
+    sys.modules["app.sdk.plugin"]._PluginBase = object
+    sys.modules["app.sdk.logging"].logger = logging.getLogger()
+    sys.modules["app.sdk.events"].eventmanager = Mock(register=lambda e: lambda f:f)
+    sys.modules["app.schemas.types"].EventType = Mock()
+    sys.modules["apscheduler.triggers.cron"].CronTrigger = Mock()
+    jobs = sys.modules["app.sdk"].scheduler = Mock()
+    from app.plugins.themelink import ThemeLink, scan
 
 class Test(unittest.TestCase):
     def setUp(self):
