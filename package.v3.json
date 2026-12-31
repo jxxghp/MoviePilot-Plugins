@@ -1,4 +1,19 @@
 {
+  "ThemeLink": {
+    "name": "影视主题曲硬链接",
+    "description": "按视频硬链接匹配电影和剧集，补齐 theme.mp3，已有跳过。",
+    "labels": "媒体整理",
+    "version": "1.1.1",
+    "icon": "Moviepilot_A.png",
+    "author": "Yulin0310",
+    "level": 1,
+    "system_version": ">=3.4.1",
+    "history": {
+      "v1.1.1": "首次公开发布，默认目录留空。",
+      "v1.1.0": "电影与剧集独立开关、定时扫描、分栏布局",
+      "v1.0.0": "历史补齐、入库触发、定时扫描与只读预览。"
+    }
+  },
   "PlaybackTime": {
     "name": "播放时间管理",
     "description": "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。",
