@@ -1,4 +1,19 @@
 {
+  "PlaybackTime": {
+    "name": "播放时间管理",
+    "description": "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。",
+    "labels": "媒体库,家庭,播放",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/PlaybackTime.png",
+    "author": "jxxghp",
+    "level": 1,
+    "system_version": ">=3.4.3,<4",
+    "history": {
+      "v1.0.0": "支持本地成员的每周播放时段、单时段与每日额度、在线停播和管理审计。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/playbacktime/README.md",
+    "release": true
+  },
   "EpisodeFill": {
     "name": "智能元数据补全",
     "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
