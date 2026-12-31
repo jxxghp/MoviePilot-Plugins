@@ -1,0 +1,1 @@
+import{importShared as e}from"./__federation_fn_import-E6wRZccp.js";import o from"./__federation_expose_Page-CEiwDs-0.js";const{normalizeProps:a,guardReactiveProps:t,openBlock:c,createBlock:p}=await e("vue"),l={__name:"Config",setup(n){return(r,s)=>(c(),p(o,a(t(r.$attrs)),null,16))}};export{l as default};

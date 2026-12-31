@@ -1,14 +1,30 @@
 {
+  "ThemeLink": {
+    "name": "影视主题曲硬链接",
+    "description": "按视频硬链接匹配电影和剧集，补齐 theme.mp3，已有跳过。",
+    "labels": "媒体整理",
+    "version": "1.1.1",
+    "icon": "Moviepilot_A.png",
+    "author": "Yulin0310",
+    "level": 1,
+    "system_version": ">=3.4.1",
+    "history": {
+      "v1.1.1": "首次公开发布，默认目录留空。",
+      "v1.1.0": "电影与剧集独立开关、定时扫描、分栏布局",
+      "v1.0.0": "历史补齐、入库触发、定时扫描与只读预览。"
+    }
+  },
   "PlaybackTime": {
     "name": "播放时间管理",
     "description": "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。",
     "labels": "媒体库,家庭,播放",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "PlaybackTime.png",
     "author": "jxxghp",
     "level": 1,
     "system_version": ">=3.4.2,<4",
     "history": {
+      "v1.0.1": "优化管理界面布局与交互：修复平板宽度排版错位，新增每周时间轴概览、星期快捷预设、时段重叠提示、时区下拉选择与未保存提醒，完善额度展示与空态列表。",
       "v1.0.0": "支持本地成员的每周播放时段、单时段与每日额度、在线停播和管理审计。"
     },
     "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/playbacktime/README.md",
