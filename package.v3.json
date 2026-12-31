@@ -1,14 +1,30 @@
 {
+  "PlaybackTime": {
+    "name": "播放时间管理",
+    "description": "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。",
+    "labels": "媒体库,家庭,播放",
+    "version": "1.0.0",
+    "icon": "PlaybackTime.png",
+    "author": "jxxghp",
+    "level": 1,
+    "system_version": ">=3.4.2,<4",
+    "history": {
+      "v1.0.0": "支持本地成员的每周播放时段、单时段与每日额度、在线停播和管理审计。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/playbacktime/README.md",
+    "release": true
+  },
   "EpisodeFill": {
     "name": "智能元数据补全",
     "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
     "labels": "媒体库,刮削,Emby",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png",
     "author": "formqi",
     "level": 1,
     "system_version": ">=3.3.5,<4",
     "history": {
+      "v1.5.0": "支持按季、集补全，旧队列错峰复查，改进剧照回退、入库检查和缺项统计。",
       "v1.4.0": "修复定时增量检查，新增繁中资料回退、分组重试、配置检测和七天统计。",
       "v1.3.0": "支持整理后延迟补刮、增量分页、按字段补全、失败重试、进度与备份恢复，优先使用 Emby 和 TMDB API。",
       "v1.2.0": "按媒体库或子目录补齐已有 NFO 缺失字段，支持手动试跑、定时检查、备份和单项刷新。"
@@ -88,12 +104,14 @@
     "name": "站点自动签到",
     "description": "自动模拟登录、签到站点。",
     "labels": "站点",
-    "version": "3.0.20",
+    "version": "3.0.22",
     "icon": "signin.png",
     "author": "thsrite",
     "level": 2,
     "release": true,
     "history": {
+      "v3.0.22": "区分仅登录与签到未确认，保留签到入口的安全诊断，修正登录复用和跳过提示",
+      "v3.0.21": "通知统计新增「登录成功」数量，并将「仅登录」明确为「仅登录·未签到」，明确登录成功与确认签到分别计数；通知模板变量新增 login_succeeded",
       "v3.0.20": "修复北洋园改版后模拟登录误报未识别到登录状态（改用站点 v2 API 检测）；新增北洋园新版签到（API 出题、豆瓣海报比对答题并缓存答案），注意站点签到规则明确禁止使用自动化脚本/程序签到",
       "v3.0.19": "优化富文本通知为紧凑统计表与可折叠分组，接入新版插件通知模板能力，需要 MoviePilot v3.3.6 及以上",
       "v3.0.18": "皇后签到遇验证码错误时重取整张表单重试，天空识别不出六位码或验证码错误时换新图重试，均以 3 轮为限并限制单站总时长；人机验证与拦截页统一识别，挑战页不再被当作登录或签到证据；AGSVPT、馒头支持备用域名与子域匹配，猫站签到改用站点配置地址、不再写死域名",
@@ -307,13 +325,17 @@
     "name": "站点刷流",
     "description": "自动托管多个站点刷流任务，并独立调度、统计与诊断。",
     "labels": "刷流,仪表板",
-    "version": "6.1.8",
+    "version": "6.1.12",
     "icon": "brush-flow.png",
     "author": "jxxghp,InfinityPacer,Seed680",
     "level": 2,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v6.1.12": "按合格候选及实际容量缺口只读预演，展示保护原因与近期单位体积贡献。",
+      "v6.1.11": "区分跨任务已删除的普通记录与保护记录，严格准入要求订阅别名识别成功。",
+      "v6.1.10": "可选严格准入，核验免费窗口、考核证据、下载器快照和在途容量。",
+      "v6.1.9": "保护全站考核及未知状态种子，阻止普通和动态清理绕过 H&R 条件。",
       "v6.1.8": "开启删除促销过期的未完成下载后，未获取到促销截止时间的种子会在日志中提示并跳过，便于定位该项未生效的原因。",
       "v6.1.7": "修复单任务动态删种在候选为空时可能误删任务范围外的种子，兜底清理仅处理本轮允许删除的种子。",
       "v6.1.6": "修复间接下载接口以 HTTP 200 返回错误 JSON 时被误传给下载器，并对失败候选退避至次日。",
@@ -459,12 +481,13 @@
     "name": "下载任务分类与标签",
     "description": "自动给下载任务分类与打站点标签、剧集名称标签",
     "labels": "下载管理",
-    "version": "3.3.1",
+    "version": "3.4.0",
     "icon": "Youtube-dl_B.png",
     "author": "叮叮当",
     "level": 1,
     "release": true,
     "history": {
+      "v3.4.0": "新增站点标签别名映射，支持下载事件和历史补全，兼容站点标签前缀。",
       "v3.3.1": "无历史种子支持独立识别媒体标签，缓存按名称、年份和类型区分，缓存命中仍沿用当前种子别名；无站点信息也可识别，暂时性异常允许重试。",
       "v3.3.0": "新增无历史种子识别剧名：辅种/外部添加的种子查不到下载历史时，从种子资源名识别媒体标题打剧名标签，识别结果按解析名持久缓存。",
       "v3.2.0": "收敛下载历史读取边界，规范媒体身份并补充下载器标签与生命周期测试。",
@@ -1409,13 +1432,14 @@
     "name": "动态企微可信IP",
     "description": "修改企业微信应用可信IP,可本地扫码刷新Cookie,直接调用接口更稳定",
     "labels": "消息通知,企业微信",
-    "version": "2.0.3",
+    "version": "2.0.4",
     "icon": "Wecom_A.png",
     "author": "书小白,iamchq",
     "level": 2,
     "system_version": ">=3.2.9",
     "release": true,
     "history": {
+      "v2.0.4": "IP 更新与登录失效提醒补通知类型，避免渠道通知规则下被静默丢弃",
       "v2.0.3": "网络请求改用宿主 RequestUtils，UpdateIP 补响应模型，扫码登录异常兜底",
       "v2.0.2": "多应用逐个校验可信 IP；二维码投递回到宿主统一原图协议，客户端抓图渠道补地址兜底；登录链路补网络会话与 auth_code 护栏",
       "v2.0.1": "登录二维码统一使用宿主原图通知接口，不再按渠道区分图片协议，上传和不支持时的提示由宿主处理；需使用包含统一媒体协议的后端",
@@ -1475,6 +1499,100 @@
     "history": {
       "v2.0.0": "界面改为 Vue 联邦组件：概览、可展开的待重试树（按 TMDB 整项 / 按季 / 按集重试与强制上传）、源目录浏览器手动选择目录或文件、预检查、运行日志。秒传预检改为常开策略，不可秒传只中断该文件并落队列，按分钟级间隔复查补传；新增强制上传与随时中断；支持单集重试；配置精简并移除立即运行、首次运行基线等旧开关；待重试队列自动迁移旧结构。",
       "v1.0.0": "初始版本：电影、完结季、未完结季按勾选搬运到网盘；多 Cron 触发；禁传后缀、秒传预检与周期重试；待重试文件手动上传与终止；入库通知走「插件」消息场景并沿用整理入库模板。"
+    }
+    "description": "把电影与电视剧集按勾选规则秒传搬运到 115 网盘（如 /CMS/待整理/）：同一电影或同一集的多个版本文件全部搬运、后续新增版本自动补传；支持源目录/目标目录、多 Cron 触发、首次运行是否上传源目录已有内容、可配置禁传后缀、115 秒传预检、非秒传暂缓与周期重试、待重试文件手动上传与终止、自定义 TMDB API Key；入库通知沿用 MoviePilot 整理入库模板，但走独立的「插件」消息场景，不受 MP「整理入库」开关影响。",
+    "labels": "整理,网盘",
+    "version": "1.0.0",
+    "icon": "clouddisk.png",
+    "author": "local",
+    "level": 2,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "初始版本：电影、完结季、未完结季按勾选搬运到网盘；多 Cron 触发；禁传后缀、秒传预检与周期重试；待重试文件手动上传与终止；入库通知走「插件」消息场景并沿用整理入库模板。"
+    }
+  },
+  "WatchedCleanup": {
+    "name": "已看剧集清理",
+    "description": "按存储或在库集数条件，依据 Plex 已看进度管理在订与已完成剧季，清理媒体库文件。",
+    "labels": "订阅,Plex,媒体库,存储,清理",
+    "version": "1.3.2",
+    "icon": "watchedcleanup.png",
+    "author": "zyk1172",
+    "level": 1,
+    "system_version": ">=3.3.1,<4",
+    "history": {
+      "v1.3.2": "区分手动任务未完成与正常无清理结果，补充使用方法、免责声明和做种倡议。",
+      "v1.3.1": "V3 改用宿主公开查询接口与事务更新合同，规范手动操作响应；要求具备安全事务合并的 MoviePilot V3.3.1 及以上。",
+      "v1.3.0": "从 MoviePilot 订阅完成历史和整理记录发现已结束的剧季，勾选后按 Plex 观看进度和整包规则清理媒体库。",
+      "v1.2.9": "收紧首页布局，使用订阅小卡片。执行记录只收录有实际移除或起订集推进的任务，异常交由日志及内部复核处理，并支持早期 V3 与 V2。",
+      "v1.2.8": "按所选 Plex 账号的同季最高已看集推进，越过中间缺集，按 MP 整理记录核对不同文件版本与整包范围。",
+      "v1.2.7": "整理哈希错配时按 MP 已映射的下载器内容路径寻找当前候选，再核对唯一完整种子清单。",
+      "v1.2.6": "种子历史重复时仍可越过已核实缺失的已看分集，待删除视频继续执行整包核验。",
+      "v1.2.5": "修复 Plex 观看历史的媒体库编号查询，并使用已选账号身份匹配观看历史。",
+      "v1.2.4": "核实同账号观看历史后可越过已缺失的库分集；按完整种子清单核对实际源文件，保留无法核实的种子。",
+      "v1.2.3": "通过 MoviePilot 网页端同款媒体识别入口重算缺集，写回前再次核对订阅和下载进度。",
+      "v1.2.2": "在宿主暂时无法重算缺集时复核原订阅进度，区分元数据和媒体库查询失败原因。",
+      "v1.2.1": "按相同哈希核实迁移到其他下载器的种子，仍需核对完整文件清单及本地原件；补充路径映射与整包保留原因。",
+      "v1.2.0": "支持按存储使用率或单个订阅在库集数触发清理，按硬链接识别被覆盖后的当前整理记录，保护含未看集的种子整包，统一只读检查的界面用语，整理首页与设置页并沿用 MoviePilot 的主题和交互动效。",
+      "v1.1.0": "新增手动执行和可清理文件检查，按摘要、状态和分组明细展示清理结果。",
+      "v1.0.1": "增加显式启用和停用按钮，支持搜索并点击订阅小卡片多选。",
+      "v1.0.0": "支持按卷检测、指定 Plex 用户、订阅勾选、可清理文件检查、失败恢复与空间复测。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/watchedcleanup/README.md",
+    "release": true
+  },
+  "MultiRatingsRecommend": {
+    "name": "全平台低分保护",
+    "description": "统一接管 MoviePilot 的推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。",
+    "labels": "推荐,搜索,TMDB,IMDb,豆瓣,Bangumi,评分",
+    "version": "3.3.1",
+    "icon": "Moviepilot_A.png",
+    "author": "jun9100",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v3.3.1": "将插件数据库时间戳列升级为 BigInteger 以兼容 PostgreSQL；统一豆瓣缓存键截断逻辑避免超长键迁移冲突；改为数据库提交成功后再更新内存缓存；强化 URL 脱敏与递归深度保护。",
+      "v3.3.0": "将豆瓣本地评分缓存与网页未命中冷却状态迁移至 MoviePilot V3 插件自有数据库（单行增量读写与一次性旧数据迁移/回退兼容，保留 IMDb 大文件独立 SQLite 原子重建）。",
+      "v3.2.0": "新增 MoviePilot V3 仪表板、移动端桌面小组件及管理员级 AI Agent 工具。",
+      "v3.1.1": "加固异步事件循环关闭时的异常隔离与清理逻辑。",
+      "v3.1.0": "适配 MoviePilot V3 统一媒体身份、音乐直通保护、AniList/IMDb 来源转换与共享 asyncio 事件循环优化。",
+      "v3.0.0": "新增 MoviePilot V3 专用实现，保留推荐、搜索、详情评分补全及工作流过滤功能。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/multiratingsrecommend/README.md",
+    "release": true
+  },
+  "SubtitleAgentBridge": {
+    "name": "Subtitle Agent Bridge",
+    "description": "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。",
+    "labels": "字幕,MoviePilot,自动化",
+    "version": "1.2.1",
+    "icon": "Moviepilot_A.png",
+    "author": "jun9100",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.2.1": "加固 PostgreSQL 主键长度校验与类级可重入锁默认定义；验证码提交后在锁内重读最新行避免覆盖并发刷新或复活已删除任务；强化 URL 脱敏与递归深度保护。",
+      "v1.2.0": "将手动任务与验证码队列迁移至 MoviePilot V3 插件自有数据库（支持一次性旧数据迁移与回退兼容），补齐并发加锁与 Agent 工具参数脱敏。",
+      "v1.1.0": "新增 MoviePilot V3 仪表板、移动端桌面小组件、声明式通知类型及管理员级 AI Agent 工具。",
+      "v1.0.1": "为验证码错误页补齐移动端 viewport 与居中排版样式，加固导入边界校验。",
+      "v1.0.0": "新增 MoviePilot V3 专用实现：迁移至 app.sdk 公开接口与统一媒体身份解析，支持多存储实例本地校验并跳过音乐入库事件。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/subtitleagentbridge/README.md",
+    "release": true
+  },
+  "MalSync": {
+    "name": "MAL列表同步订阅",
+    "description": "把 MyAnimeList 里想看、在看的动漫自动加到订阅，并提供按 MAL 关注人数排序的中文新番订阅页。",
+    "labels": "订阅,动漫,新番,MyAnimeList,Bangumi",
+    "version": "1.0.0",
+    "icon": "malsync.png",
+    "author": "st666xiao",
+    "level": 1,
+    "release": true,
+    "system_version": ">=3.2.10,<4",
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/malsync/README.md",
+    "history": {
+      "v1.0.0": "首个版本：自动同步 MAL 公开列表到订阅，新番订阅页一键订阅整季。"
     }
   }
 }

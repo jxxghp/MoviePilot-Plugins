@@ -65,7 +65,7 @@ def test_api_access_reuses_host_configuration_without_cookie(plugin, action, sch
     result = getattr(plugin, action)(site)
     assert result.logged_in is True
     assert result.success is (action == "login_site")
-    assert result.message == ("模拟登录成功" if action == "login_site" else "登录成功，签到未确认")
+    assert result.message == ("模拟登录成功" if action == "login_site" else "登录成功，签到未确认（仅验证 API 登录，未执行签到）")
     plugin.chain.run_module.assert_called_once_with(
         "test_site", site={**site, "domain": site["url"]}, raise_exception=True,
     )

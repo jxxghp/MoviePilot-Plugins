@@ -57,7 +57,7 @@ class DownloadSiteTag(_PluginBase):
     # 插件图标
     plugin_icon = "Youtube-dl_B.png"
     # 插件版本
-    plugin_version = "3.3.1"
+    plugin_version = "3.4.0"
     # 插件作者
     plugin_author = "叮叮当"
     # 作者主页
@@ -107,11 +107,13 @@ class DownloadSiteTag(_PluginBase):
     # 前缀配置
     _site_prefix = ""
     _media_prefix = ""
+    _site_tag_aliases = {}
 
     def init_plugin(self, config: dict = None):
         # 初始化删除标签任务rid映射
         """停止旧任务并读取配置，按启用状态安排本实例任务。"""
         self._del_tags_task_rid = {}
+        self._site_tag_aliases = {}
         # 初始化默认的tracker映射
         self._tracker_mappings = self._parse_tracker_mappings(self._tracker_mappings_default)
         # 读取配置
@@ -135,6 +137,7 @@ class DownloadSiteTag(_PluginBase):
             # 读取前缀配置
             self._site_prefix = config.get("site_prefix", "")
             self._media_prefix = config.get("media_prefix", "")
+            self._site_tag_aliases = self._parse_site_tag_aliases(config.get("site_tag_aliases"))
 
             # 此设置对于老用户来说缺乏具体说明，因此如果为空，表示用户首次更新，则使用默认配置起到提示作用
             if not ("tracker_mappings_str" in config):
@@ -300,7 +303,7 @@ class DownloadSiteTag(_PluginBase):
         # 记录处理的种子, 供辅种(无下载历史)使用
         dispose_history = {}
         # 所有站点索引
-        indexers = [self._generate_site_tag(i.get("name")) if self._site_prefix else i.get("name") for i in SitesHelper().get_indexers()]
+        indexers = [self._generate_site_tag(i.get("name")) for i in SitesHelper().get_indexers()]
         # JackettIndexers索引器支持多个站点, 如果不存在历史记录, 则通过tracker会再次附加其他站点名称
         indexers.append(self._generate_site_tag("JackettIndexers"))
         indexers = set(indexers)
@@ -420,15 +423,14 @@ class DownloadSiteTag(_PluginBase):
                     tags_to_remove = []
                     if torrent_tags:
                         # 站点标签处理
-                        if history.torrent_site:
-                            # 当前生效的站点标签形式（留空前缀时为裸站点名）
-                            current_site_tag = f"{self._site_prefix or ''}{history.torrent_site}"
-                            # 只清理「裸站点名」这一种明确的旧形式（仅在配置了前缀时才是旧形式）。
-                            # 不再按 endswith 兜底清理其它前缀的标签：站点名往往只是别的标签的后缀，
-                            # 那样会把第三方插件写的标签一并删掉（例如站点名「春天」时，
-                            # 刷流写的「刷流-春天」会被误判成旧站点标签删除，导致刷流种子脱离刷流管理）。
-                            if history.torrent_site in torrent_tags and history.torrent_site != current_site_tag:
-                                tags_to_remove.append(history.torrent_site)
+                        if self._enabled_tag and history.torrent_site:
+                            current_site_tag = self._generate_site_tag(history.torrent_site)
+                            # 只清理明确的旧标签：裸站点名或当前前缀加原站点名。
+                            # 不使用后缀匹配，避免误删刷流等其他插件标签。
+                            original_tags = {history.torrent_site, f"{self._site_prefix or ''}{history.torrent_site}"}
+                            tags_to_remove.extend(sorted(
+                                (original_tags & set(torrent_tags)) - {current_site_tag}
+                            ))
 
                         # 剧名标签处理
                         if history.title:
@@ -464,16 +466,27 @@ class DownloadSiteTag(_PluginBase):
 
         logger.info(f"{self.LOG_TAG}执行完成")
 
+    @staticmethod
+    def _parse_site_tag_aliases(config: Optional[str]) -> dict[str, str]:
+        """解析每行「原站点名 -> 标签别名」，忽略注释和无效规则。"""
+        aliases = {}
+        for line in (config or "").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, separator, alias = line.partition("->")
+            name, alias = name.strip(), alias.strip()
+            # 逗号是 qBittorrent 的标签分隔符，不允许别名产生额外标签。
+            if separator and name and alias and "," not in alias and "->" not in alias:
+                aliases[name] = alias
+        return aliases
+
     def _generate_site_tag(self, site_name):
-        """
-        生成带前缀的站点标签
-        """
+        """站点别名仅影响下载器标签，前缀在别名替换后拼接。"""
         if not site_name:
             return ""
-        if self._site_prefix:
-            return f"{self._site_prefix}{site_name}"
-        else:
-            return site_name
+        alias = self._site_tag_aliases.get(site_name, site_name)
+        return f"{self._site_prefix or ''}{alias}"
 
     def _generate_media_tag(self, media_title):
         """
@@ -1272,6 +1285,27 @@ class DownloadSiteTag(_PluginBase):
                         'content': [
                             {
                                 'component': 'VCol',
+                                'props': {'cols': 12},
+                                'content': [
+                                    {
+                                        'component': 'VTextarea',
+                                        'props': {
+                                            'model': 'site_tag_aliases',
+                                            'label': '站点标签别名',
+                                            'rows': 3,
+                                            'placeholder': '馒头 -> MT',
+                                            'hint': '每行一条：原站点名 -> 标签别名；未匹配时保持原名，前缀在替换后添加。'
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {
+                                'component': 'VCol',
                                 'props': {
                                     'cols': 12
                                 },
@@ -1330,6 +1364,7 @@ class DownloadSiteTag(_PluginBase):
             "interval_unit": "小时",
             "tracker_mappings_str": self._tracker_mappings_default,  # 添加默认的映射规则字符串
             "site_prefix": "",
+            "site_tag_aliases": "",
             "media_prefix": ""
         }
 

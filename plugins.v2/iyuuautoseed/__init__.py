@@ -6,10 +6,11 @@ import re
 import stat
 import time
 from collections.abc import Sequence
-from datetime import datetime, timedelta
-from threading import Event
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from threading import Event, Lock
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -27,6 +28,7 @@ from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.plugins.iyuuautoseed.iyuu_helper import IyuuHelper
+from app.plugins.iyuuautoseed.site_limit import LimitedTorrentHelper, SiteBudget, SiteLimitReached, parse_limits
 from app.schemas import NotificationType, ServiceInfo
 from app.schemas.types import EventType
 from app.utils.http import RequestUtils
@@ -40,6 +42,31 @@ except ImportError:  # 旧宿主无统一解析函数
         return ua or (configured_ua or "").strip() or default_ua
 
 
+class _EnclosureRateLimited(Exception):
+    """获取下载链接遇到 HTTP 429，停止尝试备用地址和详情页。"""
+
+    def __init__(self, until: Optional[float]):
+        super().__init__("HTTP 429")
+        self.until = until
+
+
+def _check_enclosure_limit(response: Any) -> None:
+    """requests 的 429 响应布尔值为假，需在判断无响应或尝试备用地址前处理。"""
+    if getattr(response, "status_code", None) != 429:
+        return
+    value = str((getattr(response, "headers", None) or {}).get("Retry-After", "")).strip()
+    until = None
+    try:
+        if re.fullmatch(r"[0-9]+", value):
+            until = time.time() + int(value)
+        elif value:
+            date = parsedate_to_datetime(value)
+            until = (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass  # 无效的 Retry-After 由调用方按默认窗口处理
+    raise _EnclosureRateLimited(until)
+
+
 class IYUUAutoSeed(_PluginBase):
     # 插件名称
     plugin_name = "IYUU自动辅种"
@@ -48,7 +75,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.42"
+    plugin_version = "2.47"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -83,12 +110,18 @@ class IYUUAutoSeed(_PluginBase):
     _hash_names = {}
     # 站点 RSS 的 rsskey 缓存，按域名索引
     _rss_keys = {}
+    # 站点 passkey 缓存，按域名索引；仅使用站点配置或本站域名下 RSS 链接中的值
+    _passkeys = {}
     # 各站点可用的 API 端点，按域名索引；本次任务内失败的记为空，避免逐个种子重复试探
     _api_bases = {}
     # 取种链接获取失败的具体原因，供上层打印可操作的排查指引
     _enclosure_error = ""
     # 结构化凭据标记保留给取链接阶段使用，不再参与失败判定
     _enclosure_credential = None
+    # 缺的是站点 Cookie：只挡依赖登录态的取种档，自带下载凭证的取种档继续
+    _enclosure_need_cookie = False
+    # downhash 兑换未果的原因，只进回退日志，不参与判定
+    _downhash_note = ""
     # 站点 API 侧表示凭据或权限不足的状态码，只用于取链接阶段的提示
     _credential_status_codes = (401, 403)
     # 仅失败时读取响应前缀作为原因，供日志与通知展示，不参与判定
@@ -105,12 +138,22 @@ class IYUUAutoSeed(_PluginBase):
     _cf_challenge_pattern = re.compile(
         r"Just a moment\.\.\.|_cf_chl_opt|cf-browser-verification|cf_chl_", re.I)
     _cf_challenge_reason = "Cloudflare 人机校验拦截"
-    # 单站每轮请求上限：只限速，不判死，下一轮重新计数
+    # 同一进程避免重叠任务重置轮内状态；滚动额度由独立计数文件跨进程协调。
+    _round_lock = Lock()
+    _site_request_limits = ""
+    _request_rules = {}
+    _site_budget = None
+    # 未配置逐请求限频时沿用原有候选数上限
     _site_round_counts = {}
     _site_round_limit = 100
     # 站点流控按时间窗口计算：冷却中的站点本轮跳过，不原地等待，避免拖住整轮
     _site_cooldown = {}
     _rate_limit_window = 30
+    # 轮内日志收敛：进度心跳间隔与慢批阈值（秒）
+    _progress_heartbeat_seconds = 60.0
+    _slow_batch_seconds = 10.0
+    # 同站同因重复命中时，实时日志按此间隔最多补一条（秒）
+    _repeat_skip_log_interval = 60.0
     # 本轮站点层面已确认不可用：只跳过本轮剩余候选，不落到种子上
     _site_down = set()
     # 本轮停该站的原因类别：只有凭据、整站故障与人机校验参与跨轮熔断
@@ -186,6 +229,19 @@ class IYUUAutoSeed(_PluginBase):
                           "站点限流", "触发站点流控")
     # 站点把种子换成错误页或登录页，可能是这个种子也可能是整站凭据
     _content_error_marker = "种子数据有误"
+    # 登录页判据与宿主站点管理连接测试同源：有密码输入框且没有已登录标记
+    _login_form_xpath = "//input[@type='password']"
+    _logged_in_xpaths = (
+        '//a[contains(@href, "logout")'
+        ' or contains(@data-url, "logout")'
+        ' or contains(@href, "mybonus")'
+        ' or contains(@onclick, "logout")'
+        ' or contains(@href, "usercp")'
+        ' or contains(@lay-on, "logout")]',
+        '//form[contains(@action, "logout")]',
+        '//div[@class="user-info-side"]',
+        '//a[@id="myitem"]',
+    )
     # 确定性凭据或配置错误，修好前继续请求只会增加站点负担
     _credential_error_markers = ("未获取到站点的下载地址模板", "站点存取令牌未配置",
                                  "站点的apikey未配置", "下载链接接口无响应")
@@ -206,6 +262,13 @@ class IYUUAutoSeed(_PluginBase):
         self._last_cache_save = 0.0
         # 只有走完配置读取的实例才允许落盘，避免初始化顺序调整后静默失效
         self._config_loaded = False
+
+        self._site_request_limits = (config or {}).get("site_request_limits") or ""
+        try:
+            self._request_rules = parse_limits(self._site_request_limits)
+        except ValueError as exc:
+            self._request_rules = None
+            logger.error(f"单站取种限频配置无效：{exc}，暂停取种，请修正配置")
 
         # 读取配置
         if config:
@@ -379,9 +442,9 @@ class IYUUAutoSeed(_PluginBase):
         customSites = self.__custom_sites()
 
         # 站点的可选项
-        site_options = ([{"title": site.name, "value": site.id}
+        site_options = ([{"title": f"{site.name} ({site.id})", "value": site.id}
                          for site in SiteOper().list_order_by_pri()]
-                        + [{"title": site.get("name"), "value": site.get("id")}
+                        + [{"title": f"{site.get('name')} ({site.get('id')})", "value": site.get("id")}
                            for site in customSites])
         return [
             {
@@ -610,6 +673,24 @@ class IYUUAutoSeed(_PluginBase):
                                         }
                                     }
                                 ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12},
+                                'content': [
+                                    {
+                                        'component': 'VTextarea',
+                                        'props': {
+                                            'model': 'site_request_limits',
+                                            'label': '单站取种限频',
+                                            'rows': 2,
+                                            'placeholder': '* 3 12 40',
+                                            'hint': '每行：站点ID或* 最小间隔秒数 每轮上限 滚动24小时上限。'
+                                                    '留空沿用原策略。达限跳过，规则错误暂停取种，详见 README。',
+                                            'persistent-hint': True
+                                        }
+                                    }
+                                ]
                             }
                         ]
                     },
@@ -834,6 +915,7 @@ class IYUUAutoSeed(_PluginBase):
             "downloaders": [],
             "auto_downloader": "",
             "sites": [],
+            "site_request_limits": "",
             "nopaths": "",
             "nolabels": "",
             "labelsafterseed": "",
@@ -857,6 +939,7 @@ class IYUUAutoSeed(_PluginBase):
             "downloaders": self._downloaders,
             "auto_downloader": self._auto_downloader,
             "sites": self._sites,
+            "site_request_limits": self._site_request_limits,
             "notify": self._notify,
             "nolabels": self._nolabels,
             "nopaths": self._nopaths,
@@ -1088,6 +1171,27 @@ class IYUUAutoSeed(_PluginBase):
         hint = "，请检查站点 Cookie 与下载链接配置" if credential_hint else ""
         suffix = f" [{context}]" if context else ""
         logger.error(f"{name} 取种失败：{reason}（本轮跳过，下一轮重试{hint}）{suffix}")
+
+    def __login_page_hit(self, site: dict, domain: str, seed: dict, url: str) -> None:
+        """
+        站点可访问却把取种请求打回登录页：按整站凭据问题处理，不判种子失效
+
+        站点连接测试通过并不代表下载端点认这份 Cookie：浏览器仿真另有登录态、
+        只校验 passkey 的适配器、Cookie 局部失效都会出现这种组合，登录页本身
+        才是凭据失效的直接证据，此时这批种子的存亡站点还没给出任何结论。
+
+        :param site: 站点配置
+        :param domain: 站点域名
+        :param seed: 当前 IYUU 种子信息
+        :param url: 实际请求的取种链接
+        """
+        name = site.get("name") or domain or "未知站点"
+        self.fail += 1
+        self.__mark_site_down(domain, "credential")
+        self._credential_sites.add(name)
+        logger.warning(f"{name} 取种复核为登录页，本轮跳过该站剩余候选且不判定种子失效")
+        self.__skip_round(seed.get("info_hash"), "站点返回登录页，Cookie 已失效或未生效",
+                          name, credential_hint=True, context=self.__failure_context(seed, url))
 
     def __defer_seed(self, info_hash: str, reason: str, name: str, domain: str = "",
                      context: str = "", max_retries: Optional[int] = None) -> None:
@@ -1377,6 +1481,7 @@ class IYUUAutoSeed(_PluginBase):
             r"(?i)((?:passkey|torrent_pass|authkey|downhash|sign|credential|rsskey|uid"
             r"|token|apikey|api_key|auth|key)=)[^&\s\"']*",
             r"\1<masked>", url or "")
+        masked = re.sub(r"(?i)(/dl/[^/?#\s]+/)[^/?#\s]+", r"\1<masked>", masked)
         masked = re.sub(r"(?i)^(?:https?:)?//[^/]+", "", masked)
         return masked[:180]
 
@@ -1392,11 +1497,30 @@ class IYUUAutoSeed(_PluginBase):
             parts.append(f"url={cls.__mask_link(url)}")
         return " ".join(parts)
 
-    def __skip(self, reason: str) -> None:
+    def __skip(self, reason: str, site: str = "") -> None:
         """跳过一条候选并按原因归类，通知按实际分布输出而不是固定文案。"""
         self.skipped += 1
         reasons = self.__dict__.setdefault("_skip_reasons", {})
         reasons[reason] = int(reasons.get(reason) or 0) + 1
+        if site:
+            site_reasons = self.__dict__.setdefault("_site_skips", {}).setdefault(site, {})
+            site_reasons[reason] = int(site_reasons.get(reason) or 0) + 1
+
+    def __skip_site(self, reason: str, site: str) -> bool:
+        """记一次站点跳过，返回是否该站该原因本轮的首次命中。"""
+        site = site or "未知站点"
+        self.__skip(reason, site)
+        site_reasons = (self.__dict__.get("_site_skips") or {}).get(site) or {}
+        return site_reasons.get(reason) == 1
+
+    def __repeat_skip_log_ready(self, site: str) -> bool:
+        """同站同因非首次命中时按间隔节流，返回是否该补一条实时日志。"""
+        now = time.time()
+        marks = self.__dict__.setdefault("_repeat_skip_logs", {})
+        if now - float(marks.get(site) or 0.0) < self._repeat_skip_log_interval:
+            return False
+        marks[site] = now
+        return True
 
     @classmethod
     def __probe_worthwhile(cls, reason: str) -> bool:
@@ -1436,6 +1560,19 @@ class IYUUAutoSeed(_PluginBase):
             return True
         head = data[:4096].lstrip().lower()
         return head.startswith((b"<!doctype", b"<html", b"<?xml", b"{", b"["))
+
+    @classmethod
+    def __looks_like_login_page(cls, raw: bytes) -> bool:
+        """复核内容有密码输入框且没有已登录标记才算打回登录页，判据与宿主站点连接测试同源。"""
+        if not raw:
+            return False
+        try:
+            html = etree.HTML(cls.__maybe_decompress(raw).decode("utf-8", "ignore"))
+            if html is None or not html.xpath(cls._login_form_xpath):
+                return False
+            return not any(html.xpath(xpath) for xpath in cls._logged_in_xpaths)
+        except Exception:
+            return False
 
     def __refetch_torrent(self, url: str, site: dict, use_cookie: bool) -> Optional[bytes]:
         """宿主解析失败后按同一地址重取一次完整内容，用于区分错误页与可解析内容。"""
@@ -1492,6 +1629,29 @@ class IYUUAutoSeed(_PluginBase):
         cache[domain] = ok
         return ok
 
+    def __resolve_precheck_site(self, raw_domain: str, sid: Any, sites_helper: Any) -> tuple:
+        """
+        把 IYUU 入口域名解析成本机站点及其规范域名，供预检缓存键复用
+
+        :param raw_domain: IYUU 站点入口域名
+        :param sid: IYUU 站点 ID
+        :param sites_helper: 站点助手
+        :return: (规范域名, 站点配置)；无法匹配或不在勾选范围时返回 (None, None)
+        """
+        site_info = sites_helper.get_indexer(raw_domain)
+        domain = raw_domain
+        if not site_info or not site_info.get("url"):
+            # 域名对不上时按 IYUU 站点信息兜底，与取种分支同口径
+            site_info = self.__get_site_by_iyuu(sid, sites_helper)
+            if site_info and site_info.get("url"):
+                domain = StringUtils.get_url_domain(
+                    site_info.get("domain") or site_info.get("url"))
+        if not site_info or not site_info.get("url"):
+            return None, None
+        if self._sites and site_info.get("id") not in self._sites:
+            return None, None
+        return domain, site_info
+
     def __precheck_sites(self, seed_list: dict) -> None:
         """
         批前站点连通性预检：本批涉及的站点各测一次，不可达的整站本轮跳过
@@ -1502,7 +1662,9 @@ class IYUUAutoSeed(_PluginBase):
         """
         if not seed_list:
             return
+        started = time.time()
         sites_helper = SitesHelper()
+        known = self.__dict__.setdefault("_site_domain_map", {})
         pending: dict = {}
         for seed_info in seed_list.values():
             if not seed_info:
@@ -1516,20 +1678,16 @@ class IYUUAutoSeed(_PluginBase):
                 site_url, _ = self.iyuu_helper.get_torrent_url(seed.get("sid"))
                 if not site_url:
                     continue
-                domain = StringUtils.get_url_domain(site_url)
-                if (not domain or domain in pending or domain in self._site_healthy
-                        or domain in self._site_down or self.__site_held(domain)):
+                raw_domain = StringUtils.get_url_domain(site_url)
+                if not raw_domain:
                     continue
-                site_info = sites_helper.get_indexer(domain)
-                if not site_info or not site_info.get("url"):
-                    # 域名对不上时按 IYUU 站点信息兜底，与取种分支同口径
-                    site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
-                    if site_info and site_info.get("url"):
-                        domain = StringUtils.get_url_domain(
-                            site_info.get("domain") or site_info.get("url"))
-                if not site_info or not site_info.get("url"):
-                    continue
-                if self._sites and site_info.get("id") not in self._sites:
+                if raw_domain not in known:
+                    known[raw_domain] = self.__resolve_precheck_site(
+                        raw_domain, seed.get("sid"), sites_helper)
+                domain, site_info = known[raw_domain]
+                if (not domain or not site_info or domain in pending
+                        or domain in self._site_healthy or domain in self._site_down
+                        or self.__site_held(domain)):
                     continue
                 pending[domain] = site_info
         if not pending:
@@ -1542,26 +1700,57 @@ class IYUUAutoSeed(_PluginBase):
         else:
             self._precheck_announced = True
             logger.info(f"站点连通性预检：{len(pending)} 个站点 ...")
+        probed = 0
+        skipped = 0
+        limited = 0
         for domain, site_info in pending.items():
             if self._event.is_set():
                 return
             name = site_info.get("name") or domain
-            if self.__site_held(domain) or domain in self._site_down:
+            if self.__site_held(domain) or domain in self._site_down or not self.__site_cooldown_ready(domain):
+                skipped += 1
                 continue
+            # 达限时只允许本地缓存命中，预检也不应向该站发请求。
+            _, _, cache_only_reason = self.__site_budget_status(site_info, domain)
+            if cache_only_reason:
+                limited += 1
+                continue
+            probed += 1
             if self.__site_healthy(site_info, domain) is not True:
                 note = self.__dict__.get("_site_probe_note", {}).get(domain) or "无返回说明"
                 self.__mark_site_down(domain, "server")
                 down_notices.add(name)
                 new_down.add(name)
                 logger.warning(f"{name} 预检未通过（{note}），本轮跳过该站全部种子")
+        spent = time.time() - started
         if new_down:
-            logger.info(f"预检完成：{len(new_down)} 站不可达，已整站跳过")
+            logger.info(f"预检完成：{len(new_down)} 站不可达，已整站跳过（耗时 {spent:.1f} 秒）")
+        elif probed:
+            suffix = f"，{skipped} 站冷却中跳过" if skipped else ""
+            if limited:
+                suffix += f"，{limited} 站仅查缓存"
+            logger.info(f"预检完成：{probed} 站均可达{suffix}（耗时 {spent:.1f} 秒）")
+        else:
+            logger.debug(f"预检完成：{skipped + limited} 站冷却中或已跳过，未探测（耗时 {spent:.1f} 秒）")
 
     def auto_seed(self):
         """
         开始辅种
         """
-        if not self.iyuu_helper:
+        if not self._round_lock.acquire(blocking=False):
+            logger.info("已有辅种任务运行中，跳过重复触发")
+            return
+        try:
+            self._site_budget = None
+            self.__run_auto_seed()
+        finally:
+            self._round_lock.release()
+
+    def __run_auto_seed(self):
+        """
+        所有下载器和批次共用同一轮的站点预算。
+        """
+        if not self.iyuu_helper or self._request_rules is None:
             return
         services = self.service_infos
         if not services:
@@ -1571,9 +1760,10 @@ class IYUUAutoSeed(_PluginBase):
         self.iyuu_helper.reset_sites()
         # 只上报本机已配置的站点，未维护的站点即便上报也取不到种
         self.iyuu_helper.set_report_sids(self.__report_sids())
-        # 端点失败与 rsskey 缓存只在单次任务内有效，避免一次失败固化为长期失败
+        # 端点失败、rsskey 与 passkey 缓存只在单次任务内有效，避免一次失败固化为长期失败
         self._api_bases = {key: value for key, value in self._api_bases.items() if isinstance(value, str)}
         self._rss_keys = {}
+        self._passkeys = {}
         # 暂态失败同样每轮重开，站点恢复后就能重试；确认失效的种子仍留在永久桶
         self._error_caches = {}
         self._iyuu_aborted = False
@@ -1581,10 +1771,15 @@ class IYUUAutoSeed(_PluginBase):
         # 可恢复失败容忍次数每轮清零，避免跨轮累积到直接中止
         self._iyuu_soft_fails = 0
         self._skip_reasons = {}
+        self._site_skips = {}
+        self._repeat_skip_logs = {}
         self._site_round_counts = {}
-        self._site_cooldown = {}
+        # 站点要求的等待时间可能跨轮，下一轮预检也要遵守尚未到期的窗口。
+        now = time.time()
+        self._site_cooldown = {domain: until for domain, until in self._site_cooldown.items() if until > now}
         # 站点连接测试结果按轮缓存，每站每轮最多测一次
         self._site_healthy = {}
+        self._site_domain_map = {}
         self._site_probe_note = {}
         self._precheck_down = set()
         self._precheck_announced = False
@@ -1690,6 +1885,10 @@ class IYUUAutoSeed(_PluginBase):
                 logger.info(f"总共需要辅种的种子数：{len(hash_strs)}")
                 # 分组处理，减少 IYUU API 请求次数
                 chunk_size = 50
+                total_batches = (len(hash_strs) + chunk_size - 1) // chunk_size
+                stats = {"batches": 0, "queried": 0, "returned": 0, "empty": 0}
+                success_before, skipped_before = self.success, self.skipped
+                last_tick = time.time()
                 for i in range(0, len(hash_strs), chunk_size):
                     if self._iyuu_aborted:
                         logger.warning(f"IYUU 接口异常，{downloader} 剩余批次本轮跳过 ...")
@@ -1697,20 +1896,33 @@ class IYUUAutoSeed(_PluginBase):
                     # 切片操作
                     chunk = hash_strs[i:i + chunk_size]
                     # 处理分组
-                    self.__seed_torrents(hash_strs=chunk,
-                                         service=service,
-                                         completed_hashes_downloader=completed_hashes_downloader)
+                    batch = self.__seed_torrents(hash_strs=chunk,
+                                                 service=service,
+                                                 completed_hashes_downloader=completed_hashes_downloader,
+                                                 batch_index=i // chunk_size + 1,
+                                                 batch_total=total_batches) or {}
+                    stats["batches"] += 1
+                    stats["queried"] += len(chunk)
+                    stats["returned"] += int(batch.get("returned") or 0)
+                    stats["empty"] += int(batch.get("empty") or 0)
+                    if time.time() - last_tick >= self._progress_heartbeat_seconds:
+                        logger.info(f"辅种进度：第 {i // chunk_size + 1}/{total_batches} 批")
+                        last_tick = time.time()
                 if self._iyuu_aborted:
                     # 接口异常时不再补发校验，交给下一轮
                     break
                 # 触发校验检查
-                logger.info(f"下载器 {downloader} 辅种全部完成。")
+                logger.info(f"下载器 {downloader} 辅种完成：{stats['batches']} 批 / {stats['queried']} 个种子，"
+                            f"IYUU 返回 {stats['returned']} 条，空批 {stats['empty']}，"
+                            f"成功 {self.success - success_before}，跳过 {self.skipped - skipped_before}")
                 self.check_recheck()
             else:
                 logger.info(f"没有需要辅种的种子")
 
         # 轮末结算站点级失败，给出跨轮熔断
         self.__escalate_site_failures()
+        # 轮末把逐候选跳过收成一条汇总
+        self.__log_skip_summary()
         # 保存缓存
         self.__persist_cache(force=True)
         # 发送消息
@@ -1718,6 +1930,29 @@ class IYUUAutoSeed(_PluginBase):
         if result:
             self.post_message(mtype=NotificationType.SiteMessage, title=result[0], text=result[1])
         logger.info("辅种任务执行完成")
+
+    def __log_skip_summary(self) -> None:
+        """轮末把逐候选跳过收成一条日志：原因给总数，站点跳过按站给合计与明细。"""
+        if not self.skipped:
+            return
+        reasons = self.__dict__.get("_skip_reasons") or {}
+        site_skips = self.__dict__.get("_site_skips") or {}
+        site_totals: Dict[str, int] = {}
+        for site_reasons in site_skips.values():
+            for reason, count in site_reasons.items():
+                site_totals[reason] = site_totals.get(reason, 0) + count
+        parts = [f"{reason} {count}" for reason, count in
+                 sorted(((r, c) for r, c in reasons.items() if r not in site_totals),
+                        key=lambda item: -item[1])]
+        if site_skips:
+            sites = []
+            for site, site_reasons in sorted(site_skips.items(),
+                                             key=lambda item: -sum(item[1].values())):
+                detail = "、".join(f"{reason} {count}" for reason, count in
+                                   sorted(site_reasons.items(), key=lambda item: -item[1]))
+                sites.append(f"{site} {sum(site_reasons.values())}（{detail}）")
+            parts.append("按站点：" + "；".join(sites))
+        logger.info(f"本轮跳过候选 {self.skipped} 条" + (f"：{'；'.join(parts)}" if parts else ""))
 
     def __build_result_message(self) -> Optional[Tuple[str, str]]:
         """组装轮末通知文案：返回 (标题, 正文)，无需发送时返回 None。"""
@@ -1954,22 +2189,28 @@ class IYUUAutoSeed(_PluginBase):
         logger.warning(f"IYUU 接口临时失败（本轮第 {fails} 次），本批跳过，下一批继续：{text}")
         return True
 
-    def __seed_torrents(self, hash_strs: list, service: ServiceInfo, completed_hashes_downloader: set[str]):
+    def __seed_torrents(self, hash_strs: list, service: ServiceInfo,
+                        completed_hashes_downloader: set[str],
+                        batch_index: int = 0, batch_total: int = 0) -> dict:
         """
         执行一批种子的辅种，排除当前下载器全部已完成种子。
 
         :param hash_strs: 本批次参与查询的源种子。
         :param service: 当前扫描的下载器服务。
         :param completed_hashes_downloader: 当前下载器中所有的已完成种子
+        :param batch_index: 本批在该下载器内的批号，从 1 开始，0 表示调用方未提供
+        :param batch_total: 该下载器本轮总批数
+        :return: 本批统计：returned 可辅种条目数，empty 是否空批次（1/0）
         """
+        empty_result = {"returned": 0, "empty": 0}
         if not hash_strs:
-            return
-        logger.info(f"下载器 {service.name} 开始查询辅种，数量：{len(hash_strs)} ...")
+            return empty_result
+        logger.debug(f"下载器 {service.name} 开始查询辅种，数量：{len(hash_strs)} ...")
         # 主辅分离时整批复用一个实例，避免逐种子重复获取，也避免实例为空时中断本批
         auto_service = self.auto_service_info if self._auto_downloader else None
         if self._auto_downloader and not auto_service:
             logger.warning(f"主辅分离下载器 {self._auto_downloader} 不可用，本批 {len(hash_strs)} 个种子本轮跳过 ...")
-            return
+            return empty_result
         # 下载器中的本批次 Hashs
         hashs = [item.get("hash") for item in hash_strs]
         # 每个Hash的保存目录
@@ -1992,7 +2233,8 @@ class IYUUAutoSeed(_PluginBase):
                 logger.warning(f"当前种子列表没有可辅种的站点：{msg}")
             elif code == 404:
                 # 业务 404 只表示本批 hash 未查到可辅种数据，50/批后空批次常见
-                logger.info(f"本批未查询到可辅种数据，跳过该批继续：{msg}")
+                logger.debug(f"本批未查询到可辅种数据，跳过该批继续：{msg}")
+                return {"returned": 0, "empty": 1}
             elif self.__iyuu_recoverable(code, msg):
                 # 时间戳过期与读超时属于可恢复抖动：跳过本批，下一批继续
                 pass
@@ -2001,12 +2243,14 @@ class IYUUAutoSeed(_PluginBase):
                 self._iyuu_aborted = True
                 # 抖动累计超限与真正的接口异常分开归因，通知里能看出是抖动还是故障
                 self._abort_reason = "soft" if getattr(self, "_iyuu_soft_fails", 0) else "api"
-            return
+            return empty_result
         else:
-            logger.info(f"IYUU 返回可辅种数：{len(seed_list)}")
+            logger.debug(f"IYUU 返回可辅种数：{len(seed_list)}")
             self.__log_fallback_candidate_stats(seed_list)
         # 取种前先确认站点连通性，不可达的整站本轮跳过
         self.__precheck_sites(seed_list)
+        # 批内候选处理单独计时，预检与接口查询的耗时由各自的日志体现
+        started = time.time()
         # 遍历
         for current_hash, seed_info in seed_list.items():
             if not seed_info:
@@ -2063,7 +2307,11 @@ class IYUUAutoSeed(_PluginBase):
                                     downloader=service.name,
                                     success_torrents=success_torrents)
 
-        logger.info(f"下载器 {service.name} 辅种本批次完成")
+        elapsed = time.time() - started
+        if batch_index and elapsed >= self._slow_batch_seconds:
+            logger.info(f"批次 {batch_index}/{batch_total} 处理耗时 {elapsed:.1f} 秒")
+        logger.debug(f"下载器 {service.name} 辅种本批次完成")
+        return {"returned": len(seed_list), "empty": 0 if seed_list else 1}
 
     def __save_history(self, current_hash: str, downloader: str, success_torrents: []):
         """
@@ -2235,6 +2483,33 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as err:
             logger.debug(f"{name} 移除临时标签失败：{err}")
 
+    def __site_budget_status(self, site: dict, domain: str) -> tuple:
+        """
+        只检查额度，不预扣。返回目标站键、规则及只能使用本地缓存的原因。
+        """
+        key = str(site["id"]) if site.get("id") is not None else domain
+        if self._request_rules is None:
+            return key, None, "单站取种限频配置无效"
+        limits = self._request_rules.get(key, self._request_rules.get("*"))
+        if limits:
+            try:
+                if self._site_budget is None:
+                    self._site_budget = SiteBudget(self.get_data_path())
+                self._site_budget.check(key, limits)
+            except OSError:
+                return key, limits, "取种计数不可用"
+            except SiteLimitReached as exc:
+                return key, limits, str(exc)
+        return key, limits, None
+
+    def __skip_limit(self, site: dict, reason: str) -> None:
+        """
+        限频只记站点跳过，不增加种子失败或熔断计数。
+        """
+        label = site.get("name") or site.get("domain")
+        if self.__skip_site(reason, label):
+            logger.info(f"{label} {reason}，跳过取种")
+
     def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str,
                            source_files: Optional[Dict[str, int]] = None):
         """
@@ -2282,12 +2557,12 @@ class IYUUAutoSeed(_PluginBase):
             return False
         # 跨轮熔断区间内不再请求，区间结束当轮放行一次探测
         if self.__site_held(site_domain):
-            self.__skip("站点熔断中")
+            self.__skip("站点熔断中", site_info.get('name'))
             logger.debug(f"{site_info.get('name')} 仍在熔断窗口内，跳过剩余候选 ...")
             return False
         # 站点层面本轮已确认不可用：跳过剩余候选，不判种子失效
         if site_domain in self._site_down:
-            self.__skip("站点不可用")
+            self.__skip("站点不可用", site_info.get('name'))
             logger.debug(f"{site_info.get('name')} 本轮已判定不可用，跳过剩余候选 ...")
             return False
         self.realtotal += 1
@@ -2307,32 +2582,56 @@ class IYUUAutoSeed(_PluginBase):
             return False
         # 站点流控：冷却中只跳过本轮，不原地等待，避免一站拖住整轮
         if not self.__site_cooldown_ready(site_domain):
-            self.__skip("站点流控冷却")
-            logger.info(f"{site_info.get('name')} 站点流控冷却中，本轮跳过剩余候选")
+            if self.__skip_site("站点流控冷却", site_info.get('name') or site_domain):
+                logger.info(f"{site_info.get('name')} 站点流控冷却中，本轮跳过该站剩余候选")
             return False
         check, checkmsg = sites_helper.check(site_domain)
         if check:
             self.__mark_rate_limited(site_domain, checkmsg or "")
-            self.__skip("站点流控触发")
-            logger.info(f"{site_info.get('name')} 触发站点流控，本轮跳过剩余候选")
+            site_label = site_info.get('name') or site_domain
+            if self.__skip_site("站点流控触发", site_label):
+                logger.info(f"{site_info.get('name')} 触发站点流控，本轮跳过该站剩余候选")
+            elif self.__repeat_skip_log_ready(site_label):
+                times = ((self.__dict__.get("_site_skips") or {}).get(site_label) or {}).get("站点流控触发") or 0
+                logger.info(f"{site_info.get('name')} 再次触发站点流控（本轮第 {times} 次），本轮跳过该站剩余候选")
             return False
-        # 单站本轮请求上限：只限速，不计失败，已在下载器中的种子不占额度
-        if self.__touch_site_round_limit(site_domain):
-            self.__skip("单站本轮限额")
-            logger.debug(f"{site_info.get('name')} 本轮请求数已达上限，剩余候选留到下一轮 ...")
+        key, limits, cache_only_reason = self.__site_budget_status(site_info, site_domain)
+        if not limits and (cache_only_reason or self.__touch_site_round_limit(site_domain)):
+            self.__skip_limit(site_info, cache_only_reason or "单站本轮限额")
             return False
-        # 下载种子
-        torrent_url, use_cookie = self.__get_download_url(seed=seed,
-                                                          site=site_info,
-                                                          base_url=download_page)
+        # 达限时只解析能在本地拼出的链接，不能为查缓存访问站点。
+        try:
+            torrent_url, use_cookie = self.__get_download_url(
+                seed=seed, site=site_info, base_url=download_page, local_only=bool(cache_only_reason))
+        except _EnclosureRateLimited as exc:
+            if exc.until is None:
+                self.__mark_rate_limited(site_domain)
+            else:
+                self._site_cooldown[site_domain] = exc.until
+            site_label = site_info.get('name') or site_domain
+            if self.__skip_site("站点流控触发", site_label):
+                logger.info(f"{site_info.get('name')} 获取下载链接遇到 HTTP 429，本轮跳过该站剩余候选")
+            elif self.__repeat_skip_log_ready(site_label):
+                times = ((self.__dict__.get("_site_skips") or {}).get(site_label) or {}).get("站点流控触发") or 0
+                logger.info(f"{site_info.get('name')} 获取下载链接再次遇到 HTTP 429（本轮第 {times} 次），本轮跳过该站剩余候选")
+            return False
         if not torrent_url:
+            if cache_only_reason:
+                self.__skip_limit(site_info, cache_only_reason)
+                return False
             # 拿不到取种链接：凭据问题整站停手，其余交给统一判定，避免同一个种子每轮重打
             reason = self._enclosure_error or "未获取到取种链接"
             if self._enclosure_credential or self.__credential_error(reason):
-                # 缺模板、缺令牌、缺 apikey、401/403 这类错误重试无法自愈，本轮不再请求该站
-                self.__skip("凭据或取种链接")
-                self.__mark_site_down(site_domain, "credential")
+                self.__skip("凭据或取种链接", site_info.get('name'))
                 self._credential_sites.add(site_info.get("name") or site_domain)
+                if self._enclosure_need_cookie:
+                    # 只缺 Cookie：同站自带下载凭证的取种档还能命中，不必整站停手
+                    if self.__repeat_skip_log_ready(f"{site_info.get('name')} 未配置Cookie"):
+                        logger.error(f"{site_info.get('name')} 未配置站点Cookie，"
+                                     f"依赖登录态的取种档本轮逐条跳过")
+                    return False
+                # 缺模板、缺令牌、缺 apikey、401/403 这类错误重试无法自愈，本轮不再请求该站
+                self.__mark_site_down(site_domain, "credential")
                 logger.error(f"{site_info.get('name')} 取种链接获取失败："
                              f"{reason}（本轮跳过该站剩余候选）")
                 return False
@@ -2341,7 +2640,7 @@ class IYUUAutoSeed(_PluginBase):
                 # 站点连不上或测不出结果时整站本轮停手，这笔账不算在种子上
                 note = self.__dict__.get("_site_probe_note", {}).get(site_domain) or "无返回说明"
                 self.__mark_site_down(site_domain, "server")
-                self.__skip("站点不可用")
+                self.__skip("站点不可用", site_info.get('name'))
                 logger.warning(f"{site_info.get('name')} 取种链接获取失败且站点连接测试未通过"
                                f"（{note}），本轮跳过该站剩余候选，不判失效")
                 return False
@@ -2349,18 +2648,48 @@ class IYUUAutoSeed(_PluginBase):
                                          site_domain,
                                          context=self.__failure_context(seed, download_page))
             return False
-        # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
+        # 详情页可能返回多条候选，优先使用 info_hash 一致的种子，保留首个可用的重打包版本。
         candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
         content, error_msg, magnet_only = None, "", False
         fallback, fallback_hash, fallback_url = None, "", ""
         for index, candidate_url in enumerate(candidate_urls):
-            if index:
+            if index and not cache_only_reason:
                 logger.info(f"{site_info.get('name')} 换下一条候选取种：{index + 1}/{len(candidate_urls)}")
-            _, candidate, _, _, msg = TorrentHelper().download_torrent(
-                url=candidate_url,
-                cookie=site_info.get("cookie") if use_cookie else None,
-                ua=self.__site_ua(site_info),
-                proxy=site_info.get("proxy"))
+            limit_reason = None
+            try:
+                helper = (LimitedTorrentHelper(self._site_budget, key, limits, cache_only_reason)
+                          if limits else TorrentHelper())
+                _, candidate, _, _, msg = helper.download_torrent(
+                    url=candidate_url,
+                    cookie=site_info.get("cookie") if use_cookie else None,
+                    ua=self.__site_ua(site_info),
+                    proxy=site_info.get("proxy"),
+                    **({"site_id": site_info.get("id")} if limits else {}))
+                if limits:
+                    _check_enclosure_limit(helper.rate_response)
+                    if msg and ("站点限流" in msg or "站点流控" in msg):
+                        self.__mark_rate_limited(site_domain, msg)
+                        limit_reason = "站点流控触发"
+            except _EnclosureRateLimited as exc:
+                self.__mark_rate_limited(site_domain, msg or "")
+                if exc.until is not None:
+                    self._site_cooldown[site_domain] = max(self._site_cooldown[site_domain], exc.until)
+                limit_reason = "站点流控触发"
+            except SiteLimitReached as exc:
+                # 后续已知链接仍可能有精确匹配的缓存，但本次不再出站。
+                cache_only_reason = str(exc)
+                continue
+            except OSError:
+                # 只查缓存时连缓存目录都不可读，仍按原限额跳过。
+                if not cache_only_reason:
+                    raise
+                continue
+            if limit_reason is not None:
+                # 达限只停止继续取种；已有内容仍按原流程查重、核对文件清单。
+                if fallback:
+                    break
+                self.__skip_limit(site_info, limit_reason)
+                return False
             # 磁力链接被宿主放在 content 位置返回（str），它没有文件清单，匹配不了原种目录
             if isinstance(candidate, str):
                 magnet_only, error_msg = True, msg or error_msg
@@ -2376,6 +2705,9 @@ class IYUUAutoSeed(_PluginBase):
             if candidate_hash and not fallback:
                 fallback, fallback_hash, fallback_url = candidate, candidate_hash, candidate_url
             error_msg = "候选种子与目标 info_hash 不一致"
+        if cache_only_reason and not content and not fallback:
+            self.__skip_limit(site_info, cache_only_reason)
+            return False
         if not content and fallback:
             # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
             existing = self.__lookup_torrents(service, fallback_hash)
@@ -2393,19 +2725,24 @@ class IYUUAutoSeed(_PluginBase):
                            f"{self.__failure_context(seed, fallback_url)}]")
             content = fallback
         # 宿主报内容错误时自行复核一次：内容其实是种子就原样交给下载器，判删交给统一失败处置
-        if not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
+        # 限频模式不再绕过宿主直接重取或探测同一链接，保留原始取种诊断。
+        if not limits and not content and not magnet_only and error_msg and self._content_error_marker in error_msg:
             probe_url = candidate_urls[-1] if candidate_urls else ""
             raw = self.__refetch_torrent(probe_url, site_info, use_cookie)
             if raw and not self.__looks_like_error_page(raw):
                 logger.warning(f"{site_info.get('name')} 宿主解析失败但内容可用，原样交给下载器 "
                                f"{self.__failure_context(seed, probe_url)}")
                 content = raw
+            elif raw and use_cookie and self.__looks_like_login_page(raw):
+                # 复核到的是登录页：Cookie 已失效，站点还没说明这批种子的存亡
+                self.__login_page_hit(site_info, site_domain, seed, probe_url)
+                return False
         if not content:
             reason = "只返回磁力链接，无法匹配文件清单" if magnet_only else (error_msg or "未返回原因")
             status = self.__torrent_status_code(reason)
             # 探测只补充可读文案，原始失败原因保留状态码供分类使用
             detail = reason
-            if not magnet_only and self.__probe_worthwhile(reason):
+            if not limits and not magnet_only and self.__probe_worthwhile(reason):
                 detail = self.__probe_failure_reason(candidate_urls[-1], site_info, use_cookie, reason)
             text = f"{reason} {detail}" if detail != reason else reason
             # 先取站点连接测试结果：连不上则整站不判，可访问才按取种结果判删除种
@@ -2629,25 +2966,32 @@ class IYUUAutoSeed(_PluginBase):
             logger.warning(f"获取种子名称失败：{e}")
             return ""
 
-    def __get_download_url(self, seed: dict, site: CommentedMap, base_url: str) -> Tuple[Optional[str], bool]:
+    def __get_download_url(self, seed: dict, site: CommentedMap, base_url: str,
+                           local_only: bool = False) -> Tuple[Optional[str], bool]:
         """
         按 IYUU 返回的下载地址模板拼装种子下载链接
 
-        取种方式由模板形态决定，不判断站点域名，站点更换域名时无需改代码。
+        取种方式由模板形态决定，不按站点域名分派，站点更换域名时无需改代码；
+        RSS 链接中的 passkey 仅在与站点配置域名同域时采用。
 
+        :param local_only: 仅使用本地可解析的直连模板，禁止换票与详情页回退
         :return: 下载链接与下载时是否需要携带站点 Cookie
         """
         template = base_url or ""
         self._enclosure_error = ""
         self._enclosure_credential = None
+        self._enclosure_need_cookie = False
+        self._downhash_note = ""
         if not template:
             logger.warn(f"未获取到站点 {site.get('name')} 的下载地址模板")
             self._enclosure_error = "未获取到站点的下载地址模板"
             self._enclosure_credential = True
             return None, True
-        # IYUU 声明的站点入口：API 类模板的次选端点，其子域前缀也用来拼换域名后的端点
-        iyuu_base_url = (self.iyuu_helper.get_torrent_url(seed.get("sid")) or (None, None))[0]
-        iyuu_api_base = self.__api_base(iyuu_base_url, seed.get("sid")) if iyuu_base_url else ""
+
+        # 只查缓存时不再向 IYUU 查询 API 入口。
+        if not local_only:
+            iyuu_base_url = (self.iyuu_helper.get_torrent_url(seed.get("sid")) or (None, None))[0]
+            iyuu_api_base = self.__api_base(iyuu_base_url, seed.get("sid")) if iyuu_base_url else ""
 
         def __placeholders(text: str) -> set:
             """
@@ -2668,10 +3012,37 @@ class IYUUAutoSeed(_PluginBase):
                 url = url.replace("{%s}" % key, str(values.get(key) or ""))
             return url, __placeholders(url)
 
+        def __strip_empty_params(download_url: str, keys: Tuple[str, ...]) -> str:
+            """
+            只移除值为空的 passkey/uid 参数，保留已填充的 passkey 等真实凭据
+            """
+            pattern = r"[&?](?:" + "|".join(keys) + r")=(?=&|$)"
+            download_url = re.sub(pattern, "", download_url, flags=re.IGNORECASE)
+            if "?" not in download_url and "&" in download_url:
+                download_url = download_url.replace("&", "?", 1)
+            return download_url
+
+        def __login_only_blocked(download_url: str = "") -> bool:
+            """
+            链接里没有站点凭证时取种全靠登录态，站点没配 Cookie 就不该再拿登录页当种子
+            """
+            if (site.get("cookie") or "").strip():
+                return False
+            if download_url and self.__has_download_credential(download_url):
+                return False
+            self._enclosure_error = "站点Cookie未配置"
+            self._enclosure_credential = True
+            self._enclosure_need_cookie = True
+            return True
+
         def __page_torrent_url():
             """
             从详情页面取种，返回候选列表，由调用方逐个校验 info_hash
             """
+            if local_only:
+                return None, True
+            if __login_only_blocked():
+                return None, True
             return self.__get_torrent_urls_from_page(seed=seed, site=site), True
 
         def __dedupe(bases: list) -> list:
@@ -2711,6 +3082,7 @@ class IYUUAutoSeed(_PluginBase):
                         'Authorization': f'Bearer {access_token}'
                     }
                 ).post_res(f"{api_base}/{path.lstrip('/').replace('{}', str(tid))}", json={})
+                _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"站点获取签名下载链接失败：{tid}（{api_base}）")
                     self._enclosure_error = f"下载链接接口无响应：{api_base}"
@@ -2757,6 +3129,7 @@ class IYUUAutoSeed(_PluginBase):
                                    headers={'Accept': 'application/json, text/plain, */*',
                                             'x-api-key': apikey}
                                    ).post_res(f"{api_base}/{path.lstrip('/')}", params={'id': tid})
+                _check_enclosure_limit(res)
                 if not res:
                     logger.warn(f"获取种子下载链接失败：{tid}（{api_base}）")
                     self._enclosure_error = f"下载链接接口无响应：{api_base}"
@@ -2781,6 +3154,8 @@ class IYUUAutoSeed(_PluginBase):
 
         try:
             placeholders = __placeholders(template)
+            if local_only and ("download-link" in template or not placeholders):
+                return None, True
             if "download-link" in template:
                 # 用站点存取令牌换取签名下载链接
                 return __get_token_enclosure(tid=seed.get("torrent_id"),
@@ -2794,8 +3169,10 @@ class IYUUAutoSeed(_PluginBase):
                                            path=template), True
             if "rsskey" in placeholders:
                 # 用站点 RSS 的 rsskey 拼装下载链接，RSS 空白时从站点页面提取
-                rsskey = self.__get_rss_key(site)
+                rsskey = self.__get_rss_key(site, local_only=local_only)
                 if not rsskey:
+                    if local_only:
+                        return None, True
                     logger.info(f"{site.get('name')} 取不到 rsskey，回退详情页取种：{seed.get('torrent_id')}")
                     return __page_torrent_url()
                 download_url, rest = __fill({"id": seed.get("torrent_id"), "rsskey": rsskey})
@@ -2803,6 +3180,8 @@ class IYUUAutoSeed(_PluginBase):
                     return __page_torrent_url()
                 return urljoin(site.get('url') or "", download_url), True
             if placeholders & {"hash", "downHash"}:
+                if local_only:
+                    return None, True
                 # 没有 id 的模板，hash 只能从详情页取，本地无法构造
                 if "id" not in placeholders:
                     return __page_torrent_url()
@@ -2817,26 +3196,45 @@ class IYUUAutoSeed(_PluginBase):
                                                  "hash": "", "downHash": ""})
                     if not rest:
                         download_url = re.sub(r"[&?](?:downHash|hash)=", "", download_url, flags=re.IGNORECASE)
-                        logger.info(f"{site.get('name')} 未取得下载凭证，改用站点用户ID取种：{seed.get('torrent_id')}")
+                        if __login_only_blocked(download_url):
+                            return None, True
+                        note = f"（{self._downhash_note}）" if self._downhash_note else ""
+                        logger.info(f"{site.get('name')} 未取得下载凭证{note}，"
+                                    f"改用站点用户ID取种：{seed.get('torrent_id')}")
                         return urljoin(site.get('url') or "", download_url), True
                 return __page_torrent_url()
             if placeholders & {"sign", "cuhash", "authkey", "torrent_pass"}:
                 # 模板带站点侧签名参数，本地生成不了，只能从详情页取种
                 return __page_torrent_url()
             if "passkey" in placeholders and "download" not in template:
-                # 非 download 形态的模板要带 passkey，而 v3 站点配置不保存 passkey，只能从详情页取种
-                return __page_torrent_url()
+                # 非 download 形态的模板要带 passkey；站点配置没有时从本站域名下的 RSS 链接提取
+                passkey = self.__get_passkey(site)
+                if not passkey:
+                    return __page_torrent_url()
+                download_url, rest = __fill({"id": seed.get("torrent_id"),
+                                             "passkey": passkey})
+                if rest:
+                    return __page_torrent_url()
+                return urljoin(site.get('url') or "", download_url), True
             download_url, rest = __fill({
                 "id": seed.get("torrent_id"),
                 "uid": site.get("uid"),
-                "passkey": site.get("passkey"),
+                "passkey": self.__get_passkey(site),
             })
             if rest:
+                if local_only:
+                    return None, True
                 logger.warn(f"当前站点的下载模板不支持，URL 转换失败：{seed}")
                 return None
-            download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
+            download_url = __strip_empty_params(download_url, ("passkey", "uid"))
+            if __login_only_blocked(download_url):
+                return None, True
             return urljoin(site.get('url') or "", download_url), True
+        except _EnclosureRateLimited:
+            raise
         except Exception as e:
+            if local_only:
+                return None, True
             logger.warn(
                 f"{site.get('name')} URL 转换失败（{str(e)}）：site_url={site.get('url')}，"
                 f"base_url={base_url}，seed={seed}")
@@ -3121,11 +3519,64 @@ class IYUUAutoSeed(_PluginBase):
         """
         return re.sub(r"[\s\-_.·]+", "", (text or "").lower())
 
-    def __get_rss_key(self, site: dict) -> Optional[str]:
+    def __rss_passkey(self, rssurl: str, domains: set) -> Optional[str]:
+        """
+        从 RSS 链接中取属于站点配置域名的 passkey，第三方域名中的值不采用
+
+        :param rssurl: 站点配置的 RSS 链接
+        :param domains: 站点配置的域名主体集合
+        :return: 属于本站的 passkey，未命中时返回 None
+        """
+        if not domains:
+            return None
+        for scheme in re.finditer(r"https?://", rssurl, flags=re.IGNORECASE):
+            candidate = re.split(r"[\s\"'<>]", rssurl[scheme.start():], maxsplit=1)[0]
+            parsed = urlparse(candidate)
+            passkey = dict(parse_qsl(parsed.query, keep_blank_values=True)).get("passkey")
+            if not passkey or not re.fullmatch(r"[A-Za-z0-9_-]{8,}", passkey):
+                continue
+            if self.__domain_body(parsed.hostname) in domains:
+                return passkey
+        return None
+
+    def __get_passkey(self, site: dict) -> Optional[str]:
+        """
+        取站点的 passkey：优先读站点配置，缺失时从本站域名下的 RSS 链接提取
+
+        MoviePilot 站点配置不保存 passkey，RSS 链接通常带有当前账号的 passkey；
+        只采用与站点配置 domain/url 同域（允许子域）的链接，不额外访问站点。
+
+        :param site: MoviePilot 维护的站点信息，需包含 domain、url、rss
+        :return: passkey，取不到时返回 None
+        """
+        configured = str(site.get("passkey") or "").strip()
+        if configured:
+            return configured
+        domain = site.get("domain") or site.get("url") or ""
+        cached = self.__dict__.setdefault("_passkeys", {})
+        if domain and domain in cached:
+            return cached.get(domain)
+        domains = self.__site_domains(site)
+        rssurl = str(site.get("rss") or "").strip()
+        passkey = None
+        for _ in range(3):
+            passkey = self.__rss_passkey(rssurl, domains)
+            if passkey:
+                break
+            decoded = unquote(rssurl)
+            if decoded == rssurl:
+                break
+            rssurl = decoded
+        if passkey and domain:
+            cached[domain] = passkey
+        return passkey
+
+    def __get_rss_key(self, site: dict, local_only: bool = False) -> Optional[str]:
         """
         取站点的 rsskey：优先读配置的 RSS 链接，空白时从站点页面提取
 
         :param site: MoviePilot 维护的站点信息，需包含 rss、url
+        :param local_only: 仅解析已配置链接或复用本轮缓存，不访问首页
         :return: rsskey，取不到时返回 None
         """
         rssurl = site.get("rss") or ""
@@ -3136,6 +3587,8 @@ class IYUUAutoSeed(_PluginBase):
         domain = site.get("domain") or ""
         if domain and domain in self._rss_keys:
             return self._rss_keys.get(domain)
+        if local_only:
+            return None
         site_url = (site.get("url") or "").rstrip("/")
         if not site_url:
             return None
@@ -3143,6 +3596,7 @@ class IYUUAutoSeed(_PluginBase):
                            ua=self.__site_ua(site),
                            proxies=settings.PROXY if site.get("proxy") else None
                            ).get_res(url=f"{site_url}/")
+        _check_enclosure_limit(res)
         text = getattr(res, "text", "") or ""
         # 页面上的下载链接形如 torrents/download/123.<rsskey>
         for pattern in (r"/rss/\d+\.(\w+)", r"rsskey=(\w{8,})", r"download/\d+\.(\w{8,})"):
@@ -3159,6 +3613,8 @@ class IYUUAutoSeed(_PluginBase):
 
         详情页被站点两步验证拦截时，这条链路仍可用。
 
+        站点重封装后 info_hash 会与 IYUU 记录不一致，此时按 IYUU 给的站点种子ID关联。
+
         :param seed: IYUU 返回的种子信息，需包含 torrent_id 与 info_hash
         :param site: MoviePilot 维护的站点信息，需包含 url 与 apikey
         :param base_url: IYUU 返回的种子下载地址模板
@@ -3167,12 +3623,21 @@ class IYUUAutoSeed(_PluginBase):
         apikey = (site.get("apikey") or "").strip()
         site_url = (site.get("url") or "").rstrip("/")
         keyword = self._hash_names.get(seed.get("info_hash") or "") or seed.get("name")
-        if not apikey or not site_url or not keyword:
+        if not apikey:
+            self._downhash_note = "站点apikey未配置"
+            return None
+        if not site_url:
+            self._downhash_note = "站点地址未配置"
+            return None
+        if not keyword:
+            # IYUU 不下发种子名称，本地也没扫到同 hash 的任务名
+            self._downhash_note = "无可用种子名称"
             return None
         # 检索按标题匹配，长标题经常搜不到，从完整标题逐级缩到首个词
         keywords = [keyword, keyword[:40], keyword[:24], re.split(r"[.\s\[]", keyword)[0]]
         keywords = [item for item in dict.fromkeys(keywords) if item and len(item) >= 4]
         info_hash = str(seed.get("info_hash") or "").lower()
+        torrent_id = str(seed.get("torrent_id") or "")
         for keyword in keywords:
             res = RequestUtils(
                 headers={
@@ -3183,29 +3648,46 @@ class IYUUAutoSeed(_PluginBase):
                 ua=self.__site_ua(site)
             ).post_res(f"{site_url}/api/v1/torrent/search",
                        json={"keyword": keyword, "page_number": 0, "page_size": 50, "visible": 1})
+            _check_enclosure_limit(res)
             if not res:
                 logger.warn(f"{site.get('name')} 下载凭证接口无响应：{seed.get('torrent_id')}")
+                self._downhash_note = "下载凭证接口无响应"
                 return None
             try:
                 torrents = res.json().get("data") or []
             except ValueError:
                 logger.warn(f"{site.get('name')} 下载凭证接口响应解析失败：{seed.get('torrent_id')}")
+                self._downhash_note = "下载凭证接口响应异常"
                 return None
-            for torrent in torrents:
-                if str(torrent.get("info_hash") or "").lower() != info_hash or not torrent.get("downhash"):
+            picked = None
+            for torrent in torrents if isinstance(torrents, list) else []:
+                if not isinstance(torrent, dict) or not torrent.get("downhash"):
                     continue
-                download_url = (base_url or "").replace("id={}", "id={id}")
-                for placeholder, value in (("{id}", torrent.get("id")),
-                                           ("{hash}", torrent.get("downhash")),
-                                           ("{downHash}", torrent.get("downhash")),
-                                           ("{uid}", ""),
-                                           ("{passkey}", "")):
-                    download_url = download_url.replace(placeholder, str(value))
-                if "{" in download_url:
-                    return None
-                download_url = re.sub(r"([&?])hash=", r"\1downhash=", download_url, flags=re.IGNORECASE)
-                download_url = re.sub(r"[&?](?:uid|passkey)=", "", download_url, flags=re.IGNORECASE)
-                return urljoin(f"{site_url}/", download_url)
+                if str(torrent.get("info_hash") or "").lower() == info_hash:
+                    picked = torrent
+                    break
+                if torrent_id and str(torrent.get("id") or "") == torrent_id:
+                    # 先记下站点种子ID命中的候选，继续找 info_hash 一致的那条
+                    picked = picked or torrent
+            if not picked:
+                continue
+            if str(picked.get("info_hash") or "").lower() != info_hash:
+                logger.info(f"{site.get('name')} 站点种子与目标 info_hash 不一致，"
+                            f"按站点种子ID取下载凭证：{torrent_id}")
+            download_url = (base_url or "").replace("id={}", "id={id}")
+            for placeholder, value in (("{id}", picked.get("id")),
+                                       ("{hash}", picked.get("downhash")),
+                                       ("{downHash}", picked.get("downhash")),
+                                       ("{uid}", ""),
+                                       ("{passkey}", "")):
+                download_url = download_url.replace(placeholder, str(value))
+            if "{" in download_url:
+                self._downhash_note = "下载模板存在未支持的占位符"
+                return None
+            download_url = re.sub(r"([&?])hash=", r"\1downhash=", download_url, flags=re.IGNORECASE)
+            download_url = re.sub(r"[&?](?:uid|passkey)=", "", download_url, flags=re.IGNORECASE)
+            return urljoin(f"{site_url}/", download_url)
+        self._downhash_note = "站点上未搜到该种子"
         return None
 
     def __get_site_user_id(self, site: dict) -> Optional[str]:
@@ -3255,6 +3737,7 @@ class IYUUAutoSeed(_PluginBase):
                 ua=self.__site_ua(site),
                 proxies=settings.PROXY if site.get("proxy") else None
             ).get_res(url=page_url)
+            _check_enclosure_limit(res)
             if res is None or res.status_code not in (200, 500):
                 logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
                 return []
@@ -3281,6 +3764,8 @@ class IYUUAutoSeed(_PluginBase):
             candidates.sort(key=lambda item: 0 if self.__has_download_credential(item) else 1)
             logger.info(f"获取种子下载链接成功，候选 {len(candidates)} 条")
             return candidates[:self._page_candidate_limit]
+        except _EnclosureRateLimited:
+            raise
         except Exception as e:
             logger.warn(f"获取种子下载链接失败：{str(e)}")
             return []

@@ -6,8 +6,8 @@ from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 
 import pytest
-from app.plugins.episodefill import EpisodeFill, engine, library, movies, sources
 from bs4 import BeautifulSoup
+from app.plugins.episodefill import EpisodeFill, engine, library, movies, sources
 
 
 @pytest.fixture
@@ -17,14 +17,14 @@ def movie(tmp_path):
     video.touch()
     nfo = video.with_suffix(".nfo")
     nfo.write_text("<movie><tmdbid>1</tmdbid><title>原名</title><plot /></movie>")
-    item = dict(
-        Id="1",
-        Path="/movies/film.mkv",
-        Type="Movie",
-        Name="新名",
-        Overview="A & B",
-        ProviderIds={"Tmdb": "1"},
-    )
+    item = {
+        "Id": "1",
+        "Path": "/movies/film.mkv",
+        "Type": "Movie",
+        "Name": "新名",
+        "Overview": "A & B",
+        "ProviderIds": {"Tmdb": "1"},
+    }
     return video, nfo, item
 
 
@@ -32,7 +32,7 @@ def test_scope_and_overlap(tmp_path):
     """父目录已选时不重复处理子目录。"""
     child = tmp_path / "season"
     child.mkdir()
-    row = dict(name="电视剧", library_path=str(tmp_path))
+    row = {"name": "电视剧", "library_path": str(tmp_path)}
     dirs = library.directories([row, row])
     assert len(dirs) == 1
     assert library.scopes(list(dirs), str(child), dirs) == [tmp_path]
@@ -43,7 +43,7 @@ def test_scope_and_overlap(tmp_path):
 def test_mapping(movie):
     """不推断有歧义的映射，不允许跨越子目录边界。"""
     path = movie[0]
-    remote = dict(CollectionType="movies", Locations=["/media/films"])
+    remote = {"CollectionType": "movies", "Locations": ["/media/films"]}
     assert not list(
         library.bindings([remote], ["/a/films", "/b/films"], [Path("/a/films")])
     )
@@ -127,12 +127,12 @@ def test_dry_run(movie, monkeypatch, tmp_path):
     api = Mock(
         side_effect=[
             [
-                dict(
-                    Name="电影",
-                    ItemId="5",
-                    CollectionType="movies",
-                    Locations=["/movies"],
-                )
+                {
+                    "Name": "电影",
+                    "ItemId": "5",
+                    "CollectionType": "movies",
+                    "Locations": ["/movies"],
+                }
             ],
             [item],
         ]
@@ -151,9 +151,12 @@ def test_dry_run(movie, monkeypatch, tmp_path):
 
 def test_overlap(tmp_path):
     """同一任务不可重入。"""
-    with engine.exclusive(tmp_path):
-        with pytest.raises(BlockingIOError), engine.exclusive(tmp_path):
-            pytest.fail("并发进入任务")
+    with (
+        engine.exclusive(tmp_path),
+        pytest.raises(BlockingIOError),
+        engine.exclusive(tmp_path),
+    ):
+        pytest.fail("并发进入任务")
 
 
 def test_iqiyi(monkeypatch):

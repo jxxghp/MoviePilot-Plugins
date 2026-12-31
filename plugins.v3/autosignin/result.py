@@ -29,6 +29,18 @@ class SiteResult(NamedTuple):
     message: str
     success: bool
     logged_in: bool = False
+    # 展示文案细化时沿用原文本匹配自定义正则，不持久化此字段。
+    retry_message: str = ""
+    # 仅由通用签到分支提供固定说明，回退成功时不转发原始错误或站点返回值。
+    fallback_reason: str = ""
+
+    @classmethod
+    def login_only(cls, site_name: str, reason: str) -> "SiteResult":
+        """只确认登录，附加安全诊断不改变重试语义。"""
+        original = "登录成功，签到未确认"
+        if not reason:
+            return cls(site_name, original, False, True)
+        return cls(site_name, f"{original}（{reason}）", False, True, retry_message=original)
 
     @property
     def completed(self) -> bool:

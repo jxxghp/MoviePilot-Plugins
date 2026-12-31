@@ -20,7 +20,7 @@ def runtime():
     torrent = dict(hash="reuse", name="复用文件", total_size=100, size=100,
                    downloaded=0, uploaded=12, progress=1, amount_left=0,
                    state="stalledUP", added_on=1, completion_on=2, tags="刷流")
-    record = dict(title="复用文件", size=101, downloaded=0, deleted=False,
+    record = dict(title="复用文件", size=101, downloaded=0, hit_and_run=False, deleted=False,
                   freedate="2020-01-01 00:00:00")
     plugin._get_task_data = MagicMock(return_value={"reuse": record})
     downloader = MagicMock()
@@ -112,3 +112,61 @@ def test_transmission_progress_and_counters_are_independent():
     assert info["downloaded"] == 0
     assert info["uploaded"] == 7
     assert plugin._torrent_complete(info) is True
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "dynamic", "global"])
+@pytest.mark.parametrize("rule", ["timeout", "promotion", "ordinary_seed_time"])
+@pytest.mark.parametrize("marker", [True, None, "site"])
+def test_protected_records_never_fall_through(runtime, mode, rule, marker):
+    """普通规则不能绕过逐种、未知或全站保护。"""
+    plugin, task, torrent, record = runtime
+    task.site_hr_active = marker == "site"
+    record["hit_and_run"] = False if task.site_hr_active else marker
+    task.del_no_free = rule == "promotion"
+    task.download_time = 1 if rule == "timeout" else None
+    task.seed_time = 1 if rule == "ordinary_seed_time" else None
+    torrent.update(progress=1 if task.seed_time else .5, seeding_time=8000)
+    task.delete_size_range = "1-2"
+    record["size"] = torrent["total_size"] = 3 * 1024**3
+    plugin._BrushFlow__send_delete_message = MagicMock()
+    plugin.downloader.get_completed_torrents.return_value = [torrent]
+    if mode == "ordinary":
+        assert not plugin._BrushFlow__delete_torrent_for_evaluate_conditions([torrent], {"reuse": record})
+    elif mode == "dynamic":
+        assert not plugin._BrushFlow__delete_torrent_for_proxy([torrent], {"reuse": record})
+    else:
+        candidates, size, _, _ = plugin._collect_global_dynamic_delete_candidates()
+        assert not plugin._select_global_dynamic_deletions(candidates, size, 1, 2)[0]
+    plugin._BrushFlow__send_delete_message.assert_not_called()
+
+
+def test_hr_elapsed_time_and_zero_download_do_not_release(runtime):
+    plugin, task, torrent, record = runtime
+    task.hr_seed_time = task.seed_ratio = 1
+    record["hit_and_run"] = True
+    torrent.update(ratio=8, seeding_time=15)
+    evaluate = plugin._BrushFlow__evaluate_conditions_for_delete
+    assert not evaluate(plugin._BrushFlow__get_torrent_info(torrent), record)[0]
+    torrent.update(seeding_time=4000)
+    assert evaluate(plugin._BrushFlow__get_torrent_info(torrent), record)[0]
+    torrent.update(progress=.5)
+    assert not evaluate(plugin._BrushFlow__get_torrent_info(torrent), record)[0]
+
+
+def test_site_hr_exclusion_and_rebuild(runtime):
+    plugin, task, torrent, record = runtime
+    task.site_hr_active = True
+    candidate = SimpleNamespace(title="测试", site_name="示例", page_url=None,
+                                downloadvolumefactor=0, hit_and_run=False)
+    assert not plugin._BrushFlow__evaluate_conditions_for_brush(candidate, {})[0]
+    plugin._BrushFlow__get_site_by_torrent = MagicMock(return_value=(1, "示例"))
+    rebuilt = plugin._BrushFlow__convert_torrent_info_to_task(torrent)
+    assert rebuilt["hit_and_run"] is True
+    task.seed_ratio = 1
+    torrent.update(downloaded=100, ratio=4)
+    plugin._BrushFlow__update_torrent_tasks_state([torrent], {"reuse": record})
+    task.site_hr_active = False
+    for row in (rebuilt, record):
+        assert not plugin._BrushFlow__evaluate_conditions_for_delete(
+            plugin._BrushFlow__get_torrent_info(torrent), row
+        )[0]

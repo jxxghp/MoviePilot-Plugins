@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from requests import RequestException, Response as RequestsResponse
 
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
-from app.schemas.types import EventType, ModuleType, NotificationChannel
+from app.schemas.types import EventType, MessageType, ModuleType, NotificationChannel
 from app.sdk.config import settings
 from app.sdk.network import RequestUtils
 from app.sdk.events import eventmanager, Event
@@ -38,7 +38,7 @@ class UpdateWeChatIp(_PluginBase):
     # 插件图标
     plugin_icon = "Wecom_A.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "2.0.3"
+    plugin_version = "2.0.4"
     # 作者信息
     plugin_author = "书小白,iamchq"
     author_url = "https://github.com/thshu/MoviePilot-Plugins"
@@ -855,6 +855,7 @@ class UpdateWeChatIp(_PluginBase):
         ]
 
         def _empty_row(display_class: str) -> dict:
+            """按桌面或移动端的可见范围渲染更新记录空态。"""
             return {"component": "div",
                     "props": {"class": f"{display_class} text-center text-medium-emphasis py-8"},
                     "text": "暂无 IP 更新记录"}
@@ -1270,20 +1271,20 @@ class UpdateWeChatIp(_PluginBase):
         return notify, first
 
     def _notify_login_invalid(self, first: bool):
-        """登录失效提醒交由宿主路由：站内只在首次提醒，其它渠道按间隔重复。"""
+        """按插件通知路由登录失效提醒，站内仅在首次投递。"""
         title = "企业微信登录状态失效"
         text = '企业微信登录状态失效，请发送 /update_wechat_ip 获取二维码重新登录'
         if first:
             # 不指定渠道：宿主按各渠道实例投递，NoticeMessage 事件的 channel 为空，
             # 聚合消息通知等第三方渠道插件也能收到
             try:
-                self.post_message(title=title, text=text)
+                self.post_message(mtype=MessageType.Plugin, title=title, text=text)
             except Exception as e:
                 logger.debug(f"首次登录失效提醒失败: {e}")
             return
         for channel in self._enabled_notify_channels():
             try:
-                self.post_message(channel=channel, title=title, text=text)
+                self.post_message(mtype=MessageType.Plugin, channel=channel, title=title, text=text)
             except Exception as e:
                 logger.debug(f"{channel.name} 渠道提醒失败: {e}")
 
@@ -1782,7 +1783,7 @@ class UpdateWeChatIp(_PluginBase):
         return missing
 
     def _notify_ip_update(self, results: List['UpdateLogDto']) -> None:
-        """按各应用的真实结果通知，全部失败时不再报告成功。"""
+        """汇总各应用的实际更新结果并发送插件通知。"""
         if not results:
             return
         failed = [row for row in results if not row.status]
@@ -1798,7 +1799,7 @@ class UpdateWeChatIp(_PluginBase):
         else:
             text = (f"IP更新部分失败，最新IP为：{self._ip}；成功 {len(results) - len(failed)} 个，"
                     f"失败 {len(failed)} 个（{'、'.join(row.app_id for row in failed[:3])}）")
-        self.post_message(title='企业微信IP更新', text=text)
+        self.post_message(mtype=MessageType.Plugin, title='企业微信IP更新', text=text)
 
     def _run_check_safe(self):
         """Timer 线程里安全执行 check()，避免异常导致线程静默退出。"""

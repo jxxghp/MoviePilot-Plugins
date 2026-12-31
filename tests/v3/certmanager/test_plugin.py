@@ -1,6 +1,7 @@
 """证书管理插件测试。"""
 
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
@@ -249,17 +250,18 @@ def test_cert_days_left_parses_openssl_output(tmp_path: Path) -> None:
     plugin = _make_plugin()
     plugin._cert_dir = str(cert_dir)
 
+    expire = datetime.now(timezone.utc) + timedelta(days=30)
     completed = subprocess.CompletedProcess(
         args=["openssl"],
         returncode=0,
-        stdout="notAfter=Dec 29 13:44:16 2026 GMT\n",
+        stdout=f"notAfter={expire.strftime('%b %d %H:%M:%S %Y GMT')}\n",
         stderr="",
     )
     with patch.object(subprocess, "run", return_value=completed):
         days = plugin._cert_days_left()
 
     assert days is not None
-    assert days > 0
+    assert 29 <= days <= 30
 
 
 def test_deploy_certificate_rejects_empty_input() -> None:

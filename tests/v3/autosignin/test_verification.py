@@ -165,7 +165,8 @@ def test_http_error_falls_back_to_login_without_claiming_signin(monkeypatch, sta
     request = SimpleNamespace(get_res=Mock(side_effect=[response(_SIGNED, status), response(_LOGIN)]))
     monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=request))
     result = plugin.signin_site(site_info())
-    assert result == SiteResult("测试站", "登录成功，签到未确认", False, True)
+    assert not result.success and result.logged_in
+    assert result.message == f"登录成功，签到未确认（签到入口返回 HTTP {status}）"
     assert [call.kwargs["url"] for call in request.get_res.call_args_list] == [
         "https://pt.example/attendance.php", "https://pt.example/",
     ]
@@ -214,7 +215,8 @@ def test_unrecognized_attendance_page_checks_homepage_with_same_options(monkeypa
     monkeypatch.setattr("app.plugins.autosignin.settings", SimpleNamespace(
         PROXY={"https": "http://proxy.example"}, PROXY_SERVER={"server": "http://proxy.example"}))
     result = plugin.signin_site(site_info(url="https://pt.example/tracker/attendance.php?action=sign", render=render, proxy=True))
-    assert result == SiteResult("测试站", "登录成功，签到未确认", False, True)
+    assert not result.success and result.logged_in
+    assert result.message == "登录成功，签到未确认（签到页未识别到登录状态）"
     getter = browser.get_page_source if render else request.get_res
     assert getter.call_args.kwargs["url"] == "https://pt.example/tracker/"
     options = getter.call_args.kwargs if render else requests.call_args.kwargs
@@ -294,6 +296,42 @@ def test_dedicated_login_recovers_visit_but_api_keeps_signin_false(monkeypatch, 
     login.assert_called_once()
     stats.success.assert_called_once()
     stats.fail.assert_not_called()
+
+
+@pytest.mark.parametrize("first,reason", [
+    (None, "签到入口无响应"),
+    (response(""), "签到页为空"),
+    (response(_CF_LOCALIZED), "签到页出现验证或拦截提示"),
+    (RuntimeError("synthetic-private-value"), "签到请求或解析异常"),
+])
+def test_fallback_exposes_only_safe_diagnostics(monkeypatch, capsys, first, reason):
+    """登录回退只输出固定原因，不泄露请求参数、异常文本或额外请求签到。"""
+    plugin = object.__new__(AutoSignIn)
+    plugin._site_schema = []
+    request = Mock(get_res=Mock(side_effect=[first, response(_LOGIN)]))
+    log = Mock()
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=request))
+    monkeypatch.setattr("app.plugins.autosignin.logger", log)
+    result = plugin.signin_site(site_info(url="https://pt.example/attendance.php?token=synthetic-secret"))
+    assert result.logged_in and not result.success
+    assert result.message == f"登录成功，签到未确认（{reason}）"
+    assert request.get_res.call_count == 2
+    assert "synthetic-" not in str(log.mock_calls) + capsys.readouterr().err
+
+
+def test_unknown_adapter_failure_is_not_copied_to_fallback(monkeypatch):
+    """专用处理器的任意文案不能被当作通用入口诊断。"""
+    plugin = object.__new__(AutoSignIn)
+    handler = Mock(spec=["signin", "login"], return_value=SimpleNamespace(
+        signin=Mock(return_value=(False, "签到失败：synthetic-private-value！")),
+        login=Mock(return_value=(True, "模拟登录成功"))))
+    log = Mock()
+    monkeypatch.setattr(plugin, "_AutoSignIn__build_class", Mock(return_value=handler))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr("app.plugins.autosignin.logger", log)
+    assert plugin.signin_site(site_info()) == SiteResult("测试站", "登录成功，签到未确认", False, True)
+    assert "synthetic-private-value" not in str(log.mock_calls)
 
 
 def test_login_only_adapter_is_not_signin_success():

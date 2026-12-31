@@ -881,7 +881,7 @@ def _entered_hashes(plugin, service, torrents, monkeypatch):
     service.instance.get_completed_torrents.return_value = torrents
     monkeypatch.setattr(
         plugin, "_IYUUAutoSeed__seed_torrents",
-        lambda hash_strs, service, completed_hashes_downloader:
+        lambda hash_strs, service, completed_hashes_downloader, **_kwargs:
         entered.extend(item["hash"] for item in hash_strs))
     monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
     monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)
@@ -909,7 +909,7 @@ def test_seed_batches_are_split_by_50(reseed, monkeypatch):
     service.instance.get_completed_torrents.return_value = torrents
     monkeypatch.setattr(
         plugin, "_IYUUAutoSeed__seed_torrents",
-        lambda hash_strs, service, completed_hashes_downloader:
+        lambda hash_strs, service, completed_hashes_downloader, **_kwargs:
         batches.append(len(hash_strs)))
     monkeypatch.setattr(plugin.iyuu_helper, "reset_sites", lambda: None)
     monkeypatch.setattr(plugin, "_IYUUAutoSeed__update_config", lambda: None)

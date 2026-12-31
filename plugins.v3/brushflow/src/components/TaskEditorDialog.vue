@@ -228,7 +228,15 @@ async function saveTask() {
                   <VSwitch v-model="localTask.rss_support" label="使用 RSS" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.except_subscribe" label="排除订阅" color="primary" hide-details inset />
                   <VSwitch v-model="localTask.site_hr_active" label="全站 H&R" color="primary" hide-details inset />
+                  <VSwitch v-model="localTask.strict_admission" label="严格准入（仅 qB，禁用自动删除）" color="primary" hide-details inset />
                 </div>
+                <template v-if="localTask.strict_admission">
+                  <VAlert type="info" variant="tonal" density="compact">
+                    仅允许免费种子，必须排除订阅。全站考核需关闭排除 H&amp;R，已有一项即暂停新增。其他任务需排除 H&amp;R 且有明确的免考核标签。
+                  </VAlert>
+                  <VTextField v-model.number="localTask.min_free_minutes" type="number" min="1" label="最少剩余免费分钟（必填）" />
+                  <VTextField v-if="!localTask.site_hr_active" v-model="localTask.non_hr_label" label="站点明确免考核的标签（精确匹配）" />
+                </template>
               </section>
 
               <section class="editor-section">

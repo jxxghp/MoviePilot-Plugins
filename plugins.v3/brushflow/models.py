@@ -63,6 +63,9 @@ class BrushTaskPayload(BaseModel):
     proxy_delete: bool = False
     del_no_free: bool = False
     qb_category: Optional[str] = None
+    strict_admission: bool = False
+    min_free_minutes: Optional[int] = Field(None, gt=0)
+    non_hr_label: Optional[str] = None
     site_hr_active: bool = False
     site_skip_tips: bool = False
     rss_support: bool = False
@@ -75,6 +78,7 @@ class BrushTaskPayload(BaseModel):
         "maxdlcount",
         "site_ratio_target",
         "seed_time",
+        "min_free_minutes",
         "hr_seed_time",
         "seed_ratio",
         "seed_size",
@@ -242,3 +246,28 @@ class BrushFlowSettingsPayload(BaseModel):
         if self.global_proxy_delete and not self.global_delete_size_range:
             raise ValueError("启用全局动态删种时必须设置动态删种阈值")
         return self
+
+
+class ReclaimEvidence(BaseModel, extra="forbid"):
+    """本次预演由操作者逐种核实的证据，不持久化、不解除任何保护。"""
+
+    duty: Literal["exempt", "released"]
+    exclusive: bool = Field(strict=True)
+    checked_at: int = Field(gt=0)
+
+
+class ReclaimPreview(BaseModel, extra="forbid"):
+    """仅接收判断需要的候选元数据，不接收下载地址或凭据。"""
+
+    title: str = Field(min_length=1, max_length=512)
+    description: str = Field("", max_length=2048)
+    size: int = Field(gt=0)
+    freedate: Optional[str] = None
+    downloadvolumefactor: Optional[float] = None
+    uploadvolumefactor: Optional[float] = None
+    hit_and_run: Optional[bool] = None
+    labels: list[str] = Field(default_factory=list)
+    seeders: Optional[int] = None
+    pubdate: Optional[str] = None
+    subscription_excluded: bool = Field(False, strict=True)
+    evidence: dict[str, ReclaimEvidence] = Field(default_factory=dict)

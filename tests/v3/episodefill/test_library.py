@@ -20,14 +20,14 @@ class Tests(unittest.TestCase):
         self.side = self.video.with_suffix(".nfo")
         self.raw = b"<movie><tmdbid>1</tmdbid><title>Original</title><plot /></movie>"
         self.side.write_bytes(self.raw)
-        self.x = dict(
-            Id="1",
-            Path="/movies/film.mkv",
-            Type="Movie",
-            Name="Title",
-            Overview="A & B",
-            ProviderIds={"Tmdb": "1"},
-        )
+        self.x = {
+            "Id": "1",
+            "Path": "/movies/film.mkv",
+            "Type": "Movie",
+            "Name": "Title",
+            "Overview": "A & B",
+            "ProviderIds": {"Tmdb": "1"},
+        }
 
     def test_unique(self):
         row = {"name": "film", "library_path": str(self.root)}
@@ -55,7 +55,7 @@ class Tests(unittest.TestCase):
         )
 
     def test_ambiguous(self):
-        remote = dict(CollectionType="movies", Locations=["/media/films"])
+        remote = {"CollectionType": "movies", "Locations": ["/media/films"]}
         self.assertFalse(
             list(
                 library.bindings([remote], ["/a/films", "/b/films"], [Path("/a/films")])
@@ -97,7 +97,8 @@ class Tests(unittest.TestCase):
         self.side.write_bytes(self.raw.replace(b"Original", b"Edited"))
         with self.assertRaises(ValueError):
             engine.commit(
-                self.root, Mock(return_value=[self.x]),
+                self.root,
+                Mock(return_value=[self.x]),
                 self.x,
                 self.side,
                 self.raw,
