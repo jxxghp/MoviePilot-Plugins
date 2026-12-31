@@ -1,0 +1,20 @@
+{
+  "name": "moviepilot-cloudarchivetransfer-plugin",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "vue": "^3.5.13",
+    "vuetify": "3.7.3"
+  },
+  "devDependencies": {
+    "@originjs/vite-plugin-federation": "^1.4.1",
+    "@vitejs/plugin-vue": "^5.0.4",
+    "postcss-nesting": "^12.1.5",
+    "vite": "^5.4.11",
+    "vite-plugin-css-injected-by-js": "^3.5.2"
+  }
+}
