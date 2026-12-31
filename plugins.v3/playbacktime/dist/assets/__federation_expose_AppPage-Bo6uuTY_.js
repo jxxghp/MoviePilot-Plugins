@@ -1,0 +1,1 @@
+import{importShared as r}from"./__federation_fn_import-E6wRZccp.js";import o from"./__federation_expose_Page-CEiwDs-0.js";const{mergeProps:t,openBlock:a,createBlock:p}=await r("vue"),m={__name:"AppPage",setup(c){return(e,n)=>(a(),p(o,t(e.$attrs,{standalone:""}),null,16))}};export{m as default};
