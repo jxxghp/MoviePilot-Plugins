@@ -3,5 +3,5 @@ import Page from './Page.vue'
 </script>
 
 <template>
-  <Page v-bind="$attrs" />
+  <Page v-bind="$attrs" standalone />
 </template>

@@ -4,7 +4,7 @@
     "description": "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。",
     "labels": "媒体库,家庭,播放",
     "version": "1.0.0",
-    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/PlaybackTime.png",
+    "icon": "PlaybackTime.png",
     "author": "jxxghp",
     "level": 1,
     "system_version": ">=3.4.3,<4",

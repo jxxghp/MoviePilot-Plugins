@@ -27,7 +27,7 @@ class PlaybackTime(_PluginBase):
     plugin_desc = (
         "按成员限制本地媒体库播放时段、时段额度和每日额度，查看用量并停止播放。"
     )
-    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/PlaybackTime.png"
+    plugin_icon = "PlaybackTime.png"
     plugin_version = "1.0.0"
     plugin_author = "jxxghp"
     author_url = "https://github.com/jxxghp"
