@@ -5,10 +5,11 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from app.api.dependencies import auth
 from app.application.playbackcontrol import LocalPlaybackControl, PlaybackDenied
 from app.plugins.playbacktime import PlaybackTime
 from app.plugins.playbacktime.policy import Ledger, Rule, Window
-from app.sdk import playback, playback_admin
+from app.sdk import playback
 from app.sdk.playback import PlaybackContext, PlaybackRequest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -112,10 +113,8 @@ def test_admin_and_runtime(tmp_path, monkeypatch):
             for i in (1, 7, 8, 9)
         ]
 
-    app.dependency_overrides[playback_admin.get_current_active_superuser_async] = (
-        lambda: actor
-    )
-    app.dependency_overrides[playback_admin.get_user_service] = lambda: SimpleNamespace(
+    app.dependency_overrides[auth.get_current_active_superuser_async] = lambda: actor
+    app.dependency_overrides[auth.get_user_service] = lambda: SimpleNamespace(
         list=members
     )
     with TestClient(app) as client:
