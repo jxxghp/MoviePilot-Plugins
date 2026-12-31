@@ -7,7 +7,7 @@
     "icon": "PlaybackTime.png",
     "author": "jxxghp",
     "level": 1,
-    "system_version": ">=3.4.3,<4",
+    "system_version": ">=3.4.2,<4",
     "history": {
       "v1.0.0": "支持本地成员的每周播放时段、单时段与每日额度、在线停播和管理审计。"
     },
