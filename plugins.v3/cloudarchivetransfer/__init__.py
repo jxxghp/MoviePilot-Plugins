@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -41,7 +44,18 @@ VIDEO_EXTS = frozenset(ext.lower() for ext in (getattr(settings, "RMT_MEDIAEXT",
 # 支持秒传预检的目标存储类型（宿主 115 实现提供 open/upload/init 接口）
 U115_STORAGE_TYPE = "u115"
 # 运行日志保留条数上限，页面按需读取最近若干条
-LOG_LIMIT = 80
+LOG_LIMIT = 300
+# 秒传预检并发度：预检只读文件 + 调用一次初始化接口，并发可以显著缩短整批耗时
+RAPID_BATCH = 4
+# 页面「上传队列」最多展示的文件数，避免大库把状态撑爆
+TASK_FILE_LIMIT = 300
+# 运行中状态落盘节流间隔（秒），任务结束时会强制落盘
+STATE_SAVE_INTERVAL = 2.0
+# 手动中断后自动任务（定时扫描 / 整理完成事件）的静默时长（秒），期间只有手动操作才会再启动任务
+AUTO_SUPPRESS_SECONDS = 900
+# TMDB 季信息缓存时长与失败退避时长（秒）
+SEASON_CACHE_TTL = 6 * 3600
+SEASON_FAIL_BACKOFF = 600
 # 单次预检最多检查的文件数，避免超大目录把页面请求拖死
 PRECHECK_FILE_LIMIT = 200
 # 手动浏览/上传时向下展开目录的最大层数
@@ -93,7 +107,7 @@ class CloudArchiveTransfer(_PluginBase):
     )
     plugin_icon = "clouddisk.png"
     plugin_color = "#1565C0"
-    plugin_version = "2.0.0"
+    plugin_version = "2.1.0"
     plugin_author = "local"
     author_url = ""
     plugin_config_prefix = "cloudarchivetransfer_"
@@ -123,6 +137,16 @@ class CloudArchiveTransfer(_PluginBase):
         self._stop = threading.Event()
         self._task: Dict[str, Any] = {}
         self._task_seq = 0
+        # 排队任务：前一个任务结束（或宿主重启前的页面连续操作）后按顺序执行
+        self._queue: List[Dict[str, Any]] = []
+        self._queue_lock = threading.Lock()
+        self._queue_seq = 0
+        # 当前任务的上传队列明细（按目录分组），只放内存，随任务重置
+        self._task_files: List[Dict[str, Any]] = []
+        self._task_truncated = False
+        self._last_state_save = 0.0
+        self._suppress_until = 0.0
+        self._season_cache: Dict[Any, Tuple[float, Optional[Dict[str, Any]]]] = {}
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """
@@ -154,6 +178,7 @@ class CloudArchiveTransfer(_PluginBase):
             f"115 网盘秒传助手 配置已加载，启用状态：{self._cfg['enabled']}，"
             f"秒传重试间隔：{self._cfg['retry_interval_minutes']} 分钟"
         )
+        self._sync_baseline_on_config()
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -235,6 +260,27 @@ class CloudArchiveTransfer(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "把条目移出待重试队列",
+            },
+            {
+                "path": "/pending/clear",
+                "endpoint": self.api_pending_clear,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空待重试队列",
+            },
+            {
+                "path": "/baseline/rebuild",
+                "endpoint": self.api_baseline_rebuild,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "把当前源目录内容重建为增量基线",
+            },
+            {
+                "path": "/logs/clear",
+                "endpoint": self.api_logs_clear,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空运行日志",
             },
             {
                 "path": "/task/stop",
@@ -360,26 +406,40 @@ class CloudArchiveTransfer(_PluginBase):
             now = fire + timedelta(seconds=1)
         return result
 
+    def _auto_suppressed(self) -> bool:
+        """手动中断后的静默期内不启动自动任务，避免「中断了却还在传」。"""
+        return time.monotonic() < getattr(self, "_suppress_until", 0.0)
+
     def _scheduled_scan(self, trigger: str = "定时") -> None:
-        """定时触发扫描；已有任务在跑时跳过本次。"""
+        """定时触发扫描；已有任务在跑或刚被手动中断时跳过本次。"""
         if not self.get_state():
             return
-        if not self._launch("scan", f"定时扫描（{trigger}）", False, lambda: self._scan_body(trigger)):
+        if self._auto_suppressed():
+            logger.info("115 网盘秒传助手 刚被手动中断，跳过本次自动扫描")
+            return
+        if self._launch(
+            "scan", f"定时扫描（{trigger}）", False, lambda: self._scan_body(trigger),
+            queue_allowed=False,
+        ) == "busy":
             logger.info("115 网盘秒传助手 已有任务在运行，跳过本次定时扫描")
 
     def _scheduled_retry(self, trigger: str = "秒传重试") -> None:
         """定时复查待重试队列，可秒传的自动补传。"""
         if not self.get_state():
             return
+        if self._auto_suppressed():
+            logger.debug("115 网盘秒传助手 刚被手动中断，跳过本次自动复查")
+            return
         keys = self._pending_keys()
         if not keys:
             return
-        if not self._launch(
+        if self._launch(
             "retry",
             f"秒传重试（{trigger}）",
             False,
             lambda: self._retry_body(keys, [], False, trigger=trigger),
-        ):
+            queue_allowed=False,
+        ) == "busy":
             logger.debug("115 网盘秒传助手 已有任务在运行，跳过本次秒传重试")
 
     @eventmanager.register(EventType.TransferComplete)
@@ -402,6 +462,9 @@ class CloudArchiveTransfer(_PluginBase):
         source_root = str(self._cfg.get("source_path") or "").rstrip("/")
         if path and source_root and not str(path).startswith(source_root):
             return
+        if self._auto_suppressed():
+            logger.info("115 网盘秒传助手 刚被手动中断，跳过整理后的自动扫描")
+            return
         add_plugin_once_job(
             self.__class__.__name__,
             "CloudArchiveTransferDebounce",
@@ -413,20 +476,54 @@ class CloudArchiveTransfer(_PluginBase):
 
     # ====================== 任务框架 ======================
 
-    def _launch(self, kind: str, label: str, force: bool, target: Callable[[], None]) -> bool:
+    def _launch(
+        self,
+        kind: str,
+        label: str,
+        force: bool,
+        target: Callable[[], None],
+        queue_allowed: bool = True,
+    ) -> str:
         """
-        在后台线程启动一个任务，同一时刻只允许一个任务运行。
+        启动任务；已有任务在运行时按需排队，排队任务在当前任务结束后依次执行。
 
         :param kind: 任务类型（scan/retry/manual）
         :param label: 展示给页面的任务名称
         :param force: 是否为强制上传（跳过秒传预检）
         :param target: 实际执行的任务体
-        :return: 是否成功启动
+        :param queue_allowed: 忙时是否排队；定时任务传 False 保持「忙则跳过」
+        :return: started / queued:N / busy
         """
+        with self._queue_lock:
+            if not self._task_lock.locked() and not self._queue:
+                self._start_task(kind, label, force, target)
+                return "started"
+            if not queue_allowed:
+                return "busy"
+            self._queue_seq += 1
+            self._queue.append(
+                {
+                    "id": self._queue_seq,
+                    "kind": kind,
+                    "label": label,
+                    "force": force,
+                    "target": target,
+                }
+            )
+            position = len(self._queue)
+            logger.info(f"115 网盘秒传助手 {label} 已加入执行队列，排第 {position} 位")
+            return f"queued:{position}"
+
+    def _start_task(
+        self, kind: str, label: str, force: bool, target: Callable[[], None]
+    ) -> None:
+        """真正启动一个任务线程（调用方需保证当前没有运行中的任务）。"""
         if not self._task_lock.acquire(blocking=False):
-            return False
+            return
         self._stop.clear()
         self._task_seq += 1
+        self._task_files = []
+        self._task_truncated = False
         self._task = {
             "id": self._task_seq,
             "kind": kind,
@@ -446,7 +543,7 @@ class CloudArchiveTransfer(_PluginBase):
         }
 
         def _runner() -> None:
-            """执行任务体，结束后统一释放互斥锁并落状态。"""
+            """执行任务体，结束后统一释放互斥锁、落状态并取出下一个排队任务。"""
             try:
                 target()
             except Exception as exc:  # noqa: BLE001 - 任务失败只记录，不向线程外抛出
@@ -454,12 +551,21 @@ class CloudArchiveTransfer(_PluginBase):
                 self._task_add(failed=1)
                 self._task_set(note=f"任务异常：{exc}")
             finally:
-                self._task_set(running=False, current="", finished=self._now())
+                self._task_set(running=False, stopping=False, current="", finished=self._now())
                 self._stop.clear()
                 self._task_lock.release()
+                self._drain_queue()
 
         threading.Thread(target=_runner, daemon=True, name=f"CloudArchiveTransfer-{kind}").start()
-        return True
+
+    def _drain_queue(self) -> None:
+        """当前任务结束后按入队顺序启动下一个任务。"""
+        with self._queue_lock:
+            if self._task_lock.locked() or not self._queue:
+                return
+            item = self._queue.pop(0)
+        logger.info(f"115 网盘秒传助手 开始执行排队任务：{item['label']}")
+        self._start_task(item["kind"], item["label"], item["force"], item["target"])
 
     def _task_set(self, **kwargs: Any) -> None:
         """更新当前任务字段。"""
@@ -480,9 +586,14 @@ class CloudArchiveTransfer(_PluginBase):
                 self._task[key] = int(self._task.get(key) or 0) + value
 
     def _task_snapshot(self) -> Dict[str, Any]:
-        """返回当前任务快照，供页面轮询展示进度。"""
+        """返回当前任务快照（含排队情况），供页面轮询展示进度。"""
         task = dict(self._task) if isinstance(self._task, dict) else {}
         task["busy"] = self._task_lock.locked()
+        task["files"] = [dict(group) for group in getattr(self, "_task_files", [])]
+        task["files_truncated"] = bool(getattr(self, "_task_truncated", False))
+        with self._queue_lock:
+            task["queued"] = len(self._queue)
+            task["queue"] = [str(item.get("label") or "") for item in self._queue]
         return task
 
     def _stop_requested(self) -> bool:
@@ -493,6 +604,74 @@ class CloudArchiveTransfer(_PluginBase):
         return True
 
     # ====================== 扫描与搬运 ======================
+
+    def _baseline_snapshot(self, root: Path) -> Dict[str, int]:
+        """记录源目录当前全部文件（相对路径 → 字节数），作为「存量」基线。"""
+        files: Dict[str, int] = {}
+        for current, dirs, names in os.walk(root):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            base = Path(current)
+            for name in names:
+                if name.startswith("."):
+                    continue
+                path = base / name
+                try:
+                    files[path.relative_to(root).as_posix()] = path.stat().st_size
+                except OSError:
+                    continue
+        return files
+
+    def _ensure_baseline(self, state: Dict[str, Any], root: Path) -> Tuple[Dict[str, int], bool]:
+        """
+        取得增量基线，缺失或源目录变化时按当前内容重建。
+
+        :return: (基线文件表, 是否本次新建)
+        """
+        source = str(root)
+        baseline = state.get("baseline") if isinstance(state.get("baseline"), dict) else {}
+        files = baseline.get("files")
+        if baseline.get("source") == source and isinstance(files, dict) and files:
+            return {str(key): int(value or 0) for key, value in files.items()}, False
+        snapshot = self._baseline_snapshot(root)
+        state["baseline"] = {"source": source, "time": self._now(), "files": snapshot}
+        return snapshot, True
+
+    def _sync_baseline_on_config(self) -> None:
+        """
+        配置生效（保存/启用）时立刻同步增量基线。
+
+        首次配置或源目录变化就按当前内容重建基线，保证「保存后立即运行」也只处理之后的新增；
+        源目录未变化时保留原基线，避免每次保存设置都把期间的增量吞掉。
+        """
+        source = str(self._cfg.get("source_path") or "").strip()
+        if not source:
+            return
+        root = Path(source).expanduser()
+        if not root.is_dir():
+            return
+        state = self._load_state()
+        files, created = self._ensure_baseline(state, root)
+        if not created:
+            return
+        self._record(
+            state, "基线", str(root), True,
+            f"配置生效，已记录现有 {len(files)} 个文件，之后只处理新增内容",
+        )
+        self._save_state(state)
+        logger.info(
+            f"115 网盘秒传助手 配置生效，已建立增量基线（{len(files)} 个文件），存量不参与搬运"
+        )
+
+    def _is_new_file(self, file: Path) -> bool:
+        """只有基线之后才出现的文件才算新增，存量文件不参与搬运。"""
+        root = getattr(self, "_baseline_root", None)
+        if root is None:
+            return True
+        try:
+            relative = file.relative_to(root).as_posix()
+        except ValueError:
+            return True
+        return relative not in getattr(self, "_baseline_files", {})
 
     def _scan_body(self, trigger: str) -> None:
         """扫描源目录并搬运新增内容，统计结果写入 state.last_run。"""
@@ -509,19 +688,35 @@ class CloudArchiveTransfer(_PluginBase):
                 if (self._cfg.get("enable_tv_completed") or self._cfg.get("enable_tv_incomplete"))
                 else []
             )
-            self._task_set(total=len(movies) + len(seasons))
+            baseline_files, created = self._ensure_baseline(state, root)
+            self._baseline_root = root
+            self._baseline_files = baseline_files
+            if created:
+                self._save_state(state)
+                self._record(
+                    state, "基线", str(root), True,
+                    f"已记录现有 {len(baseline_files)} 个文件，之后只处理新增内容",
+                )
+                state["last_run"] = {
+                    "time": started, "trigger": trigger, **stats, "baseline": len(baseline_files),
+                }
+                self._save_state(state)
+                logger.info(
+                    f"115 网盘秒传助手 已建立增量基线（{len(baseline_files)} 个文件），"
+                    "本次只记录存量、不上传"
+                )
+                return
+            self._task_set(total=self._estimate_scan_files(movies, seasons))
             notifications: Dict[str, Dict[str, Any]] = {}
             for movie in movies:
                 if self._stop_requested():
                     break
                 self._process_movie(state, stats, movie, notifications)
-                self._task_add(processed=1)
                 self._save_state(state)
             for season in seasons:
                 if self._stop_requested():
                     break
                 self._process_season(state, stats, season, notifications)
-                self._task_add(processed=1)
                 self._save_state(state)
             state["last_run"] = {"time": started, "trigger": trigger, **stats}
             self._save_state(state)
@@ -535,6 +730,23 @@ class CloudArchiveTransfer(_PluginBase):
             self._record(state, "扫描", trigger, False, f"扫描中断：{exc}")
             self._save_state(state)
             logger.error(f"115 网盘秒传助手 扫描失败：{exc}")
+
+    def _estimate_scan_files(
+        self, movies: Sequence[Dict[str, Any]], seasons: Sequence[Dict[str, Any]]
+    ) -> int:
+        """统计本次扫描真正要处理的增量文件数，让页面进度条按实际工作量推进。"""
+        total = 0
+        for movie in movies:
+            for file in self._uploadable_files(Path(movie["path"])):
+                if self._is_new_file(file):
+                    total += 1
+        for season in seasons:
+            episodes = season.get("episodes") or {}
+            for paths in episodes.values():
+                for file in paths:
+                    if self._is_new_file(file):
+                        total += 1
+        return total
 
     def _process_movie(
         self,
@@ -554,7 +766,9 @@ class CloudArchiveTransfer(_PluginBase):
             return
         record = self._done_record(state, key, "电影", title)
         uploaded = self._record_files(record)
-        missing = [file for file in files if file.name not in uploaded]
+        missing = [
+            file for file in files if file.name not in uploaded and self._is_new_file(file)
+        ]
         if not missing:
             stats["skipped"] += 1
             return
@@ -620,12 +834,24 @@ class CloudArchiveTransfer(_PluginBase):
             "folder": str(folder),
         }
 
+        # 没有新增文件就直接跳过：不再为全库每个季目录查询 TMDB（扫描只遍历目录，不发网络请求）
+        new_files = [
+            file for paths in episodes.values() for file in paths
+            if file.name not in uploaded and self._is_new_file(file)
+        ]
+        if not new_files:
+            stats["skipped"] += 1
+            return
+
         # 已完结季：不再查 TMDB，只补传后续新增的文件（例如新加入的版本）
         if record.get("completed"):
             if not self._cfg.get("enable_tv_completed"):
                 stats["skipped"] += 1
                 return
-            missing = [file for file in self._uploadable_files(folder) if file.name not in uploaded]
+            missing = [
+                file for file in self._uploadable_files(folder)
+                if file.name not in uploaded and self._is_new_file(file)
+            ]
             if not missing:
                 stats["skipped"] += 1
                 return
@@ -646,7 +872,9 @@ class CloudArchiveTransfer(_PluginBase):
                 stats["skipped"] += 1
                 return
             files = self._uploadable_files(folder)
-            missing = [file for file in files if file.name not in uploaded]
+            missing = [
+                file for file in files if file.name not in uploaded and self._is_new_file(file)
+            ]
             if not missing:
                 self._finish_season(state, key, title, local_numbers)
                 stats["skipped"] += 1
@@ -659,14 +887,9 @@ class CloudArchiveTransfer(_PluginBase):
         if not self._cfg.get("enable_tv_incomplete"):
             stats["skipped"] += 1
             return
-        files = [path for paths in episodes.values() for path in paths]
-        missing = [file for file in files if file.name not in uploaded]
         self._sync_season_episodes(record, episodes, uploaded)
-        if not missing:
-            stats["skipped"] += 1
-            return
         self._upload_unit(
-            state, stats, key, title, folder, meta, record, missing, uploaded,
+            state, stats, key, title, folder, meta, record, new_files, uploaded,
             episodes=episodes, complete_season=False, notifications=notifications,
         )
 
@@ -818,45 +1041,135 @@ class CloudArchiveTransfer(_PluginBase):
         failed_names: List[str] = []
         held: List[str] = []
         pending_files = list(files)
-        for index, file in enumerate(pending_files):
+        group = self._task_group(meta, pending_files)
+        stopped = False
+        # 分批并发预检：批内并发，批间保留「遇到不可秒传立即中断」的语义
+        for start in range(0, len(pending_files), RAPID_BATCH):
             if self._stop_requested():
-                logger.info("115 网盘秒传助手 收到中断指令，停止处理后续文件")
+                logger.info("115 网盘秒传助手 收到中断指令，停止预检后续文件")
                 self._task_set(note="已被手动中断")
+                stopped = True
                 break
-            self._task_set(current=file.name)
-            if not force:
-                verdict = self._rapid_status(file, target_dir)
-                state_name = str(verdict.get("state") or "unknown")
-                if state_name == "miss":
-                    if not abort_on_miss:
-                        # 多版本电影：不同版本各自独立，一个不可秒传不影响其它版本
-                        self._pending_add(state, meta, file, "暂不可秒传")
-                        held.append(file.name)
-                        self._task_add(held=1)
-                        self._save_state(state)
-                        continue
-                    self._pending_add(state, meta, file, "暂不可秒传，本条目已中断")
-                    rest = pending_files[index + 1:]
-                    for rest_file in rest:
-                        self._pending_add(state, meta, rest_file, "条目已中断，等待重试")
-                    held.extend([file.name] + [item.name for item in rest])
-                    self._task_add(held=1 + len(rest))
-                    self._task_set(note="不可秒传，已中断该条目并记入待重试")
-                    self._save_state(state)
+            batch = pending_files[start:start + RAPID_BATCH]
+            verdicts = {} if force else self._rapid_batch(batch, target_dir)
+            for offset, file in enumerate(batch):
+                index = start + offset
+                if self._stop_requested():
+                    logger.info("115 网盘秒传助手 收到中断指令，停止处理后续文件")
+                    self._task_set(note="已被手动中断")
+                    stopped = True
                     break
-                if state_name in ("off", "unavailable", "unknown"):
-                    logger.debug(
-                        f"115 网盘秒传助手 {file.name} 秒传预检无结论：{verdict.get('reason')}，直接上传"
-                    )
-            if self._upload_file(file, target_dir):
-                ok_names.append(file.name)
-                self._pending_drop(state, str(meta.get("key") or ""), [file.name])
-                self._task_add(uploaded=1)
-            else:
-                failed_names.append(file.name)
-                self._task_add(failed=1)
-            self._save_state(state)
+                self._task_set(current=file.name)
+                self._task_file_update(group, file.name, "upload")
+                if not force:
+                    verdict = verdicts.get(file.name) or {"state": "unknown", "reason": "未预检"}
+                    state_name = str(verdict.get("state") or "unknown")
+                    if state_name == "miss":
+                        if not abort_on_miss:
+                            # 多版本电影：不同版本各自独立，一个不可秒传不影响其它版本
+                            self._pending_add(state, meta, file, "暂不可秒传")
+                            held.append(file.name)
+                            self._task_add(held=1, processed=1)
+                            self._task_file_update(group, file.name, "held", "不可秒传，已入队")
+                            self._save_state_throttled(state, force=True)
+                            continue
+                        self._pending_add(state, meta, file, "暂不可秒传，本条目已中断")
+                        rest = pending_files[index + 1:]
+                        for rest_file in rest:
+                            self._pending_add(state, meta, rest_file, "条目已中断，等待重试")
+                        held.extend([file.name] + [item.name for item in rest])
+                        self._task_add(held=1 + len(rest), processed=1 + len(rest))
+                        self._task_set(note="不可秒传，已中断该条目并记入待重试")
+                        self._task_file_update(group, file.name, "held", "不可秒传，整条中断")
+                        for rest_file in rest:
+                            self._task_file_update(group, rest_file.name, "held", "条目已中断")
+                        self._save_state_throttled(state, force=True)
+                        stopped = True
+                        break
+                    if state_name in ("off", "unavailable", "unknown"):
+                        logger.debug(
+                            f"115 网盘秒传助手 {file.name} 秒传预检无结论：{verdict.get('reason')}，直接上传"
+                        )
+                if self._upload_file(file, target_dir):
+                    ok_names.append(file.name)
+                    self._pending_drop(state, str(meta.get("key") or ""), [file.name])
+                    self._task_add(uploaded=1, processed=1)
+                    self._task_file_update(group, file.name, "ok")
+                else:
+                    failed_names.append(file.name)
+                    self._task_add(failed=1, processed=1)
+                    self._task_file_update(group, file.name, "fail", "上传失败")
+                self._save_state_throttled(state)
+            if stopped:
+                break
+        self._save_state(state)
         return ok_names, failed_names, held
+
+    def _rapid_batch(
+        self, files: Sequence[Path], target_dir: Any
+    ) -> Dict[str, Dict[str, Any]]:
+        """并发预检一小批文件，返回「文件名 → 预检结论」。"""
+        if len(files) == 1:
+            return {files[0].name: self._rapid_status(files[0], target_dir)}
+        result: Dict[str, Dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(RAPID_BATCH, len(files))) as pool:
+            futures = {pool.submit(self._rapid_status, file, target_dir): file for file in files}
+            for future, file in futures.items():
+                try:
+                    result[file.name] = future.result()
+                except Exception as exc:  # noqa: BLE001 - 单个文件预检异常不影响整批
+                    result[file.name] = {"state": "unknown", "reason": f"预检异常：{exc}"}
+        return result
+
+    def _task_group(
+        self, meta: Dict[str, Any], files: Sequence[Path]
+    ) -> Optional[Dict[str, Any]]:
+        """为当前条目建立一条队列分组，供页面按目录查看上传进度。"""
+        if not hasattr(self, "_task_files"):
+            self._task_files = []
+        if not hasattr(self, "_task_truncated"):
+            self._task_truncated = False
+        tracked = sum(len(group["files"]) for group in self._task_files)
+        if tracked >= TASK_FILE_LIMIT:
+            self._task_truncated = True
+            return None
+        folder = str(meta.get("folder") or "")
+        group: Dict[str, Any] = {
+            "title": str(meta.get("title") or Path(folder).name or ""),
+            "kind": str(meta.get("kind") or ""),
+            "folder": folder,
+            "size": 0,
+            "files": [],
+        }
+        total_size = 0
+        for file in files:
+            if tracked + len(group["files"]) >= TASK_FILE_LIMIT:
+                self._task_truncated = True
+                break
+            try:
+                size = file.stat().st_size
+            except OSError:
+                size = 0
+            total_size += size
+            group["files"].append(
+                {"name": file.name, "size": size, "state": "wait", "reason": ""}
+            )
+        group["size"] = total_size
+        self._task_files.append(group)
+        return group
+
+    @staticmethod
+    def _task_file_update(
+        group: Optional[Dict[str, Any]], name: str, state: str, reason: str = ""
+    ) -> None:
+        """更新队列里单个文件的状态（wait/precheck/upload/ok/held/fail）。"""
+        if not group:
+            return
+        for item in group["files"]:
+            if item["name"] == name:
+                item["state"] = state
+                item["reason"] = reason
+                return
 
     def _upload_file(self, path: Path, target_dir: Any) -> bool:
         """
@@ -903,25 +1216,74 @@ class CloudArchiveTransfer(_PluginBase):
             if not folder or not folder.fileid:
                 return {"state": "unknown", "reason": "无法获取目标目录标识"}
             file_sha1, file_preid = pan._calc_upload_sha1(path)
-            resp = pan._request_api(
-                "POST",
-                "/open/upload/init",
-                data={
-                    "file_name": path.name,
-                    "file_size": size,
-                    "target": f"U_1_{folder.fileid}",
-                    "fileid": file_sha1,
-                    "preid": file_preid,
-                },
-            )
+            self._share_rapid_hashes(pan, path, file_sha1, file_preid)
+            payload = {
+                "file_name": path.name,
+                "file_size": size,
+                "target": f"U_1_{folder.fileid}",
+                "fileid": file_sha1,
+                "preid": file_preid,
+            }
+            data = self._rapid_init(pan, payload)
+            if data is None:
+                return {"state": "unknown", "reason": "上传初始化接口无有效响应"}
+            if data.get("status") == 2:
+                return {"state": "hit", "reason": "", "size": size}
+            # 115 对部分文件要求先做区间内容校验（code 700/701），校验通过同样可能是秒传
+            if data.get("code") in (700, 701) and data.get("sign_check"):
+                payload.update(
+                    {
+                        "pick_code": data.get("pick_code"),
+                        "sign_key": data.get("sign_key"),
+                        "sign_val": self._rapid_sign_value(path, str(data.get("sign_check"))),
+                    }
+                )
+                confirm = self._rapid_init(pan, payload)
+                if confirm is not None and confirm.get("status") == 2:
+                    return {"state": "hit", "reason": "", "size": size}
         except Exception as exc:  # noqa: BLE001 - 预检失败不影响后续流程
             return {"state": "unknown", "reason": f"预检异常：{exc}"}
+        return {"state": "miss", "reason": "115 云端没有相同内容的文件，需真实上传"}
+
+    @staticmethod
+    def _share_rapid_hashes(pan: Any, path: Path, file_sha1: str, file_preid: str) -> None:
+        """把预检算出的摘要写进 115 上传缓存，正式上传时不必再整文件读一遍。"""
+        try:
+            from app.modules.filemanager.storages.u115 import U115UploadFileIdentity
+
+            identity = U115UploadFileIdentity.of(path)
+            if U115UploadFileIdentity.of(path) == identity:
+                pan._upload_state().save_hashes(identity, file_sha1, file_preid)
+        except Exception as exc:  # noqa: BLE001 - 宿主缓存不可用时退回原流程
+            logger.debug(f"115 网盘秒传助手 复用预检摘要失败：{exc}")
+
+    @staticmethod
+    def _rapid_init(pan: Any, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """调用 115 上传初始化接口，成功时返回 data 字段，接口异常返回 None。"""
+        resp = pan._request_api("POST", "/open/upload/init", data=payload)
         if not isinstance(resp, dict) or not resp.get("state"):
-            return {"state": "unknown", "reason": "上传初始化接口无有效响应"}
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        if data.get("status") == 2:
-            return {"state": "hit", "reason": "", "size": size}
-        return {"state": "miss", "reason": "", "size": size}
+            return None
+        data = resp.get("data")
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _rapid_sign_value(path: Path, sign_check: str) -> str:
+        """按 115 指定的闭区间字节范围计算内容摘要，用于二次校验。"""
+        start_text, _, end_text = sign_check.partition("-")
+        start = int(start_text)
+        end = int(end_text)
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            chunk = handle.read(end - start + 1)
+        return hashlib.sha1(chunk).hexdigest().upper()
+
+    def _rapid_probe(self) -> Dict[str, Any]:
+        """报告秒传预检能力，便于页面判断「未命中」结论是否可信。"""
+        if self._target_type() != U115_STORAGE_TYPE:
+            return {"available": False, "reason": "目标存储不是 115，预检不可用，文件会直接上传"}
+        if self._rapid_pan() is None:
+            return {"available": False, "reason": "115 上传模块不可用，文件会直接上传"}
+        return {"available": True, "reason": "上传前会先用 115 初始化接口判断能否秒传"}
 
     def _rapid_pan(self) -> Optional[Any]:
         """按目标存储实例取得支持秒传预检的 115 客户端，其他存储返回 None。"""
@@ -1283,7 +1645,10 @@ class CloudArchiveTransfer(_PluginBase):
         record = (state.get("done") or {}).get(key)
         uploaded = self._record_files(record) if isinstance(record, dict) else set()
         seen = {str(name) for name in known} | uploaded
-        return [file.name for file in self._uploadable_files(path) if file.name not in seen]
+        return [
+            file.name for file in self._uploadable_files(path)
+            if file.name not in seen and self._is_new_file(file)
+        ]
 
     # ====================== 重试与强制上传 ======================
 
@@ -1648,18 +2013,32 @@ class CloudArchiveTransfer(_PluginBase):
         :return: 季详情字典；查询失败时返回 None
         """
         api_key = str(self._cfg.get("tmdb_api_key") or "").strip()
+        key = (str(tmdb_id), int(season_number))
+        cache = getattr(self, "_season_cache", None)
+        if cache is None:
+            cache = self._season_cache = {}
+        now = time.monotonic()
+        cached = cache.get(key)
+        if cached and now < cached[0]:
+            return cached[1]
+
+        detail: Optional[Dict[str, Any]] = None
         if api_key:
             detail = self._fetch_tmdb_season(tmdb_id, season_number, api_key)
-            if isinstance(detail, dict):
-                return detail
-            logger.warning(
-                f"115 网盘秒传助手 使用自定义 TMDB API Key 查询 {tmdb_id} S{season_number} 失败，回退宿主 TMDB 查询"
-            )
-        try:
-            return self.chain.tmdb_info(int(tmdb_id), MediaType.TV, season_number) or {}
-        except Exception as exc:  # noqa: BLE001 - 外部查询失败按未知处理
-            logger.warning(f"115 网盘秒传助手 查询 TMDB {tmdb_id} S{season_number} 失败：{exc}")
-            return None
+            if not isinstance(detail, dict):
+                logger.warning(
+                    f"115 网盘秒传助手 使用自定义 TMDB API Key 查询 {tmdb_id} S{season_number} 失败，回退宿主 TMDB 查询"
+                )
+        if not isinstance(detail, dict):
+            try:
+                detail = self.chain.tmdb_info(int(tmdb_id), MediaType.TV, season_number) or {}
+            except Exception as exc:  # noqa: BLE001 - 外部查询失败按未知处理
+                logger.warning(f"115 网盘秒传助手 查询 TMDB {tmdb_id} S{season_number} 失败：{exc}")
+                detail = None
+        # 成功结果缓存较久，失败只短暂退避，避免反复失败刷屏与触发限流
+        ttl = SEASON_CACHE_TTL if isinstance(detail, dict) and detail else SEASON_FAIL_BACKOFF
+        cache[key] = (now + ttl, detail)
+        return detail
 
     @staticmethod
     def _fetch_tmdb_season(
@@ -1832,6 +2211,19 @@ class CloudArchiveTransfer(_PluginBase):
             merged[key] = str(merged.get(key) or "")
         return merged
 
+    def _baseline_summary(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """返回增量基线摘要，页面据此展示「从什么时候开始算新增」。"""
+        baseline = state.get("baseline") if isinstance(state.get("baseline"), dict) else {}
+        files = baseline.get("files") if isinstance(baseline.get("files"), dict) else {}
+        source = str(baseline.get("source") or "")
+        current = str(Path(str(self._cfg.get("source_path") or "")).expanduser())
+        return {
+            "time": str(baseline.get("time") or ""),
+            "source": source,
+            "count": len(files),
+            "matches": bool(source) and source == current,
+        }
+
     @staticmethod
     def _pending_config_summary(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """把暂存的上一轮配置整理成页面确认用的摘要。"""
@@ -1943,9 +2335,8 @@ class CloudArchiveTransfer(_PluginBase):
         state = self.get_data("state") or {}
         if not isinstance(state, dict):
             state = {}
-        # 旧版本记录过首次运行基线，2.0 起改为文件级去重，不再需要
-        for legacy in ("baseline", "baseline_ready"):
-            state.pop(legacy, None)
+        # 旧版本记录过首次运行标记，2.0 起基线改用文件级快照，旧标记不再需要
+        state.pop("baseline_ready", None)
         state.setdefault("done", {})
         state.setdefault("log", [])
         state.setdefault("last_run", {})
@@ -1958,6 +2349,14 @@ class CloudArchiveTransfer(_PluginBase):
             self.save_data("state", state)
         except Exception as exc:  # noqa: BLE001 - 状态写入失败只记录
             logger.warning(f"115 网盘秒传助手 保存状态失败：{exc}")
+
+    def _save_state_throttled(self, state: Dict[str, Any], force: bool = False) -> None:
+        """运行中按间隔落盘，避免每个文件都写整份状态拖慢上传。"""
+        now = time.monotonic()
+        if not force and now - self._last_state_save < STATE_SAVE_INTERVAL:
+            return
+        self._last_state_save = now
+        self._save_state(state)
 
     def _purge_state(self) -> None:
         """清空运行状态：已搬运记录、待重试队列、日志与上次运行结果。"""
@@ -2298,6 +2697,8 @@ class CloudArchiveTransfer(_PluginBase):
                 "schedules": schedules,
                 "logs": logs,
                 "notify_hint": notify_hint,
+                "rapid": self._rapid_probe(),
+                "baseline": self._baseline_summary(state),
                 "pending_config": self._pending_config_summary(state),
             }
         )
@@ -2436,21 +2837,24 @@ class CloudArchiveTransfer(_PluginBase):
             if path is None:
                 return self._fail(f"路径不在源目录内或不存在：{value}")
             resolved.append(path)
-        if self._task_lock.locked():
-            return self._fail("当前已有任务在运行，请等待完成或先中断")
         label = "手动强制上传" if force else "手动秒传上传"
-        if not self._launch("manual", label, force, lambda: self._manual_body(resolved, force)):
+        outcome = self._launch("manual", label, force, lambda: self._manual_body(resolved, force))
+        if outcome == "busy":
             return self._fail("当前已有任务在运行，请等待完成或先中断")
-        return self._ok({"paths": [str(path) for path in resolved]}, f"已开始：{label}")
+        message = f"已开始：{label}"
+        if outcome.startswith("queued:"):
+            message = f"{label} 已加入队列，排第 {outcome.split(':', 1)[1]} 位"
+        return self._ok({"paths": [str(path) for path in resolved], "queued": outcome}, message)
 
     def api_scan(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """接口：立即扫描一次源目录。"""
         if not self.get_state():
             return self._fail("插件未启用")
-        if self._task_lock.locked():
+        outcome = self._launch("scan", "立即扫描", False, lambda: self._scan_body("页面手动触发"))
+        if outcome == "busy":
             return self._fail("当前已有任务在运行，请等待完成或先中断")
-        if not self._launch("scan", "立即扫描", False, lambda: self._scan_body("页面手动触发")):
-            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        if outcome.startswith("queued:"):
+            return self._ok({"queued": outcome}, f"扫描已加入队列，排第 {outcome.split(':', 1)[1]} 位")
         return self._ok(None, "已开始扫描源目录")
 
     def api_retry(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
@@ -2473,17 +2877,21 @@ class CloudArchiveTransfer(_PluginBase):
         matched = [key for key in keys if key in pending]
         if not matched:
             return self._fail("所选条目已不在待重试队列")
-        if self._task_lock.locked():
-            return self._fail("当前已有任务在运行，请等待完成或先中断")
         label = "待重试强制上传" if force else "待重试秒传复查"
-        if not self._launch(
+        outcome = self._launch(
             "retry",
             label,
             force,
             lambda: self._retry_body(matched, files, force, trigger=label),
-        ):
+        )
+        if outcome == "busy":
             return self._fail("当前已有任务在运行，请等待完成或先中断")
-        return self._ok({"keys": matched, "files": files, "force": force}, f"已开始：{label}")
+        message = f"已开始：{label}"
+        if outcome.startswith("queued:"):
+            message = f"{label} 已加入队列，排第 {outcome.split(':', 1)[1]} 位"
+        return self._ok(
+            {"keys": matched, "files": files, "force": force, "queued": outcome}, message
+        )
 
     def api_pending_remove(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """接口：把条目或单个文件移出待重试队列（不会删除网盘与本地文件）。"""
@@ -2516,13 +2924,64 @@ class CloudArchiveTransfer(_PluginBase):
         self._save_state(state)
         return self._ok({"removed": removed}, f"已移除 {removed} 个待重试文件")
 
+    def api_pending_clear(self) -> Dict[str, Any]:
+        """接口：清空整个待重试队列（不动已搬运记录，也不删除网盘与本地文件）。"""
+        if self._task.get("running"):
+            return self._fail("任务进行中，请先中断任务再清空队列")
+        state = self._load_state()
+        pending = state.get("pending") or {}
+        removed = sum(
+            len(entry.get("files") or {}) for entry in pending.values() if isinstance(entry, dict)
+        )
+        state["pending"] = {}
+        self._save_state(state)
+        return self._ok({"removed": removed}, f"已清空待重试队列（{removed} 个文件）")
+
+    def api_logs_clear(self) -> Dict[str, Any]:
+        """接口：清空运行日志（不影响已搬运记录与待重试队列）。"""
+        if self._task.get("running"):
+            return self._fail("任务进行中，请先中断任务再清空日志")
+        state = self._load_state()
+        removed = len(state.get("log") or [])
+        state["log"] = []
+        self._save_state(state)
+        return self._ok({"removed": removed}, f"已清空运行日志（{removed} 条）")
+
+    def api_baseline_rebuild(self) -> Dict[str, Any]:
+        """接口：把源目录当前内容重建为增量基线，存量内容不再被视为新增。"""
+        if self._task.get("running"):
+            return self._fail("任务进行中，请先中断任务再重建基线")
+        root = Path(str(self._cfg.get("source_path") or "")).expanduser()
+        if not root.is_dir():
+            return self._fail(f"源目录不存在：{root}")
+        files = self._baseline_snapshot(root)
+        state = self._load_state()
+        state["baseline"] = {"source": str(root), "time": self._now(), "files": files}
+        self._save_state(state)
+        return self._ok(
+            {"count": len(files)}, f"已把当前 {len(files)} 个文件设为基线，之后只处理新增内容"
+        )
+
     def api_task_stop(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """接口：中断当前任务（强制上传也可中断，已完成进度保留）。"""
+    def api_task_stop(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：中断当前任务，并清空尚未开始的排队任务。"""
+        with self._queue_lock:
+            dropped = len(self._queue)
+            self._queue.clear()
         if not self._task.get("running"):
+            if dropped:
+                return self._ok(
+                    {"stopping": False, "dropped": dropped}, f"已清空排队的 {dropped} 个任务"
+                )
             return self._fail("当前没有运行中的任务")
         self._stop.set()
         self._task_set(stopping=True)
-        return self._ok({"stopping": True}, "已发送中断指令，当前文件处理完后停止")
+        self._suppress_until = time.monotonic() + AUTO_SUPPRESS_SECONDS
+        message = "已发送中断指令，当前文件处理完后停止，并暂停自动扫描与复查"
+        if dropped:
+            message += f"，并清空排队的 {dropped} 个任务"
+        return self._ok({"stopping": True, "dropped": dropped}, message)
 
     def api_notify_test(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         """接口：发送一条模拟的通知，检查 MP 通知渠道与整理入库模板。"""

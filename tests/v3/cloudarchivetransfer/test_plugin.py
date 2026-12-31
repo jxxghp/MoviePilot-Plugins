@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.plugins.cloudarchivetransfer import CloudArchiveTransfer, _parse_exts
 
@@ -23,7 +25,7 @@ def test_plugin_version_matches_market_index() -> None:
     package_path = Path(__file__).resolve().parents[3] / "package.v3.json"
     meta = json.loads(package_path.read_text(encoding="utf-8"))["CloudArchiveTransfer"]
 
-    assert CloudArchiveTransfer.plugin_version == "2.0.0"
+    assert CloudArchiveTransfer.plugin_version == "2.1.0"
     assert meta["version"] == CloudArchiveTransfer.plugin_version
     assert list(meta["history"])[0].lstrip("v") == meta["version"]
     assert meta["release"] is True
@@ -203,6 +205,235 @@ def test_pending_group_title_uses_series_name_and_season() -> None:
     groups = _plugin()._pending_groups(state)
 
     assert groups[0]["title"] == "示例剧 S02"
+
+
+class _FakePan:
+    """模拟 115 客户端：按顺序返回初始化响应，并记录请求体。"""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.payloads = []
+
+    def _calc_upload_sha1(self, path):
+        return "FULLSHA1", "PREFIXSHA1"
+
+    def _request_api(self, method, path, data=None):
+        self.payloads.append(dict(data or {}))
+        return self.responses.pop(0)
+
+
+def test_rapid_status_handles_second_sign_check(tmp_path) -> None:
+    """115 返回 code 700/701 时要补做区间校验，校验通过仍算秒传命中。"""
+    target = tmp_path / "movie.mkv"
+    target.write_bytes(b"0123456789abcdef")
+    pan = _FakePan([
+        {
+            "state": True,
+            "data": {"status": 1, "code": 700, "sign_check": "0-9", "pick_code": "pc", "sign_key": "sk"},
+        },
+        {"state": True, "data": {"status": 2}},
+    ])
+    plugin = _plugin()
+    plugin._rapid_pan = lambda: pan
+
+    verdict = plugin._rapid_status(target, SimpleNamespace(fileid="cid"))
+
+    assert verdict["state"] == "hit"
+    assert pan.payloads[1]["sign_val"] == hashlib.sha1(b"0123456789").hexdigest().upper()
+    assert pan.payloads[1]["pick_code"] == "pc"
+
+
+def test_rapid_status_reports_miss_reason(tmp_path) -> None:
+    """云端没有相同内容时判为未命中，并给出可读原因。"""
+    target = tmp_path / "movie.mkv"
+    target.write_bytes(b"x")
+    pan = _FakePan([{"state": True, "data": {"status": 1}}])
+    plugin = _plugin()
+    plugin._rapid_pan = lambda: pan
+
+    verdict = plugin._rapid_status(target, SimpleNamespace(fileid="cid"))
+
+    assert verdict["state"] == "miss"
+    assert "真实上传" in verdict["reason"]
+
+
+def test_pending_clear_empties_queue() -> None:
+    """一键清空只清待重试队列，不动已搬运记录。"""
+    plugin = _plugin()
+    store = {"done": {"movie:535167": {}}, "pending": {"tv:1399": {"files": {"a.mkv": {}}}}}
+    saved = {}
+    plugin._load_state = lambda: json.loads(json.dumps(store))
+    plugin._save_state = lambda state: saved.update(state)
+    plugin._task = {}
+
+    result = plugin.api_pending_clear()
+
+    assert result["success"] is True
+    assert result["data"]["removed"] == 1
+    assert saved["pending"] == {}
+    assert saved["done"] == {"movie:535167": {}}
+
+
+def test_baseline_snapshot_and_new_file_detection(tmp_path) -> None:
+    """首次扫描建立基线，只有基线之后出现的文件才算新增。"""
+    root = tmp_path / "源"
+    folder = root / "电影" / "A {tmdb=1}"
+    folder.mkdir(parents=True)
+    old = folder / "a.mkv"
+    old.write_bytes(b"x")
+    plugin = _plugin()
+    state = {}
+
+    files, created = plugin._ensure_baseline(state, root)
+
+    assert created is True
+    assert files == {"电影/A {tmdb=1}/a.mkv": 1}
+
+    plugin._baseline_root = root
+    plugin._baseline_files = files
+    assert plugin._is_new_file(old) is False
+    added = folder / "b.mkv"
+    added.write_bytes(b"yy")
+    assert plugin._is_new_file(added) is True
+
+    again, created_again = plugin._ensure_baseline(state, root)
+    assert created_again is False
+    assert again == files
+
+
+def test_baseline_rebuilds_when_source_changes(tmp_path) -> None:
+    """源目录换掉后旧基线失效，按新目录重建，避免把新目录存量当新增。"""
+    plugin = _plugin()
+    root_a = tmp_path / "a"
+    root_a.mkdir()
+    (root_a / "x.mkv").write_bytes(b"1")
+    root_b = tmp_path / "b"
+    root_b.mkdir()
+    (root_b / "y.mkv").write_bytes(b"2")
+    state = {}
+
+    plugin._ensure_baseline(state, root_a)
+    files, created = plugin._ensure_baseline(state, root_b)
+
+    assert created is True
+    assert list(files) == ["y.mkv"]
+
+
+def test_sync_baseline_on_config_builds_once_and_rebuilds_on_source_change(tmp_path) -> None:
+    """配置生效即建基线；同源目录再保存不重建，换源目录才重建。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.mkv").write_bytes(b"x")
+    plugin = _plugin(source_path=str(root))
+    saved = {"state": {}}
+    plugin._load_state = lambda: json.loads(json.dumps(saved["state"]))
+    plugin._save_state = lambda state: saved.update(state=json.loads(json.dumps(state)))
+
+    plugin._sync_baseline_on_config()
+
+    assert saved["state"]["baseline"]["files"] == {"a.mkv": 1}
+
+    saved["state"]["baseline"]["time"] = "固定时间"
+    plugin._sync_baseline_on_config()
+    assert saved["state"]["baseline"]["time"] == "固定时间"
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "b.mkv").write_bytes(b"yy")
+    plugin._cfg["source_path"] = str(other)
+    plugin._sync_baseline_on_config()
+    assert saved["state"]["baseline"]["files"] == {"b.mkv": 2}
+
+
+def test_load_state_keeps_baseline_and_drops_legacy_flag() -> None:
+    """增量基线要能持久化，只有 1.0 的旧标记会被清理。"""
+    plugin = _plugin()
+    stored = {
+        "baseline": {"source": "/media/link", "time": "2026-01-01 00:00:00", "files": {"a.mkv": 1}},
+        "baseline_ready": True,
+    }
+    plugin.get_data = lambda key: json.loads(json.dumps(stored)) if key == "state" else None
+
+    state = plugin._load_state()
+
+    assert "baseline" in state
+    assert state["baseline"]["files"] == {"a.mkv": 1}
+    assert "baseline_ready" not in state
+
+
+def _queue_plugin() -> CloudArchiveTransfer:
+    """构造带任务队列字段的实例，用于验证排队与中断清队列。"""
+    import threading
+
+    plugin = _plugin()
+    plugin._task_lock = threading.Lock()
+    plugin._stop = threading.Event()
+    plugin._task = {}
+    plugin._task_seq = 0
+    plugin._queue = []
+    plugin._queue_lock = threading.Lock()
+    plugin._queue_seq = 0
+    return plugin
+
+
+def test_launch_queues_when_task_running() -> None:
+    """已有任务在跑时手动上传改为排队，定时任务仍然跳过。"""
+    plugin = _queue_plugin()
+    plugin._task_lock.acquire()
+    try:
+        assert plugin._launch("manual", "手动秒传上传", False, lambda: None) == "queued:1"
+        assert len(plugin._queue) == 1
+        assert plugin._launch("scan", "定时扫描", False, lambda: None, queue_allowed=False) == "busy"
+    finally:
+        plugin._task_lock.release()
+
+
+def test_task_stop_clears_queue() -> None:
+    """中断任务时把尚未开始的排队任务一起清掉。"""
+    plugin = _queue_plugin()
+    plugin._task_lock.acquire()
+    plugin._launch("manual", "手动秒传上传", False, lambda: None)
+    plugin._task = {"running": True}
+    plugin._task_lock.release()
+
+    result = plugin.api_task_stop()
+
+    assert result["success"] is True
+    assert result["data"]["dropped"] == 1
+    assert plugin._queue == []
+
+
+def test_api_logs_clear_only_clears_logs() -> None:
+    """清空日志只影响日志，搬运记录与待重试队列保持不变。"""
+    plugin = _plugin()
+    saved: dict = {}
+    plugin._load_state = lambda: {"log": [{"kind": "扫描"}], "done": {"a": {}}, "pending": {}}
+    plugin._save_state = lambda state: saved.update(state)
+    plugin._task = {}
+
+    result = plugin.api_logs_clear()
+
+    assert result["success"] is True
+    assert result["data"]["removed"] == 1
+    assert saved["log"] == []
+    assert saved["done"] == {"a": {}}
+
+
+def test_api_baseline_rebuild_writes_state(tmp_path) -> None:
+    """手动重建基线会按当前源目录内容覆盖基线记录。"""
+    root = tmp_path / "src"
+    root.mkdir()
+    (root / "a.mkv").write_bytes(b"x")
+    plugin = _plugin(source_path=str(root))
+    saved: dict = {}
+    plugin._load_state = lambda: {}
+    plugin._save_state = lambda state: saved.update(state)
+    plugin._task = {}
+
+    result = plugin.api_baseline_rebuild()
+
+    assert result["success"] is True
+    assert saved["baseline"]["files"] == {"a.mkv": 1}
 
 
 def test_count_uploadable_files_is_recursive(tmp_path) -> None:
