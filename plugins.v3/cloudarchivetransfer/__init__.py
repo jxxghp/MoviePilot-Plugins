@@ -1,16 +1,18 @@
-"""115 网盘秒传助手插件：把电影与电视剧集按完结规则秒传搬运到 115 网盘目标目录。"""
+"""115 网盘秒传助手插件：定时扫描源目录，把电影与剧集按秒传策略搬运到 115 网盘目标目录。"""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.util import astimezone
 from fastapi import Body
 
@@ -38,11 +40,24 @@ VIDEO_EXTS = frozenset(ext.lower() for ext in (getattr(settings, "RMT_MEDIAEXT",
 }
 # 支持秒传预检的目标存储类型（宿主 115 实现提供 open/upload/init 接口）
 U115_STORAGE_TYPE = "u115"
-# 运行日志保留与展示上限，避免详情页随运行次数无限变长
-LOG_LIMIT = 40
-DISPLAY_LOG_ROWS = 12
-# 待重试队列在详情页按条目聚合展示的上限
-DISPLAY_PENDING_ITEMS = 12
+# 运行日志保留条数上限，页面按需读取最近若干条
+LOG_LIMIT = 80
+# 单次预检最多检查的文件数，避免超大目录把页面请求拖死
+PRECHECK_FILE_LIMIT = 200
+# 手动浏览/上传时向下展开目录的最大层数
+UNIT_DEPTH_LIMIT = 2
+# 安装标记：写在插件数据里，用于识别「卸载重装」（宿主会保留配置但清掉插件数据）
+INSTALL_MARKER_KEY = "install_marker"
+# 旧版本配置键：改为页面操作或常开策略后不再保留
+LEGACY_KEYS = (
+    "backfill",
+    "extra_exts",
+    "rapid_check",
+    "rapid_mode",
+    "rapid_retry_cron",
+    "run_now",
+    "run_pending_now",
+)
 
 
 def _default_block_exts() -> Tuple[str, ...]:
@@ -67,17 +82,18 @@ def _parse_exts(text: str, fallback: Optional[Sequence[str]] = None) -> List[str
 
 
 class CloudArchiveTransfer(_PluginBase):
-    """把电影与电视剧集按完结规则秒传搬运到 115 网盘目标目录。"""
+    """定时扫描源目录，把电影与剧集按「可秒传才上传」的策略搬运到 115 网盘。"""
 
     plugin_name = "115 网盘秒传助手"
     plugin_desc = (
-        "把电影与电视剧集按勾选规则秒传搬运到 115 网盘（如 /CMS/待整理/）：同一电影或同一集的多版本文件全部搬运，"
-        "后续新增版本自动补传；可分别开关电影、已完结季、未完结季，支持源目录、目标目录、多个 Cron 触发时间、"
-        "首次运行是否上传已有内容、禁传后缀、115 秒传预检与待重试队列、自定义 TMDB API Key。"
+        "定时扫描源目录新增的电影与剧集，读取 TMDB 判断季是否完结，再按电影/已完结季/未完结季的勾选把文件搬到 115 网盘目标目录。"
+        "上传前先调用秒传预检：能秒传才上传，不能秒传的文件中断并记入待重试队列，按间隔自动复查补传；"
+        "待重试列表可按 TMDB 整项重试，也可展开到单季、单集重试或强制上传。支持手动选择源目录内的目录/文件走同一套预检与上传流程、"
+        "禁传后缀黑名单、强制上传并可随时中断、自定义 TMDB API Key。"
     )
     plugin_icon = "clouddisk.png"
     plugin_color = "#1565C0"
-    plugin_version = "1.0.0"
+    plugin_version = "2.0.0"
     plugin_author = "local"
     author_url = ""
     plugin_config_prefix = "cloudarchivetransfer_"
@@ -92,82 +108,52 @@ class CloudArchiveTransfer(_PluginBase):
         "enable_movie": True,
         "enable_tv_completed": True,
         "enable_tv_incomplete": False,
-        "backfill": False,
         "schedules": "0 3 * * *",
-        "notify": True,
-        "run_now": False,
-        "run_pending_now": False,
         "block_exts": "jpg, jpeg, png, nfo, webp",
-        "rapid_check": True,
-        "rapid_mode": "defer",
-        "rapid_retry_cron": "*/10 * * * *",
+        "retry_interval_minutes": 10,
         "tmdb_api_key": "",
+        "notify": True,
     }
 
     def __init__(self) -> None:
-        """初始化插件实例的配置与扫描互斥状态。"""
+        """初始化配置、任务互斥锁与中断信号。"""
         super().__init__()
         self._cfg: Dict[str, Any] = dict(self.defaults)
-        self._scan_lock = threading.Lock()
-        self._scanning = False
-        self._pending_stop = threading.Event()
-        self._pending_running = False
+        self._task_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._task: Dict[str, Any] = {}
+        self._task_seq = 0
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
-        """读取插件配置，并在需要时安排一次立即运行。"""
+        """
+        读取插件配置；旧版本的秒传策略/立即运行开关统一丢弃。
+
+        升级或重装都不会自动覆盖本地配置：卸载重装时宿主会保留配置但清掉插件数据，
+        这里用安装标记识别出这种情况，把旧配置暂存起来由页面确认「是否读取」，在确认前按默认值运行。
+        """
         self.stop_service()
-        merged: Dict[str, Any] = dict(self.defaults)
-        if config:
-            for key, value in config.items():
-                if value is not None:
-                    merged[key] = value
-        for key in (
-            "enabled",
-            "enable_movie",
-            "enable_tv_completed",
-            "enable_tv_incomplete",
-            "backfill",
-            "notify",
-            "run_now",
-            "run_pending_now",
-            "rapid_check",
-        ):
-            merged[key] = bool(merged.get(key))
-        merged.pop("extra_exts", None)
-        merged["block_exts"] = ",".join(_parse_exts(str(merged.get("block_exts") or "")))
-        merged["tmdb_api_key"] = str(merged.get("tmdb_api_key") or "").strip()
-        self._cfg = merged
-        if merged["run_now"]:
-            self._cfg["run_now"] = False
+        if not self.get_data(INSTALL_MARKER_KEY):
+            leftover = dict(config) if self._has_leftover_config(config) else {}
             try:
-                self.update_config(self._cfg)
-            except Exception as exc:  # noqa: BLE001 - 回写失败不影响本次运行
-                logger.warning(f"115 网盘秒传助手 复位立即运行开关失败：{exc}")
-            queued = add_plugin_once_job(
-                self.__class__.__name__,
-                "CloudArchiveTransferManualOnce",
-                self._run_scan,
-                "115 网盘秒传助手 立即运行",
-                delay_seconds=2,
-                func_kwargs={"trigger": "立即运行"},
-            )
-            logger.info(f"115 网盘秒传助手 已安排立即运行：{queued}")
-        if merged.get("run_pending_now"):
-            self._cfg["run_pending_now"] = False
-            try:
-                self.update_config(self._cfg)
-            except Exception as exc:  # noqa: BLE001 - 回写失败不影响本次运行
-                logger.warning(f"115 网盘秒传助手 复位立即上传开关失败：{exc}")
-            queued = add_plugin_once_job(
-                self.__class__.__name__,
-                "CloudArchiveTransferPendingOnce",
-                self._run_pending_upload,
-                "115 网盘秒传助手 立即上传待重试文件",
-                delay_seconds=2,
-                func_kwargs={"trigger": "手动上传"},
-            )
-            logger.info(f"115 网盘秒传助手 已安排立即上传待重试文件：{queued}")
-        logger.info(f"115 网盘秒传助手 配置已加载，启用状态：{self._cfg['enabled']}")
+                self.save_data(
+                    INSTALL_MARKER_KEY, {"version": self.plugin_version, "time": self._now()},
+                )
+            except Exception as exc:  # noqa: BLE001 - 标记写入失败只记录
+                logger.debug(f"115 网盘秒传助手 写入安装标记失败：{exc}")
+            if leftover:
+                state = self._load_state()
+                state["pending_config"] = leftover
+                self._save_state(state)
+                config = None
+                logger.warning(
+                    "115 网盘秒传助手 检测到上次安装保留的配置，已暂存待确认："
+                    "可在插件详情页选择「恢复配置」或「保持默认」"
+                )
+        self._cfg = self._normalize_config(config)
+        logger.info(
+            f"115 网盘秒传助手 配置已加载，启用状态：{self._cfg['enabled']}，"
+            f"秒传重试间隔：{self._cfg['retry_interval_minutes']} 分钟"
+        )
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -178,49 +164,125 @@ class CloudArchiveTransfer(_PluginBase):
         """插件不提供远程命令。"""
         return []
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """声明使用 Vue 联邦组件渲染配置页与详情页。"""
+        return "vue", "dist/assets"
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """Vue 配置组件只需要拿到当前配置模型。"""
+        return [], dict(self._cfg)
+
+    def get_page(self) -> List[dict]:
+        """Vue 详情组件自行通过插件 API 获取数据。"""
+        return []
+
     def get_api(self) -> List[Dict[str, Any]]:
-        """注册页面按钮使用的插件 API。"""
+        """注册 Vue 页面使用的插件接口。"""
         return [
             {
-                "path": "/pending/upload",
-                "endpoint": self.api_pending_upload,
-                "methods": ["POST"],
+                "path": "/overview",
+                "endpoint": self.api_overview,
+                "methods": ["GET"],
                 "auth": "bear",
-                "summary": "手动上传待重试文件",
-                "description": "把待重试队列里的文件直接上传，不做秒传预检",
+                "summary": "读取概览、任务进度、调度与日志",
             },
             {
-                "path": "/pending/stop",
-                "endpoint": self.api_pending_stop,
+                "path": "/pending",
+                "endpoint": self.api_pending,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取待重试队列（按 TMDB 条目聚合）",
+            },
+            {
+                "path": "/browse",
+                "endpoint": self.api_browse,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "浏览源目录内的目录与文件",
+            },
+            {
+                "path": "/precheck",
+                "endpoint": self.api_precheck,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "终止手动上传",
-                "description": "终止正在运行的手动上传任务",
+                "summary": "预检所选路径能否秒传",
+            },
+            {
+                "path": "/upload",
+                "endpoint": self.api_upload,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "上传所选目录或文件",
+            },
+            {
+                "path": "/scan",
+                "endpoint": self.api_scan,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即扫描源目录",
+            },
+            {
+                "path": "/retry",
+                "endpoint": self.api_retry,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试或强制上传待重试条目",
+            },
+            {
+                "path": "/pending/remove",
+                "endpoint": self.api_pending_remove,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "把条目移出待重试队列",
+            },
+            {
+                "path": "/task/stop",
+                "endpoint": self.api_task_stop,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "中断当前任务",
             },
             {
                 "path": "/notify/test",
                 "endpoint": self.api_notify_test,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "发送模拟通知",
-                "description": "发送一条搬运结果格式的模拟通知，用于检查通知渠道与文案",
+                "summary": "发送模拟入库通知",
+            },
+            {
+                "path": "/reset",
+                "endpoint": self.api_reset,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空插件配置与运行状态",
+            },
+            {
+                "path": "/config/restore",
+                "endpoint": self.api_config_restore,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "恢复上一轮安装保留的配置",
+            },
+            {
+                "path": "/config/discard",
+                "endpoint": self.api_config_discard,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "忽略上一轮安装保留的配置",
             },
         ]
 
     def stop_service(self) -> None:
         """停止插件时清理待执行的一次性任务。"""
-        for job_id in (
-            "CloudArchiveTransferDebounce",
-            "CloudArchiveTransferManualOnce",
-            "CloudArchiveTransferPendingOnce",
-        ):
+        for job_id in ("CloudArchiveTransferDebounce",):
             try:
                 remove_plugin_once_job(self.__class__.__name__, job_id)
             except Exception as exc:  # noqa: BLE001 - 清理失败只记录
                 logger.debug(f"115 网盘秒传助手 清理一次性任务 {job_id} 失败：{exc}")
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """把多行 Cron 配置注册为宿主定时服务。"""
+        """注册定时扫描与秒传重试两个宿主定时服务。"""
         if not self.get_state():
             return []
         jobs: List[Dict[str, Any]] = []
@@ -238,23 +300,16 @@ class CloudArchiveTransfer(_PluginBase):
                     "func_kwargs": {"trigger": f"定时 {entry['expr']}"},
                 }
             )
-        if self._cfg.get("rapid_check") and str(self._cfg.get("rapid_mode") or "") == "hold":
-            expr = str(self._cfg.get("rapid_retry_cron") or "").strip()
-            if expr:
-                try:
-                    trigger = CronTrigger.from_crontab(expr, timezone=settings.TZ)
-                except ValueError:
-                    logger.warning(f"115 网盘秒传助手 秒传重试 Cron 无效，已跳过：{expr}")
-                else:
-                    jobs.append(
-                        {
-                            "id": "CloudArchiveTransferRapidRetry",
-                            "name": "115 网盘秒传助手 · 秒传重试",
-                            "trigger": trigger,
-                            "func": self._scheduled_retry,
-                            "func_kwargs": {"trigger": f"秒传重试 {expr}"},
-                        }
-                    )
+        minutes = int(self._cfg.get("retry_interval_minutes") or 10)
+        jobs.append(
+            {
+                "id": "CloudArchiveTransferRapidRetry",
+                "name": f"115 网盘秒传助手 · 秒传重试（每 {minutes} 分钟）",
+                "trigger": IntervalTrigger(minutes=minutes, timezone=settings.TZ),
+                "func": self._scheduled_retry,
+                "func_kwargs": {"trigger": f"每 {minutes} 分钟"},
+            }
+        )
         return jobs
 
     # ====================== 触发与调度 ======================
@@ -306,10 +361,26 @@ class CloudArchiveTransfer(_PluginBase):
         return result
 
     def _scheduled_scan(self, trigger: str = "定时") -> None:
-        """在后台线程启动扫描，避免阻塞调度线程。"""
+        """定时触发扫描；已有任务在跑时跳过本次。"""
         if not self.get_state():
             return
-        threading.Thread(target=self._run_scan, args=(trigger,), daemon=True).start()
+        if not self._launch("scan", f"定时扫描（{trigger}）", False, lambda: self._scan_body(trigger)):
+            logger.info("115 网盘秒传助手 已有任务在运行，跳过本次定时扫描")
+
+    def _scheduled_retry(self, trigger: str = "秒传重试") -> None:
+        """定时复查待重试队列，可秒传的自动补传。"""
+        if not self.get_state():
+            return
+        keys = self._pending_keys()
+        if not keys:
+            return
+        if not self._launch(
+            "retry",
+            f"秒传重试（{trigger}）",
+            False,
+            lambda: self._retry_body(keys, [], False, trigger=trigger),
+        ):
+            logger.debug("115 网盘秒传助手 已有任务在运行，跳过本次秒传重试")
 
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer_complete(self, event: Any) -> None:
@@ -334,254 +405,102 @@ class CloudArchiveTransfer(_PluginBase):
         add_plugin_once_job(
             self.__class__.__name__,
             "CloudArchiveTransferDebounce",
-            self._run_scan,
+            self._scheduled_scan,
             "115 网盘秒传助手 整理后检查",
             delay_seconds=120,
             func_kwargs={"trigger": "整理完成事件"},
         )
 
-    # ====================== 扫描与搬运 ======================
+    # ====================== 任务框架 ======================
 
-    def _scheduled_retry(self, trigger: str = "秒传重试") -> None:
-        """在后台线程启动一次秒传重试检查。"""
-        if not self.get_state():
-            return
-        threading.Thread(target=self._run_retry, args=(trigger,), daemon=True).start()
-
-    def _run_retry(self, trigger: str = "秒传重试") -> None:
+    def _launch(self, kind: str, label: str, force: bool, target: Callable[[], None]) -> bool:
         """
-        周期检查暂缓队列里的文件是否已可秒传，能秒传的立即上传。
+        在后台线程启动一个任务，同一时刻只允许一个任务运行。
 
-        仅处理 state["pending"] 中记录的文件；轮询时只调用 115 上传初始化接口（不产生数据）。
+        :param kind: 任务类型（scan/retry/manual）
+        :param label: 展示给页面的任务名称
+        :param force: 是否为强制上传（跳过秒传预检）
+        :param target: 实际执行的任务体
+        :return: 是否成功启动
         """
-        if not self.get_state():
-            return
-        if not self._scan_lock.acquire(blocking=False):
-            return
-        self._scanning = True
-        state = self._load_state()
-        resolved = 0
-        try:
-            pending = state.get("pending") or {}
-            if not pending:
-                return
-            target_dir = self._target_dir()
-            if not target_dir:
-                logger.warning("115 网盘秒传助手 秒传重试：无法获取目标目录")
-                return
-            for key in list(pending.keys()):
-                files_map = pending.get(key) or {}
-                for file_name in list(files_map.keys()):
-                    # 待重试文件路径需重新定位：依据 key 找不到时跳过
-                    path = self._locate_pending_file(state, key, file_name)
-                    if path is None:
-                        files_map.pop(file_name, None)
-                        continue
-                    verdict = self._rapid_status(path, target_dir)
-                    if str(verdict.get("state") or "") != "hit":
-                        continue
-                    if self._upload_file(path, target_dir):
-                        files_map.pop(file_name, None)
-                        self._mark_file_uploaded(state, key, file_name)
-                        resolved += 1
-                        self._record(state, "秒传重试", file_name, True, "已可秒传，上传成功")
-                if not files_map:
-                    pending.pop(key, None)
-            self._save_state(state)
-            if resolved:
-                logger.info(f"115 网盘秒传助手 秒传重试完成：{resolved} 个文件已上传")
-        except Exception as exc:  # noqa: BLE001 - 重试失败不影响后续调度
-            logger.error(f"115 网盘秒传助手 秒传重试失败：{exc}")
-        finally:
-            self._scanning = False
-            self._scan_lock.release()
-
-    def _locate_pending_file(
-        self, state: Dict[str, Any], key: str, file_name: str
-    ) -> Optional[Path]:
-        """根据条目键与文件名重新定位本地待重试文件。"""
-        root = Path(str(self._cfg.get("source_path") or "")).expanduser()
-        if not root.is_dir():
-            return None
-        if key.startswith("movie:"):
-            for movie in self._discover_movies(root):
-                if self._movie_key(movie) == key:
-                    candidate = Path(movie["path"]) / file_name
-                    if candidate.is_file():
-                        return candidate
-            return None
-        if key.startswith("tv:"):
-            for season in self._discover_seasons(root):
-                if self._season_key(season) == key:
-                    candidate = Path(season["path"]) / file_name
-                    if candidate.is_file():
-                        return candidate
-            return None
-        return None
-
-    # ====================== 手动上传待重试文件 ======================
-
-    def _run_pending_upload(self, trigger: str = "手动上传") -> None:
-        """
-        手动把待重试队列里的文件直接上传，不做秒传预检，可被「终止上传」随时打断。
-
-        每完成一个文件就写回队列，因此中途终止不会丢失已完成的进度。
-        """
-        if not self.get_state():
-            logger.info("115 网盘秒传助手 未启用，跳过手动上传")
-            return
-        if not self._scan_lock.acquire(blocking=False):
-            logger.info("115 网盘秒传助手 已有任务在运行，跳过本次手动上传")
-            return
-        self._scanning = True
-        self._pending_stop.clear()
-        state = self._load_state()
-        uploaded = failed = 0
-        notifications: Dict[str, Dict[str, Any]] = {}
-        try:
-            pending = state.get("pending") or {}
-            if not pending:
-                self._record(state, "手动上传", "待重试队列", True, "队列为空，无需上传")
-                self._save_state(state)
-                logger.info("115 网盘秒传助手 手动上传：待重试队列为空")
-                return
-            target_dir = self._target_dir()
-            if not target_dir:
-                self._record(state, "手动上传", "待重试队列", False, "无法获取目标目录")
-                self._save_state(state)
-                return
-            for key in list(pending.keys()):
-                files_map = pending.get(key) or {}
-                for file_name in list(files_map.keys()):
-                    if self._pending_stop.is_set():
-                        logger.info("115 网盘秒传助手 手动上传被终止")
-                        self._record(state, "手动上传", "待重试队列", True, "已被手动终止")
-                        break
-                    path = self._locate_pending_file(state, key, file_name)
-                    if path is None:
-                        files_map.pop(file_name, None)
-                        continue
-                    if self._upload_file(path, target_dir):
-                        files_map.pop(file_name, None)
-                        self._mark_file_uploaded(state, key, file_name)
-                        self._note_pending_upload(notifications, key, path)
-                        uploaded += 1
-                        self._record(state, "手动上传", file_name, True, "手动上传成功（忽略秒传限制）")
-                    else:
-                        failed += 1
-                        self._record(state, "手动上传", file_name, False, "手动上传失败")
-                    self._save_state(state)
-                if not files_map:
-                    pending.pop(key, None)
-                if self._pending_stop.is_set():
-                    break
-            self._save_state(state)
-            logger.info(f"115 网盘秒传助手 手动上传完成：成功 {uploaded} 个，失败 {failed} 个")
-            self._send_notifications(notifications)
-        except Exception as exc:  # noqa: BLE001 - 单次失败不影响后续调度
-            logger.error(f"115 网盘秒传助手 手动上传失败：{exc}")
-            self._record(state, "手动上传", "待重试队列", False, f"异常：{exc}")
-            self._save_state(state)
-        finally:
-            self._pending_stop.clear()
-            self._pending_running = False
-            self._scanning = False
-            self._scan_lock.release()
-
-    def api_pending_upload(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        """接口：手动上传待重试队列中的文件，不受秒传限制。"""
-        if not self.get_state():
-            return {"success": False, "message": "插件未启用", "data": None}
-        if self._pending_running or self._scanning:
-            return {"success": False, "message": "当前已有任务在运行", "data": None}
-        files = sum(len(v or {}) for v in (self._load_state().get("pending") or {}).values())
-        if not files:
-            return {"success": False, "message": "待重试队列为空", "data": None}
-        self._pending_running = True
-        self._pending_stop.clear()
-        threading.Thread(target=self._run_pending_upload, args=("手动上传",), daemon=True).start()
-        return {"success": True, "message": f"已开始上传 {files} 个待重试文件", "data": {"files": files}}
-
-    def api_pending_stop(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        """接口：终止正在运行的手动上传。"""
-        if not self._pending_running:
-            return {"success": False, "message": "当前没有手动上传任务", "data": None}
-        self._pending_stop.set()
-        return {"success": True, "message": "已发送终止指令，当前文件完成后停止", "data": {"stopping": True}}
-
-    def api_notify_test(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        """接口：发送一条模拟的通知，检查 MP 通知渠道与整理入库模板。"""
-        if not self._cfg.get("notify"):
-            detail = "插件通知开关未开启，已跳过发送"
-            self._record_notify_test(False, detail)
-            return {
-                "success": False,
-                "message": f"{detail}；请先在插件配置里开启「启用入库通知」",
-                "data": None,
-            }
-        demo = MediaInfo(
-            title="流浪地球",
-            year="2019",
-            type=MediaType.MOVIE,
-            media_source=MediaSource.TMDB,
-            media_id="535167",
-        )
-        demo.tmdb_id = 535167
-        try:
-            self.chain.obtain_images(demo)
-        except Exception as exc:  # noqa: BLE001 - 缺图不影响发送模拟通知
-            logger.debug(f"115 网盘秒传助手 补全模拟通知图片失败：{exc}")
-        transferinfo = TransferInfo(
-            file_count=1,
-            total_size=1024 * 1024 * 1024,
-            file_list=["demo.mkv"],
-            transfer_type="copy",
-        )
-        try:
-            self.chain.post_message(
-                self._organize_message(demo),
-                mediainfo=demo,
-                transferinfo=transferinfo,
-            )
-        except Exception as exc:  # noqa: BLE001 - 通知失败返回提示
-            logger.warning(f"115 网盘秒传助手 发送模拟通知失败：{exc}")
-            self._record_notify_test(False, f"发送失败：{exc}")
-            return {"success": False, "message": f"发送失败：{exc}", "data": None}
-        hint = self._mp_notify_hint()
-        message = "模拟通知已发送（场景：插件），文案与样式由 MoviePilot 整理入库模板生成"
-        if hint:
-            message = f"{message}；提醒：{hint}"
-            logger.warning(f"115 网盘秒传助手 {hint}")
-        self._record_notify_test(True, "已发送模拟通知")
-        return {
-            "success": True,
-            "message": message,
-            "data": {"tmdb_id": "535167", "type": "电影", "mp_notify_hint": hint},
+        if not self._task_lock.acquire(blocking=False):
+            return False
+        self._stop.clear()
+        self._task_seq += 1
+        self._task = {
+            "id": self._task_seq,
+            "kind": kind,
+            "label": label,
+            "force": bool(force),
+            "running": True,
+            "stopping": False,
+            "started": self._now(),
+            "finished": "",
+            "total": 0,
+            "processed": 0,
+            "uploaded": 0,
+            "held": 0,
+            "failed": 0,
+            "current": "",
+            "note": "",
         }
 
-    def _record_notify_test(self, ok: bool, detail: str) -> None:
-        """把模拟通知结果写入运行日志，便于在详情页确认点击已生效。"""
-        try:
-            state = self._load_state()
-            self._record(state, "模拟通知", "测试", ok, detail)
-            self._save_state(state)
-        except Exception as exc:  # noqa: BLE001 - 记录失败不影响接口返回
-            logger.debug(f"115 网盘秒传助手 记录模拟通知日志失败：{exc}")
+        def _runner() -> None:
+            """执行任务体，结束后统一释放互斥锁并落状态。"""
+            try:
+                target()
+            except Exception as exc:  # noqa: BLE001 - 任务失败只记录，不向线程外抛出
+                logger.error(f"115 网盘秒传助手 {label} 失败：{exc}")
+                self._task_add(failed=1)
+                self._task_set(note=f"任务异常：{exc}")
+            finally:
+                self._task_set(running=False, current="", finished=self._now())
+                self._stop.clear()
+                self._task_lock.release()
 
-    def _run_scan(self, trigger: str = "定时") -> None:
-        """执行一次扫描与搬运，并保存运行状态。"""
-        if not self.get_state():
-            logger.info("115 网盘秒传助手 未启用，跳过扫描")
+        threading.Thread(target=_runner, daemon=True, name=f"CloudArchiveTransfer-{kind}").start()
+        return True
+
+    def _task_set(self, **kwargs: Any) -> None:
+        """更新当前任务字段。"""
+        if isinstance(self._task, dict):
+            self._task.update(kwargs)
+
+    def _task_add(self, processed: int = 0, uploaded: int = 0, held: int = 0, failed: int = 0) -> None:
+        """累加当前任务的计数。"""
+        if not isinstance(self._task, dict):
             return
-        if not self._scan_lock.acquire(blocking=False):
-            logger.info("115 网盘秒传助手 已有扫描在运行，跳过本次触发")
-            return
-        self._scanning = True
+        for key, value in (
+            ("processed", processed),
+            ("uploaded", uploaded),
+            ("held", held),
+            ("failed", failed),
+        ):
+            if value:
+                self._task[key] = int(self._task.get(key) or 0) + value
+
+    def _task_snapshot(self) -> Dict[str, Any]:
+        """返回当前任务快照，供页面轮询展示进度。"""
+        task = dict(self._task) if isinstance(self._task, dict) else {}
+        task["busy"] = self._task_lock.locked()
+        return task
+
+    def _stop_requested(self) -> bool:
+        """检查是否收到中断指令，并把任务标记为正在停止。"""
+        if not self._stop.is_set():
+            return False
+        self._task_set(stopping=True)
+        return True
+
+    # ====================== 扫描与搬运 ======================
+
+    def _scan_body(self, trigger: str) -> None:
+        """扫描源目录并搬运新增内容，统计结果写入 state.last_run。"""
         started = self._now()
         state = self._load_state()
-        stats: Dict[str, Any] = {"scanned": 0, "copied": 0, "failed": 0, "skipped": 0}
+        stats: Dict[str, int] = {"scanned": 0, "copied": 0, "held": 0, "failed": 0, "skipped": 0}
+        root = Path(str(self._cfg.get("source_path") or "")).expanduser()
         try:
-            root = Path(str(self._cfg.get("source_path") or "")).expanduser()
             if not root.is_dir():
                 raise ValueError(f"源目录不存在：{root}")
             movies = self._discover_movies(root) if self._cfg.get("enable_movie") else []
@@ -590,12 +509,20 @@ class CloudArchiveTransfer(_PluginBase):
                 if (self._cfg.get("enable_tv_completed") or self._cfg.get("enable_tv_incomplete"))
                 else []
             )
-            self._prepare_baseline(state, movies, seasons)
+            self._task_set(total=len(movies) + len(seasons))
             notifications: Dict[str, Dict[str, Any]] = {}
             for movie in movies:
+                if self._stop_requested():
+                    break
                 self._process_movie(state, stats, movie, notifications)
+                self._task_add(processed=1)
+                self._save_state(state)
             for season in seasons:
+                if self._stop_requested():
+                    break
                 self._process_season(state, stats, season, notifications)
+                self._task_add(processed=1)
+                self._save_state(state)
             state["last_run"] = {"time": started, "trigger": trigger, **stats}
             self._save_state(state)
             self._send_notifications(notifications)
@@ -608,30 +535,6 @@ class CloudArchiveTransfer(_PluginBase):
             self._record(state, "扫描", trigger, False, f"扫描中断：{exc}")
             self._save_state(state)
             logger.error(f"115 网盘秒传助手 扫描失败：{exc}")
-        finally:
-            self._scanning = False
-            self._scan_lock.release()
-
-    def _prepare_baseline(
-        self,
-        state: Dict[str, Any],
-        movies: List[Dict[str, Any]],
-        seasons: List[Dict[str, Any]],
-    ) -> None:
-        """首次运行且未开启“上传已有内容”时记录源目录存量条目作为基线。"""
-        if self._cfg.get("backfill") or state.get("baseline_ready"):
-            return
-        keys = [self._movie_key(item) for item in movies] + [self._season_key(item) for item in seasons]
-        state["baseline"] = sorted(set(keys))
-        state["baseline_ready"] = True
-        self._record(
-            state,
-            "基线",
-            "首次运行",
-            True,
-            f"记录 {len(keys)} 个源目录已有条目为基线；「首次运行上传已有内容」关闭时只处理之后新增的内容",
-        )
-        self._save_state(state)
 
     def _process_movie(
         self,
@@ -642,67 +545,52 @@ class CloudArchiveTransfer(_PluginBase):
     ) -> None:
         """处理单个电影目录：按文件记录已上传版本，多版本与新增版本都会补传。"""
         key = self._movie_key(movie)
-        stats["scanned"] += 1
-        if self._in_baseline(state, key):
-            stats["skipped"] += 1
-            return
         title = self._display_name(movie["name"])
         folder = Path(movie["path"])
+        stats["scanned"] += 1
         files = self._uploadable_files(folder)
         if not files:
             stats["skipped"] += 1
             return
-        record = state["done"].get(key)
-        if not isinstance(record, dict):
-            record = {
-                "time": self._now(),
-                "type": "电影",
-                "title": title,
-                "target": str(self._cfg.get("target_path") or ""),
-                "completed": False,
-                "episodes": [],
-                "files": [],
-            }
-        elif "files" not in record and record.get("completed"):
-            # 兼容旧版已完成记录：将当前文件视为已上传，之后新增的版本仍能检测出来
-            record["files"] = sorted(file.name for file in files)
+        record = self._done_record(state, key, "电影", title)
         uploaded = self._record_files(record)
         missing = [file for file in files if file.name not in uploaded]
-        state["done"][key] = record
         if not missing:
             stats["skipped"] += 1
-            self._save_state(state)
             return
         target_dir = self._target_dir()
         if not target_dir:
             stats["failed"] += 1
             self._record(state, "电影", title, False, "无法获取目标目录")
-            self._save_state(state)
             return
-        ok_names, failed_names, held = self._upload_files(missing, target_dir, state, key)
-        if ok_names and notifications is not None:
-            uploaded_paths = [file for file in missing if file.name in set(ok_names)]
-            self._record_uploads(
-                notifications, "movie", movie["tmdb"], title, uploaded_paths,
-            )
+        meta = {
+            "key": key,
+            "kind": "movie",
+            "tmdb": str(movie["tmdb"]),
+            "title": title,
+            "season": None,
+            "folder": str(folder),
+        }
+        # 电影目录里常有多个版本：各版本独立，一个不可秒传不影响其它版本
+        ok_names, failed_names, held = self._handle_files(
+            state, target_dir, missing, meta, abort_on_miss=False,
+        )
         if ok_names:
             uploaded.update(ok_names)
             self._set_record_files(record, uploaded)
             record["time"] = self._now()
-        record["completed"] = set(file.name for file in files).issubset(uploaded)
+            self._notify_uploads(notifications, meta, ok_names, missing)
+        record["completed"] = {file.name for file in files}.issubset(uploaded)
+        self._count_stats(stats, ok_names, failed_names, held)
         if held:
-            stats["deferred"] = stats.get("deferred", 0) + len(held)
             self._record(
                 state, "电影", title, True,
-                f"暂缓 {len(held)} 个文件（非秒传，等待下次重试）：{', '.join(held[:3])}",
+                f"暂缓 {len(held)} 个文件（暂不可秒传，已记入待重试）：{self._preview(held)}",
             )
         elif ok_names and not failed_names:
-            stats["copied"] += 1
             self._record(state, "电影", title, True, f"已上传 {len(ok_names)} 个文件到目标网盘目录")
         if failed_names:
-            stats["failed"] += 1
             self._record(state, "电影", title, False, f"{len(failed_names)} 个文件上传失败")
-        self._save_state(state)
 
     def _process_season(
         self,
@@ -713,31 +601,26 @@ class CloudArchiveTransfer(_PluginBase):
     ) -> None:
         """按完结状态处理单季电视剧，支持同一集多版本与后续新增版本。"""
         key = self._season_key(season)
-        title = f"{self._display_name(season['series_name'])} S{season['season']:02d}"
-        stats["scanned"] += 1
-        if self._in_baseline(state, key):
-            stats["skipped"] += 1
-            return
+        series_title = self._display_name(season["series_name"])
+        title = f"{series_title} S{season['season']:02d}"
         folder = Path(season["path"])
-        local_episodes: Dict[int, List[Path]] = season["episodes"]
-        local_numbers = set(local_episodes)
-        record = state["done"].get(key)
-        if not isinstance(record, dict):
-            record = {
-                "time": self._now(),
-                "type": "电视剧",
-                "title": title,
-                "target": str(self._cfg.get("target_path") or ""),
-                "completed": False,
-                "episodes": [],
-                "files": [],
-            }
-        elif "files" not in record:
-            record["files"] = sorted(self._legacy_season_files(record, folder, local_episodes))
-        state["done"][key] = record
+        episodes: Dict[int, List[Path]] = season["episodes"]
+        local_numbers = set(episodes)
+        stats["scanned"] += 1
+        record = self._done_record(state, key, "电视剧", title)
+        if not record.get("files"):
+            record["files"] = sorted(self._legacy_season_files(record, folder, episodes))
         uploaded = self._record_files(record)
+        meta = {
+            "key": key,
+            "kind": "tv",
+            "tmdb": str(season["tmdb"]),
+            "title": series_title,
+            "season": int(season["season"]),
+            "folder": str(folder),
+        }
 
-        # 已完成季：不再查 TMDB，只补传后续新增的文件（例如新加入的版本）
+        # 已完结季：不再查 TMDB，只补传后续新增的文件（例如新加入的版本）
         if record.get("completed"):
             if not self._cfg.get("enable_tv_completed"):
                 stats["skipped"] += 1
@@ -746,17 +629,16 @@ class CloudArchiveTransfer(_PluginBase):
             if not missing:
                 stats["skipped"] += 1
                 return
-            self._upload_season_files(
-                state, stats, key, title, season, record, missing, uploaded, True, notifications,
+            self._upload_unit(
+                state, stats, key, title, folder, meta, record, missing, uploaded,
+                complete_season=True, numbers=local_numbers, notifications=notifications,
             )
-            self._save_state(state)
             return
 
         status = self._season_status(season["tmdb"], season["season"])
         if status is None:
             stats["failed"] += 1
             self._record(state, "电视剧", title, False, "读取 TMDB 季信息失败，稍后重试")
-            self._save_state(state)
             return
         complete = bool(status["complete"]) and status["total"] > 0 and len(local_numbers) >= status["total"]
         if complete:
@@ -768,81 +650,94 @@ class CloudArchiveTransfer(_PluginBase):
             if not missing:
                 self._finish_season(state, key, title, local_numbers)
                 stats["skipped"] += 1
-                self._save_state(state)
                 return
-            self._upload_season_files(
-                state, stats, key, title, season, record, missing, uploaded, True, notifications,
+            self._upload_unit(
+                state, stats, key, title, folder, meta, record, missing, uploaded,
+                complete_season=True, numbers=local_numbers, notifications=notifications,
             )
-            self._save_state(state)
             return
         if not self._cfg.get("enable_tv_incomplete"):
             stats["skipped"] += 1
             return
-        files = [path for paths in local_episodes.values() for path in paths]
+        files = [path for paths in episodes.values() for path in paths]
         missing = [file for file in files if file.name not in uploaded]
-        self._sync_season_episodes(record, local_episodes, uploaded)
+        self._sync_season_episodes(record, episodes, uploaded)
         if not missing:
             stats["skipped"] += 1
-            self._save_state(state)
             return
-        self._upload_season_files(
-            state, stats, key, title, season, record, missing, uploaded, False, notifications,
+        self._upload_unit(
+            state, stats, key, title, folder, meta, record, missing, uploaded,
+            episodes=episodes, complete_season=False, notifications=notifications,
         )
-        self._sync_season_episodes(record, local_episodes, uploaded)
-        self._save_state(state)
 
-    def _upload_season_files(
+    def _upload_unit(
         self,
         state: Dict[str, Any],
         stats: Dict[str, Any],
         key: str,
         title: str,
-        season: Dict[str, Any],
+        folder: Path,
+        meta: Dict[str, Any],
         record: Dict[str, Any],
-        files: List[Path],
+        files: Sequence[Path],
         uploaded: set,
-        complete_season: bool,
+        episodes: Optional[Dict[int, List[Path]]] = None,
+        numbers: Optional[set] = None,
+        complete_season: bool = False,
         notifications: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
-        """上传季目录中缺失的文件，并更新文件级记录与完结状态。"""
+        """上传某一季缺失的文件，并刷新文件级记录与完结状态。"""
         target_dir = self._target_dir()
         if not target_dir:
             stats["failed"] += 1
             self._record(state, "电视剧", title, False, "无法获取目标目录")
             return
-        ok_names, failed_names, held = self._upload_files(files, target_dir, state, key)
-        if ok_names and notifications is not None:
-            uploaded_paths = [file for file in files if file.name in set(ok_names)]
-            self._record_uploads(
-                notifications,
-                "tv",
-                season["tmdb"],
-                self._display_name(season["series_name"]),
-                uploaded_paths,
-                seasons={int(season["season"]): self._uploaded_episode_numbers(season, ok_names)},
-            )
+        ok_names, failed_names, held = self._handle_files(state, target_dir, files, meta)
         if ok_names:
             uploaded.update(ok_names)
             self._set_record_files(record, uploaded)
             record["time"] = self._now()
+            self._notify_uploads(notifications, meta, ok_names, files)
         if complete_season:
-            all_files = self._uploadable_files(Path(season["path"]))
+            all_files = self._uploadable_files(folder)
             if all(file.name in uploaded for file in all_files):
-                self._finish_season(state, key, title, set(season["episodes"]))
-        else:
-            self._sync_season_episodes(record, season["episodes"], uploaded)
+                self._finish_season(state, key, title, numbers or set(episodes or {}))
+        elif episodes is not None:
+            self._sync_season_episodes(record, episodes, uploaded)
+        self._count_stats(stats, ok_names, failed_names, held)
         if held:
-            stats["deferred"] = stats.get("deferred", 0) + len(held)
             self._record(
                 state, "电视剧", title, True,
-                f"暂缓 {len(held)} 个文件（非秒传，等待下次重试）：{', '.join(held[:3])}",
+                f"暂缓 {len(held)} 个文件（暂不可秒传，已记入待重试）：{self._preview(held)}",
             )
         elif ok_names and not failed_names:
-            stats["copied"] += 1
             self._record(state, "电视剧", title, True, f"已上传 {len(ok_names)} 个文件")
         if failed_names:
-            stats["failed"] += 1
             self._record(state, "电视剧", title, False, f"{len(failed_names)} 个文件上传失败")
+
+    @staticmethod
+    def _count_stats(
+        stats: Dict[str, Any],
+        ok_names: Sequence[str],
+        failed_names: Sequence[str],
+        held: Sequence[str],
+    ) -> None:
+        """按条目结果累计扫描统计。"""
+        if ok_names and not failed_names:
+            stats["copied"] = int(stats.get("copied") or 0) + 1
+        if failed_names:
+            stats["failed"] = int(stats.get("failed") or 0) + 1
+        if held:
+            stats["held"] = int(stats.get("held") or 0) + len(held)
+
+    @staticmethod
+    def _preview(names: Sequence[str], limit: int = 3) -> str:
+        """取前若干个文件名用于日志摘要。"""
+        items = [str(name) for name in names]
+        text = "、".join(items[:limit])
+        if len(items) > limit:
+            text = f"{text} 等 {len(items)} 个"
+        return text or "-"
 
     @staticmethod
     def _sync_season_episodes(
@@ -878,9 +773,9 @@ class CloudArchiveTransfer(_PluginBase):
                 names.append(paths[0].name)
         return names
 
-    def _finish_season(self, state: Dict[str, Any], key: str, title: str, numbers: set) -> None:
+    def _finish_season(self, state: Dict[str, Any], key: str, title: str, numbers: Iterable[int]) -> None:
         """把整季标记为已搬运完成。"""
-        record = state["done"].get(key) or {}
+        record = self._done_record(state, key, "电视剧", title)
         record.update(
             {
                 "time": self._now(),
@@ -888,170 +783,80 @@ class CloudArchiveTransfer(_PluginBase):
                 "title": title,
                 "target": str(self._cfg.get("target_path") or ""),
                 "completed": True,
-                "episodes": sorted(numbers),
+                "episodes": sorted(int(number) for number in numbers),
             }
         )
-        state["done"][key] = record
-
-    def _copy(
-        self,
-        path: Path,
-        media_type: MediaType,
-        tmdb_id: str,
-        season: Optional[int] = None,
-    ) -> Tuple[bool, str]:
-        """调用宿主整理链把一个文件或目录复制到目标网盘目录。"""
-        try:
-            item = StorageChain().get_file_item(storage="local", path=path)
-        except Exception as exc:  # noqa: BLE001 - 读取源文件项失败
-            return False, f"读取源文件项失败：{exc}"
-        if not item:
-            return False, "未能读取源文件项"
-        target_storage = str(self._cfg.get("target_storage") or "")
-        try:
-            target_storage = StorageHelper().get_storage_id(target_storage)
-        except Exception as exc:  # noqa: BLE001 - 别名解析失败时保留原值
-            logger.debug(f"115 网盘秒传助手 目标存储标识解析失败，保留原值：{exc}")
-        try:
-            ok, message = TransferChain().manual_transfer(
-                fileitem=item,
-                target_storage=target_storage,
-                target_path=Path(str(self._cfg.get("target_path") or "")),
-                transfer_type="copy",
-                media_source=MediaSource.TMDB,
-                media_id=str(tmdb_id),
-                mtype=media_type,
-                season=season,
-                force=False,
-                background=False,
-                scrape=False,
-            )
-        except Exception as exc:  # noqa: BLE001 - 整理链异常转为单条失败
-            return False, f"整理链异常：{exc}"
-        return bool(ok), str(message or "")
-
-    # ====================== 目标与秒传 ======================
-
-    def _target_storage_id(self) -> str:
-        """把配置的目标存储解析为稳定实例 ID。"""
-        configured = str(self._cfg.get("target_storage") or "").strip()
-        if not configured:
-            return ""
-        try:
-            return StorageHelper().get_storage_id(configured)
-        except Exception as exc:  # noqa: BLE001 - 解析失败时回退原值
-            logger.debug(f"115 网盘秒传助手 目标存储解析失败，使用原值：{exc}")
-            return configured
-
-    def _target_dir(self) -> Optional[Any]:
-        """取得目标目录项，缺失时由存储实现创建。"""
-        storage_id = self._target_storage_id()
-        if not storage_id:
-            return None
-        try:
-            return StorageChain().get_folder(
-                storage=storage_id, path=Path(str(self._cfg.get("target_path") or ""))
-            )
-        except Exception as exc:  # noqa: BLE001 - 目标目录读取失败按不可用处理
-            logger.warning(f"115 网盘秒传助手 获取目标目录失败：{exc}")
-            return None
-
-    def _rapid_pan(self) -> Optional[Any]:
-        """按目标存储实例取得支持秒传预检的 115 客户端，其他存储返回 None。"""
-        storage_id = self._target_storage_id()
-        if not storage_id:
-            return None
-        try:
-            conf = StorageHelper().get_storage(storage_id)
-        except Exception as exc:  # noqa: BLE001 - 配置读取失败按不可用处理
-            logger.debug(f"115 网盘秒传助手 读取目标存储配置失败：{exc}")
-            return None
-        if not conf or (conf.type or "").lower() != U115_STORAGE_TYPE:
-            return None
-        try:
-            from app.modules.filemanager.storages.u115 import U115Pan
-
-            return U115Pan(storage_id)
-        except Exception as exc:  # noqa: BLE001 - 模块不可用时自动降级
-            logger.debug(f"115 网盘秒传助手 加载 115 上传模块失败，跳过预检：{exc}")
-            return None
-
-    def _rapid_status(self, path: Path, target_dir: Optional[Any] = None) -> Dict[str, Any]:
-        """
-        只调用 115 上传初始化接口判断文件能否秒传，不产生任何上传数据。
-
-        :param path: 待检查的本地文件
-        :param target_dir: 已取得的目标目录项；为空时按配置查询
-        :return: {"state": hit/miss/off/unavailable/unknown, "reason": ...}
-        """
-        if not self._cfg.get("rapid_check"):
-            return {"state": "off", "reason": "未启用秒传预检"}
-        pan = self._rapid_pan()
-        if pan is None:
-            return {"state": "unavailable", "reason": "目标存储不支持秒传预检"}
-        try:
-            size = path.stat().st_size
-            folder = target_dir or self._target_dir()
-            if not folder or not folder.fileid:
-                return {"state": "unknown", "reason": "无法获取目标目录标识"}
-            file_sha1, file_preid = pan._calc_upload_sha1(path)
-            resp = pan._request_api(
-                "POST",
-                "/open/upload/init",
-                data={
-                    "file_name": path.name,
-                    "file_size": size,
-                    "target": f"U_1_{folder.fileid}",
-                    "fileid": file_sha1,
-                    "preid": file_preid,
-                },
-            )
-        except Exception as exc:  # noqa: BLE001 - 预检失败不影响后续流程
-            return {"state": "unknown", "reason": f"预检异常：{exc}"}
-        if not isinstance(resp, dict) or not resp.get("state"):
-            return {"state": "unknown", "reason": "上传初始化接口无有效响应"}
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        if data.get("status") == 2:
-            return {"state": "hit", "reason": "", "size": size}
-        return {"state": "miss", "reason": "", "size": size}
 
     # ====================== 逐文件上传 ======================
 
-    def _blocked_exts(self) -> set:
-        """返回当前配置的禁传后缀集合；配置为空表示不禁止任何后缀。"""
-        return set(_parse_exts(str(self._cfg.get("block_exts") or "")))
-
-    def _uploadable_files(self, folder: Path) -> List[Path]:
+    def _handle_files(
+        self,
+        state: Dict[str, Any],
+        target_dir: Any,
+        files: Sequence[Path],
+        meta: Dict[str, Any],
+        force: bool = False,
+        abort_on_miss: bool = True,
+    ) -> Tuple[List[str], List[str], List[str]]:
         """
-        列出目录内待上传文件：除隐藏文件与「禁传后缀」之外的全部文件。
+        按秒传策略逐文件上传。
 
-        禁传后缀来自插件配置（默认 jpg/jpeg/png/nfo/webp），清空配置即可全部上传。
+        - 默认（force=False）：先预检是否可秒传；不可秒传时：
+          abort_on_miss=True（剧集）= 整条中断，命中文件与剩余文件一起入队；
+          abort_on_miss=False（电影多版本）= 只中断该文件，同目录其它版本继续上传
+        - force=True：跳过预检直接上传（强制上传），仍可被「中断任务」随时打断
+
+        :param state: 插件状态，用于维护待重试队列
+        :param target_dir: 目标目录项
+        :param files: 待上传文件
+        :param meta: 条目信息（key/kind/tmdb/title/season/folder）
+        :param force: 是否强制上传
+        :param abort_on_miss: 预检未命中时是否中断整个条目（剧集）还是只中断该文件（电影多版本）
+        :return: (成功文件名, 失败文件名, 暂缓文件名)
         """
-        blocked = self._blocked_exts()
-        try:
-            files = sorted(folder.iterdir(), key=lambda item: item.name)
-        except OSError:
-            return []
-        result: List[Path] = []
-        for file in files:
-            if not file.is_file() or file.name.startswith("."):
-                continue
-            if file.suffix.lower().lstrip(".") in blocked:
-                continue
-            result.append(file)
-        return result
-
-    def _target_type(self) -> str:
-        """返回目标存储的提供方类型（如 u115、local），未知时返回空串。"""
-        storage_id = self._target_storage_id()
-        if not storage_id:
-            return ""
-        try:
-            conf = StorageHelper().get_storage(storage_id)
-        except Exception as exc:  # noqa: BLE001 - 配置读取失败按未知处理
-            logger.debug(f"115 网盘秒传助手 读取目标存储类型失败：{exc}")
-            return ""
-        return (conf.type or "").lower() if conf else ""
+        ok_names: List[str] = []
+        failed_names: List[str] = []
+        held: List[str] = []
+        pending_files = list(files)
+        for index, file in enumerate(pending_files):
+            if self._stop_requested():
+                logger.info("115 网盘秒传助手 收到中断指令，停止处理后续文件")
+                self._task_set(note="已被手动中断")
+                break
+            self._task_set(current=file.name)
+            if not force:
+                verdict = self._rapid_status(file, target_dir)
+                state_name = str(verdict.get("state") or "unknown")
+                if state_name == "miss":
+                    if not abort_on_miss:
+                        # 多版本电影：不同版本各自独立，一个不可秒传不影响其它版本
+                        self._pending_add(state, meta, file, "暂不可秒传")
+                        held.append(file.name)
+                        self._task_add(held=1)
+                        self._save_state(state)
+                        continue
+                    self._pending_add(state, meta, file, "暂不可秒传，本条目已中断")
+                    rest = pending_files[index + 1:]
+                    for rest_file in rest:
+                        self._pending_add(state, meta, rest_file, "条目已中断，等待重试")
+                    held.extend([file.name] + [item.name for item in rest])
+                    self._task_add(held=1 + len(rest))
+                    self._task_set(note="不可秒传，已中断该条目并记入待重试")
+                    self._save_state(state)
+                    break
+                if state_name in ("off", "unavailable", "unknown"):
+                    logger.debug(
+                        f"115 网盘秒传助手 {file.name} 秒传预检无结论：{verdict.get('reason')}，直接上传"
+                    )
+            if self._upload_file(file, target_dir):
+                ok_names.append(file.name)
+                self._pending_drop(state, str(meta.get("key") or ""), [file.name])
+                self._task_add(uploaded=1)
+            else:
+                failed_names.append(file.name)
+                self._task_add(failed=1)
+            self._save_state(state)
+        return ok_names, failed_names, held
 
     def _upload_file(self, path: Path, target_dir: Any) -> bool:
         """
@@ -1081,61 +886,730 @@ class CloudArchiveTransfer(_PluginBase):
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def _upload_files(
+    def _rapid_status(self, path: Path, target_dir: Optional[Any] = None) -> Dict[str, Any]:
+        """
+        只调用 115 上传初始化接口判断文件能否秒传，不产生任何上传数据。
+
+        :param path: 待检查的本地文件
+        :param target_dir: 已取得的目标目录项；为空时按配置查询
+        :return: {"state": hit/miss/off/unavailable/unknown, "reason": ...}
+        """
+        pan = self._rapid_pan()
+        if pan is None:
+            return {"state": "unavailable", "reason": "目标存储不支持秒传预检"}
+        try:
+            size = path.stat().st_size
+            folder = target_dir or self._target_dir()
+            if not folder or not folder.fileid:
+                return {"state": "unknown", "reason": "无法获取目标目录标识"}
+            file_sha1, file_preid = pan._calc_upload_sha1(path)
+            resp = pan._request_api(
+                "POST",
+                "/open/upload/init",
+                data={
+                    "file_name": path.name,
+                    "file_size": size,
+                    "target": f"U_1_{folder.fileid}",
+                    "fileid": file_sha1,
+                    "preid": file_preid,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - 预检失败不影响后续流程
+            return {"state": "unknown", "reason": f"预检异常：{exc}"}
+        if not isinstance(resp, dict) or not resp.get("state"):
+            return {"state": "unknown", "reason": "上传初始化接口无有效响应"}
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if data.get("status") == 2:
+            return {"state": "hit", "reason": "", "size": size}
+        return {"state": "miss", "reason": "", "size": size}
+
+    def _rapid_pan(self) -> Optional[Any]:
+        """按目标存储实例取得支持秒传预检的 115 客户端，其他存储返回 None。"""
+        storage_id = self._target_storage_id()
+        if not storage_id or self._target_type() != U115_STORAGE_TYPE:
+            return None
+        try:
+            from app.modules.filemanager.storages.u115 import U115Pan
+
+            return U115Pan(storage_id)
+        except Exception as exc:  # noqa: BLE001 - 模块不可用时自动降级
+            logger.debug(f"115 网盘秒传助手 加载 115 上传模块失败，跳过预检：{exc}")
+            return None
+
+    # ====================== 目标存储 ======================
+
+    def _target_storage_id(self) -> str:
+        """把配置的目标存储解析为稳定实例 ID。"""
+        configured = str(self._cfg.get("target_storage") or "").strip()
+        if not configured:
+            return ""
+        try:
+            return StorageHelper().get_storage_id(configured)
+        except Exception as exc:  # noqa: BLE001 - 解析失败时回退原值
+            logger.debug(f"115 网盘秒传助手 目标存储解析失败，使用原值：{exc}")
+            return configured
+
+    def _target_dir(self) -> Optional[Any]:
+        """取得目标目录项，缺失时由存储实现创建。"""
+        storage_id = self._target_storage_id()
+        if not storage_id:
+            return None
+        try:
+            return StorageChain().get_folder(
+                storage=storage_id, path=Path(str(self._cfg.get("target_path") or ""))
+            )
+        except Exception as exc:  # noqa: BLE001 - 目标目录读取失败按不可用处理
+            logger.warning(f"115 网盘秒传助手 获取目标目录失败：{exc}")
+            return None
+
+    def _target_type(self) -> str:
+        """返回目标存储的提供方类型（如 u115、local），未知时返回空串。"""
+        storage_id = self._target_storage_id()
+        if not storage_id:
+            return ""
+        try:
+            conf = StorageHelper().get_storage(storage_id)
+        except Exception as exc:  # noqa: BLE001 - 配置读取失败按未知处理
+            logger.debug(f"115 网盘秒传助手 读取目标存储类型失败：{exc}")
+            return ""
+        return (conf.type or "").lower() if conf else ""
+
+    def _blocked_exts(self) -> set:
+        """返回当前配置的禁传后缀集合；配置为空表示不禁止任何后缀。"""
+        return set(_parse_exts(str(self._cfg.get("block_exts") or "")))
+
+    def _uploadable_files(self, folder: Path) -> List[Path]:
+        """
+        列出目录内待上传文件：除隐藏文件与「禁传后缀」之外的全部文件。
+
+        禁传后缀来自插件配置（默认 jpg/jpeg/png/nfo/webp），清空配置即可全部上传。
+        """
+        blocked = self._blocked_exts()
+        try:
+            files = sorted(folder.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return []
+        result: List[Path] = []
+        for file in files:
+            if not file.is_file() or file.name.startswith("."):
+                continue
+            if file.suffix.lower().lstrip(".") in blocked:
+                continue
+            result.append(file)
+        return result
+
+    @staticmethod
+    def _entry_mtime(item: Path) -> float:
+        """
+        取条目的最后修改时间。
+
+        目录自身的时间只在直接子项增删时变化，剧集新集落在季目录里不会更新父目录，
+        因此目录再比较一次一级子目录的时间，取其中最新值。
+        """
+        try:
+            latest = item.stat().st_mtime
+        except OSError:
+            return 0.0
+        if not item.is_dir():
+            return latest
+        try:
+            for child in item.iterdir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                try:
+                    latest = max(latest, child.stat().st_mtime)
+                except OSError:
+                    continue
+        except OSError:
+            return latest
+        return latest
+
+    def _count_uploadable_files(self, folder: Path) -> int:
+        """递归统计目录下的可上传文件数（跳过隐藏项与禁传后缀），用于目录列表展示。"""
+        blocked = self._blocked_exts()
+        count = 0
+        for _, dirs, names in os.walk(folder):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            for name in names:
+                if name.startswith("."):
+                    continue
+                suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+                if suffix in blocked:
+                    continue
+                count += 1
+        return count
+
+    # ====================== 待重试队列 ======================
+
+    def _pending_keys(self) -> List[str]:
+        """返回待重试队列里的条目键。"""
+        return list((self._load_state().get("pending") or {}).keys())
+
+    def _pending_add(self, state: Dict[str, Any], meta: Dict[str, Any], file: Path, reason: str) -> None:
+        """把无法秒传的文件记入待重试队列，并保留条目信息便于页面展开。"""
+        key = str(meta.get("key") or "")
+        if not key:
+            return
+        pending = state.setdefault("pending", {})
+        entry = pending.get(key)
+        if not isinstance(entry, dict):
+            entry = {"files": {}}
+            pending[key] = entry
+        entry["kind"] = str(meta.get("kind") or entry.get("kind") or "manual")
+        entry["tmdb"] = str(meta.get("tmdb") or entry.get("tmdb") or "")
+        entry["title"] = str(meta.get("title") or entry.get("title") or "")
+        season = meta.get("season")
+        entry["season"] = int(season) if isinstance(season, int) else entry.get("season")
+        if meta.get("folder"):
+            entry["folder"] = str(meta["folder"])
+        entry.setdefault("folder", "")
+        files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+        try:
+            size = file.stat().st_size
+        except OSError:
+            size = 0
+        files[file.name] = {
+            "time": self._now(),
+            "size": size,
+            "episode": self._episode_number(file.name),
+            "reason": reason,
+        }
+        entry["files"] = files
+
+    def _pending_drop(self, state: Dict[str, Any], key: str, names: Sequence[str]) -> None:
+        """从待重试队列移除指定文件；条目空了就整条移除。names 为空表示移除整条。"""
+        pending = state.get("pending") or {}
+        entry = pending.get(key)
+        if not isinstance(entry, dict):
+            return
+        files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+        if names:
+            for name in names:
+                files.pop(str(name), None)
+        else:
+            files = {}
+        if files:
+            entry["files"] = files
+        else:
+            pending.pop(key, None)
+
+    def _pending_groups(self, state: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """把待重试队列按 TMDB 条目聚合，供页面「条目 → 季 → 集」展开。"""
+        groups: Dict[str, Dict[str, Any]] = {}
+        for key, raw in (state.get("pending") or {}).items():
+            if not isinstance(raw, dict):
+                continue
+            files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
+            if not files:
+                continue
+            info = self._key_meta(key)
+            kind = str(raw.get("kind") or info["kind"] or "manual")
+            tmdb = str(raw.get("tmdb") or info["tmdb"] or "")
+            season = raw.get("season")
+            if not isinstance(season, int):
+                season = info["season"]
+            group_key = f"{kind}:{tmdb}" if tmdb and kind in ("movie", "tv") else key
+            group = groups.get(group_key)
+            if group is None:
+                group = {
+                    "group": group_key,
+                    "kind": kind,
+                    "tmdb": tmdb,
+                    "title": self._entry_title(key, raw, info),
+                    "total_files": 0,
+                    "total_size": 0,
+                    "latest": "",
+                    "entries": [],
+                }
+                groups[group_key] = group
+            rows: List[Dict[str, Any]] = []
+            for name, detail in files.items():
+                detail = detail if isinstance(detail, dict) else {}
+                size = int(detail.get("size") or 0)
+                episode = detail.get("episode")
+                if episode is None:
+                    episode = self._episode_number(str(name))
+                row = {
+                    "name": str(name),
+                    "episode": int(episode) if isinstance(episode, int) else None,
+                    "size": size,
+                    "time": str(detail.get("time") or ""),
+                    "reason": str(detail.get("reason") or ""),
+                }
+                rows.append(row)
+                group["total_files"] += 1
+                group["total_size"] += size
+                if row["time"] > group["latest"]:
+                    group["latest"] = row["time"]
+            rows.sort(key=lambda item: (item["episode"] if item["episode"] is not None else 9999, item["name"]))
+            group["entries"].append(
+                {
+                    "key": str(key),
+                    "season": int(season) if isinstance(season, int) else None,
+                    "season_label": f"S{int(season):02d}" if isinstance(season, int) else "",
+                    "folder": str(raw.get("folder") or ""),
+                    "files": rows,
+                }
+            )
+        result = list(groups.values())
+        for group in result:
+            group["entries"].sort(
+                key=lambda item: (item["season"] if isinstance(item["season"], int) else 0),
+            )
+            if group["kind"] != "tv":
+                continue
+            labels = [entry["season_label"] for entry in group["entries"] if entry["season_label"]]
+            if len(labels) == 1:
+                group["title"] = f"{group['title']} {labels[0]}"
+            elif labels:
+                group["title"] = f"{group['title']}（{len(labels)} 季）"
+        result.sort(key=lambda item: (item["latest"], item["title"]), reverse=True)
+        return result
+
+    def _entry_title(self, key: str, entry: Dict[str, Any], info: Dict[str, Any]) -> str:
+        """解析条目展示名：剧集优先用剧名，缺剧名时按季目录或源目录发现结果补齐。"""
+        kind = str(entry.get("kind") or info["kind"] or "manual")
+        title = str(entry.get("title") or "").strip()
+        if kind != "tv":
+            return title or str(info["title"] or "") or self._display_key(key)
+        if not title or title.upper().startswith("TMDB "):
+            series = self._series_name(key, entry)
+            if series:
+                return series
+        return title or str(info["title"] or "") or self._display_key(key)
+
+    def _series_name(self, key: str, entry: Dict[str, Any]) -> str:
+        """从记录的季目录或源目录扫描结果里取剧集名。"""
+        folder = str(entry.get("folder") or "")
+        if folder:
+            name = Path(folder).parent.name
+            if name:
+                return self._display_name(name)
+        root = self._source_root()
+        if root.is_dir():
+            for season in self._discover_seasons(root):
+                if self._season_key(season) == key:
+                    return self._display_name(season["series_name"])
+        return ""
+
+
+    @staticmethod
+    def _migrate_pending(pending: Any) -> Dict[str, Dict[str, Any]]:
+        """兼容旧版待重试结构：旧版按「文件名 → 信息」存文件，这里统一包成条目结构。"""
+        result: Dict[str, Dict[str, Any]] = {}
+        if not isinstance(pending, dict):
+            return result
+        for key, raw in pending.items():
+            if not isinstance(raw, dict):
+                continue
+            if isinstance(raw.get("files"), dict):
+                entry = dict(raw)
+                entry["files"] = {
+                    str(name): (detail if isinstance(detail, dict) else {})
+                    for name, detail in raw["files"].items()
+                }
+            else:
+                info = CloudArchiveTransfer._key_meta(str(key))
+                entry = {
+                    "kind": info["kind"],
+                    "tmdb": info["tmdb"],
+                    "title": info["title"],
+                    "season": info["season"],
+                    "folder": "",
+                    "files": {
+                        str(name): (detail if isinstance(detail, dict) else {})
+                        for name, detail in raw.items()
+                    },
+                }
+            if not entry["files"]:
+                continue
+            info = CloudArchiveTransfer._key_meta(str(key))
+            if not entry.get("kind"):
+                entry["kind"] = info["kind"]
+            entry.setdefault("tmdb", info["tmdb"])
+            entry.setdefault("title", info["title"])
+            entry.setdefault("season", info["season"])
+            entry.setdefault("folder", "")
+            result[str(key)] = entry
+        return result
+
+    def _locate_pending_path(self, key: str, entry: Dict[str, Any], name: str) -> Optional[Path]:
+        """定位待重试文件：优先用记录的目录，其次按去重键重新发现。"""
+        folder = str(entry.get("folder") or "")
+        if folder:
+            candidate = Path(folder) / name
+            if candidate.is_file():
+                return candidate
+        if key.startswith("manual:"):
+            candidate = Path(key.split(":", 1)[1]) / name
+            return candidate if candidate.is_file() else None
+        root = Path(str(self._cfg.get("source_path") or "")).expanduser()
+        if not root.is_dir():
+            return None
+        if key.startswith("movie:"):
+            for movie in self._discover_movies(root):
+                if self._movie_key(movie) == key:
+                    candidate = Path(movie["path"]) / name
+                    if candidate.is_file():
+                        return candidate
+            return None
+        if key.startswith("tv:"):
+            for season in self._discover_seasons(root):
+                if self._season_key(season) == key:
+                    candidate = Path(season["path"]) / name
+                    if candidate.is_file():
+                        return candidate
+            return None
+        return None
+
+    def _new_files_in_folder(
         self,
-        files: Sequence[Path],
-        target_dir: Any,
         state: Dict[str, Any],
         key: str,
-        manual: bool = False,
-    ) -> Tuple[List[str], List[str], List[str]]:
+        entry: Dict[str, Any],
+        known: Sequence[str],
+    ) -> List[str]:
         """
-        按秒传策略逐文件上传。
+        扫描条目目录，返回既不在已搬运记录、也不在待重试清单里的新文件。
 
-        - 预检命中：直接上传（115 内部走秒传）
-        - 预检未命中且 rapid_mode=hold：不上传，记入待重试队列
-        - 未勾选秒传预检 / 预检无结论：直接上传
-        - manual=True：跳过秒传预检直接上传，且可被「终止上传」按钮中断
-
-        :param files: 待上传文件
-        :param target_dir: 目标目录项
-        :param state: 插件状态（用于累计 pending 队列）
-        :param key: 条目去重键
-        :param manual: 是否为手动触发（不受秒传限制）
-        :return: (成功文件名列表, 失败文件名列表, 被暂缓的文件名列表)
+        多版本电影常被补进同一个目录，重试整项时用这个结果顺带感知目录变化。
         """
-        rapid_on = bool(self._cfg.get("rapid_check")) and not manual
-        hold = (not manual) and str(self._cfg.get("rapid_mode") or "") == "hold"
-        pending = state.setdefault("pending", {}).setdefault(key, {})
-        ok_names: List[str] = []
-        failed_names: List[str] = []
-        held: List[str] = []
-        for file in files:
-            if manual and self._pending_stop.is_set():
-                logger.info("115 网盘秒传助手 手动上传已被终止，停止处理后续文件")
+        folder = str(entry.get("folder") or "")
+        if not folder:
+            return []
+        path = Path(folder)
+        if not path.is_dir():
+            return []
+        record = (state.get("done") or {}).get(key)
+        uploaded = self._record_files(record) if isinstance(record, dict) else set()
+        seen = {str(name) for name in known} | uploaded
+        return [file.name for file in self._uploadable_files(path) if file.name not in seen]
+
+    # ====================== 重试与强制上传 ======================
+
+    def _retry_body(
+        self,
+        keys: Sequence[str],
+        files: Sequence[str],
+        force: bool,
+        trigger: str = "秒传重试",
+    ) -> None:
+        """
+        重试待重试队列：默认只上传已可秒传的文件，force=True 时跳过预检直接上传。
+
+        :param keys: 待重试条目键，可包含多个季或整组 TMDB 条目
+        :param files: 限定文件名；为空表示处理条目下的全部文件
+        :param force: 是否强制上传
+        :param trigger: 触发来源，用于日志
+        """
+        state = self._load_state()
+        pending = state.get("pending") or {}
+        wanted = {str(name) for name in files if str(name)}
+        targets: List[Tuple[str, Dict[str, Any], List[str]]] = []
+        for key in keys:
+            entry = pending.get(key)
+            if not isinstance(entry, dict):
+                continue
+            entry_files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+            names = [name for name in entry_files if not wanted or name in wanted]
+            if names and not wanted:
+                # 整项/整季重试时顺带感知目录变化：同一目录后来新增的版本也会一起处理
+                names.extend(self._new_files_in_folder(state, str(key), entry, names))
+            if names:
+                targets.append((str(key), entry, names))
+        total = sum(len(names) for _, _, names in targets)
+        self._task_set(total=total)
+        if not total:
+            self._record(state, "重试", trigger, True, "没有可处理的待重试文件")
+            self._save_state(state)
+            return
+        target_dir = self._target_dir()
+        if not target_dir:
+            self._record(state, "重试", trigger, False, "无法获取目标目录")
+            self._task_add(failed=1)
+            self._save_state(state)
+            return
+        notifications: Dict[str, Dict[str, Any]] = {}
+        for key, entry, names in targets:
+            if self._stop_requested():
                 break
-            state_name = "upload"
-            if rapid_on:
-                verdict = self._rapid_status(file, target_dir)
-                state_name = str(verdict.get("state") or "unknown")
-                if state_name == "miss" and hold:
-                    pending[file.name] = {"time": self._now(), "size": file.stat().st_size}
-                    held.append(file.name)
+            meta = {
+                "key": key,
+                "kind": str(entry.get("kind") or "manual"),
+                "tmdb": str(entry.get("tmdb") or ""),
+                "title": str(entry.get("title") or self._display_key(key)),
+                "season": entry.get("season") if isinstance(entry.get("season"), int) else None,
+                "folder": str(entry.get("folder") or ""),
+            }
+            paths: List[Path] = []
+            for name in names:
+                path = self._locate_pending_path(key, entry, name)
+                if path is None:
+                    self._pending_drop(state, key, [name])
+                    self._record(state, "重试", name, False, "源文件已不存在，已移出待重试队列")
                     continue
-                if state_name in ("off", "unavailable", "unknown"):
-                    logger.debug(
-                        f"115 网盘秒传助手 {file.name} 秒传预检无结论：{verdict.get('reason')}，直接上传"
-                    )
-            if self._upload_file(file, target_dir):
-                ok_names.append(file.name)
-                pending.pop(file.name, None)
-            else:
-                failed_names.append(file.name)
-        if not pending and key in state.get("pending", {}):
-            state["pending"].pop(key, None)
-        return ok_names, failed_names, held
+                paths.append(path)
+            if not paths:
+                self._save_state(state)
+                continue
+            ok_names, failed_names, held = self._handle_files(
+                state, target_dir, paths, meta, force=force,
+                abort_on_miss=str(meta["kind"]) == "tv",
+            )
+            self._task_add(processed=len(paths))
+            if ok_names:
+                record = self._done_record(state, key, self._kind_label(meta["kind"]), meta["title"])
+                uploaded = self._record_files(record)
+                uploaded.update(ok_names)
+                self._set_record_files(record, uploaded)
+                record["time"] = self._now()
+                self._notify_uploads(notifications, meta, ok_names, paths)
+                self._record(
+                    state, "重试", meta["title"], True,
+                    f"{'强制' if force else '秒传'}上传成功 {len(ok_names)} 个文件",
+                )
+            if held:
+                self._record(
+                    state, "重试", meta["title"], True,
+                    f"仍有 {len(held)} 个文件暂不可秒传，继续留在队列：{self._preview(held)}",
+                )
+            if failed_names:
+                self._record(state, "重试", meta["title"], False, f"{len(failed_names)} 个文件上传失败")
+            self._save_state(state)
+        self._save_state(state)
+        self._send_notifications(notifications)
+
+    def _manual_body(self, paths: Sequence[Path], force: bool) -> None:
+        """把用户手动选择的目录或文件按同一套秒传策略上传。"""
+        state = self._load_state()
+        units: List[Dict[str, Any]] = []
+        for path in paths:
+            units.extend(self._collect_units(path))
+        total = sum(len(unit["files"]) for unit in units)
+        self._task_set(total=total)
+        if not total:
+            self._record(state, "手动上传", "所选路径", False, "没有可上传的文件（可能全部命中禁传后缀）")
+            self._save_state(state)
+            return
+        target_dir = self._target_dir()
+        if not target_dir:
+            self._record(state, "手动上传", "所选路径", False, "无法获取目标目录")
+            self._task_add(failed=1)
+            self._save_state(state)
+            return
+        notifications: Dict[str, Dict[str, Any]] = {}
+        for unit in units:
+            if self._stop_requested():
+                break
+            meta = unit["meta"]
+            record = self._done_record(
+                state, str(meta["key"]), self._kind_label(str(meta["kind"])), str(meta["title"]),
+            )
+            ok_names, failed_names, held = self._handle_files(
+                state, target_dir, unit["files"], meta, force=force,
+                abort_on_miss=str(meta["kind"]) == "tv",
+            )
+            self._task_add(processed=len(unit["files"]))
+            if ok_names:
+                uploaded = self._record_files(record)
+                uploaded.update(ok_names)
+                self._set_record_files(record, uploaded)
+                record["time"] = self._now()
+                self._notify_uploads(notifications, meta, ok_names, unit["files"])
+            if held:
+                self._record(
+                    state, "手动上传", str(meta["title"]), True,
+                    f"暂缓 {len(held)} 个文件（暂不可秒传，已记入待重试）：{self._preview(held)}",
+                )
+            elif ok_names and not failed_names:
+                self._record(
+                    state, "手动上传", str(meta["title"]), True,
+                    f"{'强制' if force else '秒传'}上传成功 {len(ok_names)} 个文件",
+                )
+            if failed_names:
+                self._record(
+                    state, "手动上传", str(meta["title"]), False, f"{len(failed_names)} 个文件上传失败",
+                )
+            self._save_state(state)
+        self._save_state(state)
+        self._send_notifications(notifications)
+
+    # ====================== 路径展开与浏览 ======================
+
+    def _collect_units(self, path: Path, depth: int = 0) -> List[Dict[str, Any]]:
+        """把用户选择的路径展开成上传单元：电影目录、季目录、普通目录或单文件。"""
+        if path.is_file():
+            return [self._file_unit(path)]
+        if not path.is_dir():
+            return []
+        match = TMDB_PATTERN.search(path.name) or TMDB_PATTERN.search(path.parent.name)
+        tmdb = match.group(1) if match else ""
+        season_dirs = [
+            child for child in self._subdirs(path) if self._season_number(child.name) is not None
+        ]
+        if tmdb and season_dirs:
+            return [self._season_unit(child, tmdb, series=path) for child in season_dirs]
+        files = self._uploadable_files(path)
+        if files:
+            return [self._folder_unit(path, files, tmdb)]
+        if depth >= UNIT_DEPTH_LIMIT:
+            return []
+        units: List[Dict[str, Any]] = []
+        for child in self._subdirs(path):
+            units.extend(self._collect_units(child, depth + 1))
+        return units
+
+    def _folder_unit(self, folder: Path, files: Sequence[Path], tmdb: str) -> Dict[str, Any]:
+        """把一个目录展开成电影单元或剧集单元（按文件名推断是否按集存放）。"""
+        season_number = self._season_number(folder.name)
+        numbers = {number for number in (self._episode_number(file.name) for file in files) if number}
+        looks_like_tv = season_number is not None or (numbers and len(numbers) * 2 >= len(files))
+        if looks_like_tv:
+            return self._season_unit(
+                folder, tmdb, season=season_number if season_number is not None else 1,
+                series=folder.parent,
+            )
+        return self._movie_unit(folder, files, tmdb)
+
+    def _season_unit(
+        self,
+        season_dir: Path,
+        tmdb: str,
+        season: Optional[int] = None,
+        series: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """构造一个季上传单元。"""
+        number = season if season is not None else self._season_number(season_dir.name)
+        number = int(number) if number is not None else 1
+        series_dir = series or season_dir.parent
+        files = self._uploadable_files(season_dir)
+        if tmdb:
+            key = f"tv:{tmdb}:S{number}"
+            kind = "tv"
+            title = self._display_name(series_dir.name)
+        else:
+            key = f"manual:{season_dir}"
+            kind = "manual"
+            title = self._display_name(season_dir.name)
+        return {
+            "files": files,
+            "meta": {
+                "key": key,
+                "kind": kind,
+                "tmdb": tmdb,
+                "title": title,
+                "season": number,
+                "folder": str(season_dir),
+            },
+        }
+
+    def _movie_unit(self, folder: Path, files: Sequence[Path], tmdb: str) -> Dict[str, Any]:
+        """构造一个电影（或普通目录）上传单元。"""
+        if tmdb:
+            key = f"movie:{tmdb}:{folder.name}"
+            kind = "movie"
+        else:
+            key = f"manual:{folder}"
+            kind = "manual"
+        return {
+            "files": list(files),
+            "meta": {
+                "key": key,
+                "kind": kind,
+                "tmdb": tmdb,
+                "title": self._display_name(folder.name),
+                "season": None,
+                "folder": str(folder),
+            },
+        }
+
+    def _file_unit(self, file: Path) -> Dict[str, Any]:
+        """构造单文件上传单元，尽量从上层层级推断 TMDB、季与集。"""
+        folder = file.parent
+        season_number = self._season_number(folder.name)
+        tmdb = ""
+        match = TMDB_PATTERN.search(folder.name) or TMDB_PATTERN.search(folder.parent.name)
+        if match:
+            tmdb = match.group(1)
+        if tmdb and season_number is not None:
+            key = f"tv:{tmdb}:S{int(season_number)}"
+            kind = "tv"
+            title = self._display_name(folder.parent.name)
+        elif tmdb:
+            key = f"movie:{tmdb}:{folder.name}"
+            kind = "movie"
+            title = self._display_name(folder.name)
+        else:
+            key = f"manual:{folder}"
+            kind = "manual"
+            title = self._display_name(folder.name)
+        return {
+            "files": [file],
+            "meta": {
+                "key": key,
+                "kind": kind,
+                "tmdb": tmdb,
+                "title": title,
+                "season": int(season_number) if season_number is not None else None,
+                "folder": str(folder),
+            },
+        }
+
+    def _source_root(self) -> Path:
+        """返回配置的源目录（展开 ~，不校验存在性）。"""
+        return Path(str(self._cfg.get("source_path") or "")).expanduser()
+
+    def _resolve_source_path(self, value: Any) -> Optional[Path]:
+        """把页面传入的相对/绝对路径解析到源目录范围内；越界或不存在时返回 None。"""
+        root = self._source_root()
+        try:
+            root = root.resolve()
+        except OSError:
+            return None
+        raw = Path(str(value or "")).expanduser()
+        candidate = raw if raw.is_absolute() else root / raw
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        return resolved if resolved.exists() else None
+
+    def _browse_entry(self, item: Path, root: Path) -> Dict[str, Any]:
+        """把目录项整理成页面可渲染的浏览条目。"""
+        is_dir = item.is_dir()
+        entry: Dict[str, Any] = {
+            "name": item.name,
+            "path": item.relative_to(root).as_posix() if item != root else "",
+            "type": "dir" if is_dir else "file",
+            "mtime": self._entry_mtime(item),
+        }
+        if is_dir:
+            match = TMDB_PATTERN.search(item.name)
+            entry["tmdb"] = match.group(1) if match else ""
+            entry["season"] = self._season_number(item.name)
+            children = self._subdirs(item)
+            entry["season_dirs"] = sum(
+                1 for child in children if self._season_number(child.name) is not None
+            )
+            try:
+                entry["file_count"] = self._count_uploadable_files(item)
+            except OSError:
+                entry["file_count"] = 0
+        else:
+            try:
+                entry["size"] = item.stat().st_size
+            except OSError:
+                entry["size"] = 0
+            entry["episode"] = self._episode_number(item.name)
+            entry["blocked"] = item.suffix.lower().lstrip(".") in self._blocked_exts()
+            entry["video"] = item.suffix.lower() in VIDEO_EXTS
+        return entry
+
+    # ====================== TMDB 季信息 ======================
 
     def _season_status(self, tmdb_id: str, season_number: int) -> Optional[Dict[str, Any]]:
+        """读取 TMDB 季信息，判断该季是否已完结。"""
         detail = self._tmdb_season_detail(tmdb_id, season_number)
         if not isinstance(detail, dict):
             return None
@@ -1333,6 +1807,52 @@ class CloudArchiveTransfer(_PluginBase):
         return datetime.now(astimezone(settings.TZ)).strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
+    def _clamp_minutes(value: Any, default: int = 10) -> int:
+        """把重试间隔规整到 1~1440 分钟。"""
+        try:
+            minutes = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(1, min(1440, minutes))
+
+    def _normalize_config(self, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """把传入配置合并到默认值上并统一类型；旧版本键与未知键直接丢弃。"""
+        merged: Dict[str, Any] = dict(self.defaults)
+        if config:
+            for key, value in config.items():
+                if value is None or key in LEGACY_KEYS or key not in self.defaults:
+                    continue
+                merged[key] = value
+        for key in ("enabled", "enable_movie", "enable_tv_completed", "enable_tv_incomplete", "notify"):
+            merged[key] = bool(merged.get(key))
+        merged["block_exts"] = ",".join(_parse_exts(str(merged.get("block_exts") or "")))
+        merged["tmdb_api_key"] = str(merged.get("tmdb_api_key") or "").strip()
+        merged["retry_interval_minutes"] = self._clamp_minutes(merged.get("retry_interval_minutes"))
+        for key in ("source_path", "target_storage", "target_path", "schedules"):
+            merged[key] = str(merged.get(key) or "")
+        return merged
+
+    @staticmethod
+    def _pending_config_summary(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """把暂存的上一轮配置整理成页面确认用的摘要。"""
+        pending = state.get("pending_config")
+        if not isinstance(pending, dict) or not pending:
+            return None
+        return {
+            "source_path": str(pending.get("source_path") or ""),
+            "target_storage": str(pending.get("target_storage") or ""),
+            "target_path": str(pending.get("target_path") or ""),
+            "schedules": str(pending.get("schedules") or ""),
+            "enabled": bool(pending.get("enabled")),
+            "keys": len(pending),
+        }
+
+    @staticmethod
+    def _kind_label(kind: str) -> str:
+        """把条目类型转为记录里的中文标签。"""
+        return {"movie": "电影", "tv": "电视剧"}.get(str(kind), "手动")
+
+    @staticmethod
     def _display_name(name: str) -> str:
         """去掉目录名中的 TMDB 标记用于展示。"""
         return TMDB_PATTERN.sub("", str(name)).strip() or str(name)
@@ -1348,7 +1868,29 @@ class CloudArchiveTransfer(_PluginBase):
             if len(parts) >= 3:
                 season = parts[2].lstrip("S")
                 return f"TMDB {parts[1]} S{int(season):02d}" if season.isdigit() else key
+        if key.startswith("manual:"):
+            return Path(key.split(":", 1)[1]).name or key
         return key
+
+    @staticmethod
+    def _key_meta(key: str) -> Dict[str, Any]:
+        """从去重键解析条目类型、TMDB 标识、季号与展示名。"""
+        parts = str(key).split(":", 2)
+        kind = parts[0] if parts else "manual"
+        if kind not in ("movie", "tv", "manual"):
+            kind = "manual"
+        tmdb = parts[1] if len(parts) > 1 and parts[1].isdigit() else ""
+        season: Optional[int] = None
+        title = ""
+        if kind == "tv" and len(parts) > 2:
+            tail = parts[2]
+            if tail.upper().startswith("S") and tail[1:].isdigit():
+                season = int(tail[1:])
+        elif kind == "movie" and len(parts) > 2:
+            title = CloudArchiveTransfer._display_name(parts[2])
+        elif kind == "manual" and len(parts) > 1:
+            title = Path(str(key).split(":", 1)[1]).name
+        return {"kind": kind, "tmdb": tmdb, "season": season, "title": title}
 
     @staticmethod
     def _movie_key(movie: Dict[str, Any]) -> str:
@@ -1375,33 +1917,39 @@ class CloudArchiveTransfer(_PluginBase):
         """写入按文件名排序去重后的已上传文件清单。"""
         record["files"] = sorted({str(name) for name in names})
 
-    def _mark_file_uploaded(self, state: Dict[str, Any], key: str, file_name: str) -> None:
-        """把待重试补传成功的文件记入对应条目记录。"""
-        record = (state.get("done") or {}).get(key)
+    def _done_record(self, state: Dict[str, Any], key: str, kind: str, title: str) -> Dict[str, Any]:
+        """取得或创建已搬运记录，用于文件级去重。"""
+        done = state.setdefault("done", {})
+        record = done.get(key)
         if not isinstance(record, dict):
-            return
-        uploaded = self._record_files(record)
-        uploaded.add(str(file_name))
-        self._set_record_files(record, uploaded)
-        record["time"] = self._now()
-
-    def _in_baseline(self, state: Dict[str, Any], key: str) -> bool:
-        """判断条目是否属于“首次运行不上传已有内容”时记录的源目录基线。"""
-        if self._cfg.get("backfill"):
-            return False
-        return key in set(state.get("baseline") or [])
+            record = {
+                "time": self._now(),
+                "type": kind,
+                "title": title,
+                "target": str(self._cfg.get("target_path") or ""),
+                "completed": False,
+                "episodes": [],
+                "files": [],
+            }
+        record.setdefault("files", [])
+        record.setdefault("episodes", [])
+        record["type"] = kind
+        record["title"] = title or record.get("title") or ""
+        done[key] = record
+        return record
 
     def _load_state(self) -> Dict[str, Any]:
-        """读取插件运行状态并补齐缺失字段。"""
+        """读取插件运行状态并补齐缺失字段（含旧版待重试结构迁移）。"""
         state = self.get_data("state") or {}
         if not isinstance(state, dict):
             state = {}
-        state.setdefault("baseline_ready", False)
-        state.setdefault("baseline", [])
+        # 旧版本记录过首次运行基线，2.0 起改为文件级去重，不再需要
+        for legacy in ("baseline", "baseline_ready"):
+            state.pop(legacy, None)
         state.setdefault("done", {})
-        state.setdefault("pending", {})
         state.setdefault("log", [])
         state.setdefault("last_run", {})
+        state["pending"] = self._migrate_pending(state.get("pending"))
         return state
 
     def _save_state(self, state: Dict[str, Any]) -> None:
@@ -1411,14 +1959,26 @@ class CloudArchiveTransfer(_PluginBase):
         except Exception as exc:  # noqa: BLE001 - 状态写入失败只记录
             logger.warning(f"115 网盘秒传助手 保存状态失败：{exc}")
 
-    def _record(
-        self,
-        state: Dict[str, Any],
-        kind: str,
-        name: str,
-        ok: bool,
-        detail: str,
-    ) -> None:
+    def _purge_state(self) -> None:
+        """清空运行状态：已搬运记录、待重试队列、日志与上次运行结果。"""
+        try:
+            self.save_data("state", {})
+        except Exception as exc:  # noqa: BLE001 - 清空失败只记录
+            logger.warning(f"115 网盘秒传助手 清空运行状态失败：{exc}")
+        self._task = {}
+
+    def _has_leftover_config(self, config: Optional[Dict[str, Any]]) -> bool:
+        """判断传入配置是否来自上一轮安装：含旧版本键或与默认值不同即为残留。"""
+        if not config:
+            return False
+        for key, value in config.items():
+            if value is None:
+                continue
+            if key not in self.defaults or value != self.defaults[key]:
+                return True
+        return False
+
+    def _record(self, state: Dict[str, Any], kind: str, name: str, ok: bool, detail: str) -> None:
         """记录一条便于页面查看的运行日志，连续重复的记录只保留一条。"""
         log = state.setdefault("log", [])
         entry = {"time": self._now(), "kind": kind, "name": name, "ok": bool(ok), "detail": detail}
@@ -1443,6 +2003,39 @@ class CloudArchiveTransfer(_PluginBase):
         """生成按 TMDB ID 聚合的通知键：电影与剧集各自独立。"""
         return f"{kind}:{tmdb_id}"
 
+    def _notify_uploads(
+        self,
+        notifications: Optional[Dict[str, Dict[str, Any]]],
+        meta: Dict[str, Any],
+        ok_names: Sequence[str],
+        files: Sequence[Path],
+    ) -> None:
+        """把本次成功上传的文件按 TMDB 聚合，供任务结束后逐条通知。"""
+        if notifications is None or not ok_names:
+            return
+        tmdb_id = str(meta.get("tmdb") or "")
+        if not tmdb_id.isdigit():
+            return
+        kind = "movie" if str(meta.get("kind")) == "movie" else "tv"
+        names = {str(name) for name in ok_names}
+        uploaded_paths = [file for file in files if file.name in names]
+        seasons: Optional[Dict[int, List[int]]] = None
+        season_number = meta.get("season")
+        if kind == "tv" and isinstance(season_number, int):
+            numbers = [
+                number for number in (self._episode_number(name) for name in ok_names) if number
+            ]
+            if numbers:
+                seasons = {season_number: numbers}
+        self._record_uploads(
+            notifications,
+            kind,
+            tmdb_id,
+            str(meta.get("title") or f"TMDB {tmdb_id}"),
+            uploaded_paths,
+            seasons=seasons,
+        )
+
     def _record_uploads(
         self,
         notifications: Dict[str, Dict[str, Any]],
@@ -1452,7 +2045,7 @@ class CloudArchiveTransfer(_PluginBase):
         files: Sequence[Path],
         seasons: Optional[Dict[int, Iterable[int]]] = None,
     ) -> None:
-        """把本次成功上传的文件按 TMDB ID 累积，供扫描结束后逐条发送通知。"""
+        """把成功上传的文件累积到通知上下文。"""
         if not files:
             return
         key = self._notification_key(str(kind), str(tmdb_id))
@@ -1477,41 +2070,6 @@ class CloudArchiveTransfer(_PluginBase):
             for season_number, episodes in seasons.items():
                 bucket = entry["seasons"].setdefault(int(season_number), set())
                 bucket.update(int(number) for number in episodes if number)
-
-    def _note_pending_upload(
-        self,
-        notifications: Dict[str, Dict[str, Any]],
-        key: str,
-        path: Path,
-    ) -> None:
-        """把手动补传成功的待重试文件折算到所属 TMDB 条目。"""
-        parts = key.split(":", 2)
-        if len(parts) < 3:
-            return
-        kind, tmdb_id, rest = parts[0], parts[1], parts[2]
-        if kind == "movie":
-            self._record_uploads(
-                notifications, "movie", tmdb_id, self._display_name(rest), [path],
-            )
-            return
-        season_number: Optional[int] = None
-        if rest.upper().startswith("S") and rest[1:].isdigit():
-            season_number = int(rest[1:])
-        number = self._episode_number(path.name)
-        seasons = {season_number: [number]} if (season_number is not None and number) else None
-        self._record_uploads(
-            notifications, "tv", tmdb_id, f"TMDB {tmdb_id}", [path], seasons=seasons,
-        )
-
-    def _uploaded_episode_numbers(self, season: Dict[str, Any], ok_names: Sequence[str]) -> List[int]:
-        """从本季成功上传的文件名反推集号，用于通知里的季集展示。"""
-        names = set(ok_names)
-        numbers = {
-            int(number)
-            for number, paths in (season.get("episodes") or {}).items()
-            if paths and any(path.name in names for path in paths)
-        }
-        return sorted(numbers)
 
     def _organize_message(self, mediainfo: MediaInfo, file_count: int = 0) -> Message:
         """构造入库通知消息对象（封面、海报、记录入口）。
@@ -1666,306 +2224,404 @@ class CloudArchiveTransfer(_PluginBase):
             parts.append(f"S{season_number:02d} " + "、".join(ranges))
         return "、".join(parts)
 
-    # ====================== 界面 ======================
-
-    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """返回插件配置表单与默认配置。"""
-
-        def field(kind: str, key: str, label: str, **props: Any) -> Dict[str, Any]:
-            """生成一个绑定配置字段的表单控件。"""
-            return {"component": kind, "props": dict(model=key, label=label, **props)}
-
-        def row(*cols: Dict[str, Any]) -> Dict[str, Any]:
-            """把若干控件平分到一行。"""
-            width = max(1, 12 // max(1, len(cols)))
-            return {
-                "component": "VRow",
-                "content": [
-                    {"component": "VCol", "props": {"cols": 12, "md": width}, "content": [col]}
-                    for col in cols
-                ],
-            }
-
-        content = [
-            row(
-                field("VSwitch", "enabled", "启用插件", color="primary"),
-                field("VSwitch", "run_now", "立即运行一次", color="primary"),
-                field("VSwitch", "notify", "启用入库通知（本插件独立开关）", color="primary"),
-            ),
-            {
-                "component": "VAlert",
-                "props": {"type": "warning", "variant": "tonal"},
-                "text": (
-                    "入库通知说明：关闭「启用入库通知」后，本插件不会发送任何通知（包括详情页的「发送模拟通知」）；"
-                    "开启后请到 MoviePilot「设置 → 通知」启用渠道的通知功能，并为渠道勾选「插件」场景"
-                    "（或添加匹配「插件」场景的通知规则）。该场景独立于 MP 的「整理入库」开关，关闭整理入库通知不影响本插件。"
-                    "通知的标题、正文与富文本样式仍套用 MoviePilot 的「整理入库」通知模板（可在 MP 通知模板中自定义），"
-                    "插件只提供媒体、封面海报、文件数与大小、季集文本等信息。"
-                ),
-            },
-            row(
-                field("VTextField", "source_path", "源目录（本地媒体库根目录，内含 电影/电视剧）"),
-                field("VTextField", "target_storage", "目标存储（如 u115）"),
-                field("VTextField", "target_path", "目标目录（如 /CMS/待整理/）"),
-            ),
-            row(
-                field("VSwitch", "enable_movie", "搬运电影", color="primary"),
-                field("VSwitch", "enable_tv_completed", "搬运已完结季", color="primary"),
-                field("VSwitch", "enable_tv_incomplete", "搬运未完结季（按现有集数增量）", color="primary"),
-            ),
-            row(
-                field("VSwitch", "backfill", "首次运行上传源目录已有内容", color="primary"),
-            ),
-            row(
-                field("VSwitch", "run_pending_now", "立即上传待重试文件（忽略秒传限制）", color="primary"),
-            ),
-            row(
-                field("VSwitch", "rapid_check", "上传前预检是否可秒传（115）", color="primary"),
-                field(
-                    "VSelect", "rapid_mode", "非秒传时",
-                    items=[
-                        {"title": "照常上传", "value": "upload"},
-                        {"title": "暂不上传，定期重试", "value": "hold"},
-                    ],
-                    **{"item-title": "title", "item-value": "value"},
-                ),
-                field(
-                    "VTextField", "rapid_retry_cron",
-                    "秒传重试 Cron（暂缓时生效，默认 */10 * * * *，即每 10 分钟重试一次）",
-                ),
-            ),
-            row(
-                field(
-                    "VTextField", "block_exts",
-                    "禁传后缀（逗号分隔，命中即不上传；清空表示全部上传）",
-                ),
-            ),
-            row(
-                field(
-                    "VTextField", "tmdb_api_key",
-                    "TMDB API Key（可选，留空使用 MoviePilot 全局 TMDB 配置）",
-                ),
-            ),
-            {
-                "component": "VTextarea",
-                "props": {
-                    "model": "schedules",
-                    "label": "触发时间（每行一条 Cron：分 时 日 月 周，可用 # 写说明）",
-                    "rows": 5,
-                    "placeholder": "0 3 * * * # 每天凌晨 3 点\n30 2,21 * * * # 每天 02:30 和 21:30",
-                },
-            },
-            {
-                "component": "VAlert",
-                "props": {"type": "info", "variant": "tonal"},
-                "text": (
-                    "Cron 五段依次是「分 时 日 月 周」。周按宿主调度器语义：0=周一，6=周日，也可直接写 mon/tue/wed/thu/fri/sat/sun。"
-                    "常用写法：0 3 * * *（每天 03:00）；30 2,21 * * *（每天 02:30 与 21:30）；"
-                    "0 4 * * 5（每周六 04:00）；0 */6 * * *（每 6 小时一次）。"
-                    "保存后插件详情页会显示每条表达式解析出的接下来 3 次实际触发时间，配置错误会直接标红提示。"
-                    "未完结季勾选后会按现有集数逐集搬运，后续新增集数再增量补搬；不勾选则不搬运未完结季。"
-                    "「首次运行上传源目录已有内容」：关闭（默认）时，启用后的第一次扫描只把源目录当时已有的电影/剧集目录记作基线、不上传，之后只处理新增条目；"
-                    "开启时第一次扫描会把源目录当时已有的内容按上面的勾选规则上传到目标网盘。"
-                    "禁传后缀决定哪些格式不参与上传，默认 jpg/jpeg/png/nfo/webp，改写或清空即可调整，"
-                    "其余文件（视频、字幕等）都会上传。"
-                    "秒传预检会先算出文件 SHA1 并调用 115 上传初始化接口，只判断能否秒传、不产生上传数据；"
-                    "选择「暂不上传，定期重试」后，非秒传文件会进入待重试队列，按秒传重试 Cron 周期性复查，一旦可秒传就自动补传；"
-                    "秒传重试 Cron 默认 */10 * * * *，即每 10 分钟重试一次（仅在「暂不上传，定期重试」时生效；"
-                    "注意五段 Cron 的分钟段在前，*/10 * * * * 才是每 10 分钟）。"
-                    "TMDB API Key 留空时沿用 MoviePilot 全局 TMDB 配置；填写后查询剧集季信息（判断是否完结）会改用这把 Key 直连 TMDB，"
-                    "可解决全局 Key 访问受限或额度不足的问题。"
-                ),
-            },
-        ]
-        return [{"component": "VForm", "content": content}], dict(self.defaults)
+    # ====================== 插件接口 ======================
 
     @staticmethod
-    def _table(headers: List[str], rows: List[List[str]]) -> Dict[str, Any]:
-        """生成宿主可渲染的只读表格组件。"""
-        head = {
-            "component": "thead",
-            "content": [
-                {
-                    "component": "tr",
-                    "content": [{"component": "th", "text": header} for header in headers],
-                }
-            ],
-        }
-        body_rows = [
-            {
-                "component": "tr",
-                "content": [{"component": "td", "text": str(cell)} for cell in row],
-            }
-            for row in rows
-        ]
+    def _ok(data: Any = None, message: str = "") -> Dict[str, Any]:
+        """统一的成功响应结构。"""
+        return {"success": True, "message": message, "data": data}
+
+    @staticmethod
+    def _fail(message: str) -> Dict[str, Any]:
+        """统一的失败响应结构。"""
+        return {"success": False, "message": message, "data": None}
+
+    def _config_snapshot(self) -> Dict[str, Any]:
+        """返回页面展示用的配置摘要（不包含 TMDB Key 明文）。"""
         return {
-            "component": "VTable",
-            "props": {"density": "compact", "hover": True},
-            "content": [head, {"component": "tbody", "content": body_rows}],
+            "source_path": str(self._cfg.get("source_path") or ""),
+            "target_storage": str(self._cfg.get("target_storage") or ""),
+            "target_path": str(self._cfg.get("target_path") or ""),
+            "enable_movie": bool(self._cfg.get("enable_movie")),
+            "enable_tv_completed": bool(self._cfg.get("enable_tv_completed")),
+            "enable_tv_incomplete": bool(self._cfg.get("enable_tv_incomplete")),
+            "block_exts": str(self._cfg.get("block_exts") or ""),
+            "retry_interval_minutes": int(self._cfg.get("retry_interval_minutes") or 10),
+            "tmdb_key_custom": bool(str(self._cfg.get("tmdb_api_key") or "").strip()),
+            "notify": bool(self._cfg.get("notify")),
         }
 
-    def get_page(self) -> Optional[List[dict]]:
-        """构建插件详情页：状态摘要、三个操作按钮、待重试队列、运行日志与调度预览。"""
-        entries = self._schedule_entries()
-        schedule_rows: List[List[str]] = []
-        for entry in entries:
-            if entry["error"]:
-                runs = f"✗ {entry['error']}"
-            else:
-                runs = " / ".join(self._next_runs(entry["trigger"]))
-            schedule_rows.append([entry["expr"], entry["label"] or "-", runs])
-        if not schedule_rows:
-            schedule_rows = [["-", "-", "尚未配置触发时间"]]
+    def api_overview(self) -> Dict[str, Any]:
+        """接口：概览、任务进度、调度预览与运行日志。"""
         state = self._load_state()
-        last_run = state.get("last_run") or {}
-        status_text = "已启用" if self.get_state() else "未启用"
         pending = state.get("pending") or {}
-        pending_files = sum(len(files or {}) for files in pending.values())
-        rapid_text = "开启" if self._cfg.get("rapid_check") else "关闭"
-        hold_text = "非秒传时暂缓并定期重试" if str(self._cfg.get("rapid_mode") or "") == "hold" else "非秒传时照常上传"
-        summary = (
-            f"状态：{status_text}｜已搬运 {len(state.get('done') or {})} 项｜待重试 {pending_files} 个文件｜"
-            f"秒传预检：{rapid_text}（{hold_text}，重试 Cron：{self._cfg.get('rapid_retry_cron') or '-'}）｜"
-            f"上次运行：{last_run.get('time') or '暂无'}（{last_run.get('trigger') or '-'}）"
+        pending_files = sum(
+            len(entry.get("files") or {})
+            for entry in pending.values()
+            if isinstance(entry, dict)
         )
-        if last_run.get("error"):
-            summary += f"｜上次错误：{last_run['error']}"
-        log_rows: List[List[str]] = []
-        log_all = state.get("log") or []
-        for item in log_all[:DISPLAY_LOG_ROWS]:
-            count = int(item.get("count") or 1)
-            detail = str(item.get("detail") or "")
-            if count > 1:
-                detail = f"{detail}（×{count}）"
-            log_rows.append(
-                [
-                    str(item.get("time") or "-"),
-                    str(item.get("kind") or "-"),
-                    str(item.get("name") or "-"),
-                    "成功" if item.get("ok") else "失败",
-                    detail,
-                ]
+        schedules = []
+        for entry in self._schedule_entries():
+            schedules.append(
+                {
+                    "expr": entry["expr"],
+                    "label": entry["label"],
+                    "error": entry["error"],
+                    "next": self._next_runs(entry["trigger"]) if entry["trigger"] else [],
+                }
             )
-        if not log_rows:
-            log_rows = [["-", "-", "-", "-", "暂无运行记录"]]
-        pending_groups = list((state.get("pending") or {}).items())
-        pending_rows: List[List[str]] = []
-        for key, files in pending_groups[:DISPLAY_PENDING_ITEMS]:
-            files = files or {}
-            names = list(files.keys())
-            latest = max((str((info or {}).get("time") or "") for info in files.values()), default="")
-            shown = "、".join(names[:3])
-            if len(names) > 3:
-                shown += f" 等 {len(names)} 个"
-            pending_rows.append([self._display_key(key), str(len(names)), latest or "-", shown or "-"])
-        if not pending_rows:
-            pending_rows = [["-", "-", "-", "暂无待重试文件"]]
-        scope_note = (
-            f"待重试 {len(pending_groups)} 个条目 / {pending_files} 个文件"
-            f"（此处按条目聚合最多显示 {DISPLAY_PENDING_ITEMS} 项）；"
-            f"运行日志共 {len(log_all)} 条（最多保留 {LOG_LIMIT} 条，这里显示最近 {DISPLAY_LOG_ROWS} 条）。"
-        )
-        notify_alerts: List[Dict[str, Any]] = []
-        if self._cfg.get("notify"):
-            notify_hint = self._mp_notify_hint()
-            if notify_hint:
-                notify_alerts.append({
-                    "component": "VAlert",
-                    "props": {"type": "warning", "variant": "tonal"},
-                    "text": f"插件通知提醒：{notify_hint}",
-                })
-        actions = {
-            "component": "VRow",
-            "content": [
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12, "md": 4},
-                    "content": [
-                        {
-                            "component": "VBtn",
-                            "props": {
-                                "color": "primary",
-                                "variant": "tonal",
-                                "block": True,
-                                "prepend-icon": "mdi-cloud-upload",
-                            },
-                            "text": "手动上传待重试文件（忽略秒传限制）",
-                            "events": self._api_event("pending/upload"),
-                        }
-                    ],
-                },
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12, "md": 4},
-                    "content": [
-                        {
-                            "component": "VBtn",
-                            "props": {
-                                "color": "error",
-                                "variant": "tonal",
-                                "block": True,
-                                "prepend-icon": "mdi-stop-circle-outline",
-                            },
-                            "text": "终止手动上传",
-                            "events": self._api_event("pending/stop"),
-                        }
-                    ],
-                },
-                {
-                    "component": "VCol",
-                    "props": {"cols": 12, "md": 4},
-                    "content": [
-                        {
-                            "component": "VBtn",
-                            "props": {
-                                "color": "info",
-                                "variant": "tonal",
-                                "block": True,
-                                "prepend-icon": "mdi-bell-ring-outline",
-                            },
-                            "text": "发送模拟通知",
-                            "events": self._api_event("notify/test"),
-                        }
-                    ],
-                },
-            ],
-        }
-        return [
-            {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": summary},
-            actions,
-            *notify_alerts,
-            {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": scope_note},
-            {"component": "VRow", "content": [
-                {"component": "VCol", "props": {"cols": 12}, "content": [
-                    self._table(["条目", "待重试数", "最近暂缓时间", "文件"], pending_rows),
-                ]}
-            ]},
-            {"component": "VRow", "content": [
-                {"component": "VCol", "props": {"cols": 12}, "content": [
-                    self._table(["时间", "类型", "名称", "结果", "说明"], log_rows),
-                ]}
-            ]},
-            {"component": "VRow", "content": [
-                {"component": "VCol", "props": {"cols": 12}, "content": [
-                    self._table(["Cron 表达式", "说明", "接下来 3 次触发时间"], schedule_rows),
-                ]}
-            ]},
-        ]
-
-    def _api_event(self, endpoint: str) -> Dict[str, Any]:
-        """
-        生成宿主页面渲染器支持的按钮点击事件。
-
-        当前 MoviePilot 前端只识别 click 里的 api / method / params，
-        并据此调用 plugin/<插件ID>/<接口>，其它写法会被忽略或报「无效响应」。
-
-        :param endpoint: 插件接口相对路径，例如 notify/test
-        :return: Vuetify 按钮的 events 配置
-        """
-        return {
-            "click": {
-                "api": f"plugin/{self.__class__.__name__}/{endpoint}",
-                "method": "post",
-                "params": {},
+        logs = [
+            {
+                "time": str(item.get("time") or ""),
+                "kind": str(item.get("kind") or ""),
+                "name": str(item.get("name") or ""),
+                "ok": bool(item.get("ok")),
+                "detail": str(item.get("detail") or ""),
+                "count": int(item.get("count") or 1),
             }
-        }
+            for item in (state.get("log") or [])
+        ]
+        notify_hint = self._mp_notify_hint() if self._cfg.get("notify") else None
+        return self._ok(
+            {
+                "enabled": self.get_state(),
+                "config": self._config_snapshot(),
+                "counts": {
+                    "done": len(state.get("done") or {}),
+                    "pending_items": len(
+                        [key for key, entry in pending.items() if isinstance(entry, dict)]
+                    ),
+                    "pending_files": pending_files,
+                },
+                "last_run": state.get("last_run") or {},
+                "task": self._task_snapshot(),
+                "schedules": schedules,
+                "logs": logs,
+                "notify_hint": notify_hint,
+                "pending_config": self._pending_config_summary(state),
+            }
+        )
+
+    def api_pending(self) -> Dict[str, Any]:
+        """接口：待重试队列（按 TMDB 条目聚合，剧集可展开到季与集）。"""
+        state = self._load_state()
+        groups = self._pending_groups(state)
+        return self._ok(
+            {
+                "groups": groups,
+                "total_files": sum(group["total_files"] for group in groups),
+            }
+        )
+
+    def api_browse(self, path: str = "") -> Dict[str, Any]:
+        """接口：浏览源目录内的目录与文件，供手动选择上传目标。"""
+        root = self._source_root()
+        try:
+            root = root.resolve()
+        except OSError:
+            return self._fail(f"源目录不可用：{root}")
+        if not root.is_dir():
+            return self._fail(f"源目录不存在：{root}")
+        current = self._resolve_source_path(path) if str(path or "").strip() else root
+        if current is None:
+            return self._fail("只能浏览源目录内的路径")
+        if not current.is_dir():
+            return self._fail("所选路径不是目录")
+        entries: List[Dict[str, Any]] = []
+        try:
+            children = [
+                item for item in current.iterdir() if not item.name.startswith(".")
+            ]
+        except OSError as exc:
+            return self._fail(f"读取目录失败：{exc}")
+        for item in children:
+            entries.append(self._browse_entry(item, root))
+        # 目录在前，组内按最后修改时间倒序（最近变化的排在前面，便于找新增资源）
+        entries.sort(
+            key=lambda entry: (
+                entry.get("type") != "dir",
+                -float(entry.get("mtime") or 0),
+                entry.get("name") or "",
+            )
+        )
+        relative = "" if current == root else current.relative_to(root).as_posix()
+        parent = None
+        if current != root:
+            parent = "" if current.parent == root else current.parent.relative_to(root).as_posix()
+        return self._ok(
+            {
+                "root": str(root),
+                "path": relative,
+                "parent": parent,
+                "blocked_exts": sorted(self._blocked_exts()),
+                "entries": entries,
+            }
+        )
+
+    def api_precheck(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：预检所选目录/文件能否秒传，不产生任何上传数据。"""
+        payload = payload or {}
+        raw_paths = payload.get("paths")
+        if not raw_paths and payload.get("path"):
+            raw_paths = [payload.get("path")]
+        if not isinstance(raw_paths, list) or not raw_paths:
+            return self._fail("请先选择要预检的目录或文件")
+        target_dir = self._target_dir()
+        files: List[Dict[str, Any]] = []
+        truncated = False
+        units: List[Dict[str, Any]] = []
+        for value in raw_paths:
+            resolved = self._resolve_source_path(value)
+            if resolved is None:
+                return self._fail(f"路径不在源目录内或不存在：{value}")
+            units.extend(self._collect_units(resolved))
+        for unit in units:
+            meta = unit["meta"]
+            for file in unit["files"]:
+                if len(files) >= PRECHECK_FILE_LIMIT:
+                    truncated = True
+                    break
+                verdict = self._rapid_status(file, target_dir)
+                try:
+                    size = file.stat().st_size
+                except OSError:
+                    size = 0
+                files.append(
+                    {
+                        "key": meta["key"],
+                        "title": meta["title"],
+                        "season": meta.get("season"),
+                        "name": file.name,
+                        "episode": self._episode_number(file.name),
+                        "size": size,
+                        "state": str(verdict.get("state") or "unknown"),
+                        "reason": str(verdict.get("reason") or ""),
+                    }
+                )
+            if truncated:
+                break
+        summary = {"total": len(files), "hit": 0, "miss": 0, "unknown": 0}
+        for item in files:
+            state_name = item["state"]
+            if state_name == "hit":
+                summary["hit"] += 1
+            elif state_name == "miss":
+                summary["miss"] += 1
+            else:
+                summary["unknown"] += 1
+        return self._ok(
+            {
+                "files": files,
+                "summary": summary,
+                "truncated": truncated,
+                "limit": PRECHECK_FILE_LIMIT,
+                "rapid_available": target_dir is not None and self._rapid_pan() is not None,
+            }
+        )
+
+    def api_upload(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：上传所选目录或文件；force=True 时跳过秒传预检强制上传。"""
+        if not self.get_state():
+            return self._fail("插件未启用")
+        payload = payload or {}
+        raw_paths = payload.get("paths")
+        if not raw_paths and payload.get("path"):
+            raw_paths = [payload.get("path")]
+        if not isinstance(raw_paths, list) or not raw_paths:
+            return self._fail("请先选择要上传的目录或文件")
+        force = bool(payload.get("force"))
+        resolved: List[Path] = []
+        for value in raw_paths:
+            path = self._resolve_source_path(value)
+            if path is None:
+                return self._fail(f"路径不在源目录内或不存在：{value}")
+            resolved.append(path)
+        if self._task_lock.locked():
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        label = "手动强制上传" if force else "手动秒传上传"
+        if not self._launch("manual", label, force, lambda: self._manual_body(resolved, force)):
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        return self._ok({"paths": [str(path) for path in resolved]}, f"已开始：{label}")
+
+    def api_scan(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：立即扫描一次源目录。"""
+        if not self.get_state():
+            return self._fail("插件未启用")
+        if self._task_lock.locked():
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        if not self._launch("scan", "立即扫描", False, lambda: self._scan_body("页面手动触发")):
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        return self._ok(None, "已开始扫描源目录")
+
+    def api_retry(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：重试待重试条目；keys 可为整组 TMDB 的多条记录，files 可限定单集。"""
+        if not self.get_state():
+            return self._fail("插件未启用")
+        payload = payload or {}
+        raw_keys = payload.get("keys")
+        if isinstance(raw_keys, str):
+            raw_keys = [raw_keys]
+        keys = [str(key) for key in (raw_keys or []) if str(key)]
+        if not keys:
+            return self._fail("请先选择要重试的条目")
+        raw_files = payload.get("files")
+        if isinstance(raw_files, str):
+            raw_files = [raw_files]
+        files = [str(name) for name in (raw_files or []) if str(name)]
+        force = bool(payload.get("force"))
+        pending = self._load_state().get("pending") or {}
+        matched = [key for key in keys if key in pending]
+        if not matched:
+            return self._fail("所选条目已不在待重试队列")
+        if self._task_lock.locked():
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        label = "待重试强制上传" if force else "待重试秒传复查"
+        if not self._launch(
+            "retry",
+            label,
+            force,
+            lambda: self._retry_body(matched, files, force, trigger=label),
+        ):
+            return self._fail("当前已有任务在运行，请等待完成或先中断")
+        return self._ok({"keys": matched, "files": files, "force": force}, f"已开始：{label}")
+
+    def api_pending_remove(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：把条目或单个文件移出待重试队列（不会删除网盘与本地文件）。"""
+        payload = payload or {}
+        raw_keys = payload.get("keys")
+        if isinstance(raw_keys, str):
+            raw_keys = [raw_keys]
+        keys = [str(key) for key in (raw_keys or []) if str(key)]
+        if not keys:
+            return self._fail("请先选择要移出的条目")
+        raw_files = payload.get("files")
+        if isinstance(raw_files, str):
+            raw_files = [raw_files]
+        files = [str(name) for name in (raw_files or []) if str(name)]
+        state = self._load_state()
+        removed = 0
+        for key in keys:
+            entry = (state.get("pending") or {}).get(key)
+            if not isinstance(entry, dict):
+                continue
+            if files:
+                entry_files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+                names = [name for name in files if name in entry_files]
+                removed += len(names)
+                self._pending_drop(state, key, names)
+            else:
+                entry_files = entry.get("files") if isinstance(entry.get("files"), dict) else {}
+                removed += len(entry_files)
+                self._pending_drop(state, key, [])
+        self._save_state(state)
+        return self._ok({"removed": removed}, f"已移除 {removed} 个待重试文件")
+
+    def api_task_stop(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：中断当前任务（强制上传也可中断，已完成进度保留）。"""
+        if not self._task.get("running"):
+            return self._fail("当前没有运行中的任务")
+        self._stop.set()
+        self._task_set(stopping=True)
+        return self._ok({"stopping": True}, "已发送中断指令，当前文件处理完后停止")
+
+    def api_notify_test(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：发送一条模拟的通知，检查 MP 通知渠道与整理入库模板。"""
+        if not self._cfg.get("notify"):
+            detail = "插件通知开关未开启，已跳过发送"
+            self._record_notify_test(False, detail)
+            return self._fail(f"{detail}；请先在插件配置里开启「入库通知」")
+        demo = MediaInfo(
+            title="流浪地球",
+            year="2019",
+            type=MediaType.MOVIE,
+            media_source=MediaSource.TMDB,
+            media_id="535167",
+        )
+        demo.tmdb_id = 535167
+        try:
+            self.chain.obtain_images(demo)
+        except Exception as exc:  # noqa: BLE001 - 缺图不影响发送模拟通知
+            logger.debug(f"115 网盘秒传助手 补全模拟通知图片失败：{exc}")
+        transferinfo = TransferInfo(
+            file_count=1,
+            total_size=1024 * 1024 * 1024,
+            file_list=["demo.mkv"],
+            transfer_type="copy",
+        )
+        try:
+            self.chain.post_message(
+                self._organize_message(demo),
+                mediainfo=demo,
+                transferinfo=transferinfo,
+            )
+        except Exception as exc:  # noqa: BLE001 - 通知失败返回提示
+            logger.warning(f"115 网盘秒传助手 发送模拟通知失败：{exc}")
+            self._record_notify_test(False, f"发送失败：{exc}")
+            return self._fail(f"发送失败：{exc}")
+        hint = self._mp_notify_hint()
+        message = "模拟通知已发送（场景：插件），文案与样式由 MoviePilot 整理入库模板生成"
+        if hint:
+            message = f"{message}；提醒：{hint}"
+            logger.warning(f"115 网盘秒传助手 {hint}")
+        self._record_notify_test(True, "已发送模拟通知")
+        return self._ok(
+            {"tmdb_id": "535167", "type": "电影", "mp_notify_hint": hint},
+            message,
+        )
+
+    def api_reset(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：清空插件配置与运行状态（不会删除网盘或本地文件）。"""
+        if self._task.get("running"):
+            return self._fail("当前有任务在运行，请先中断任务再清空")
+        self._purge_state()
+        self._cfg = dict(self.defaults)
+        try:
+            self.update_config(dict(self.defaults))
+        except Exception as exc:  # noqa: BLE001 - 重置配置失败要明确告知
+            logger.warning(f"115 网盘秒传助手 重置配置失败：{exc}")
+            return self._fail(f"运行状态已清空，但重置配置失败：{exc}")
+        logger.info("115 网盘秒传助手 配置与运行状态已清空")
+        return self._ok(
+            {"defaults": dict(self.defaults)},
+            "已清空配置与运行状态，插件回到停用状态；建议重启插件让定时任务一并失效",
+        )
+
+    def api_config_restore(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：恢复上一轮安装保留的配置（旧版本键会被丢弃）。"""
+        state = self._load_state()
+        pending = state.get("pending_config")
+        if not isinstance(pending, dict) or not pending:
+            return self._fail("没有需要恢复的旧配置")
+        merged = self._normalize_config(pending)
+        try:
+            self.update_config(merged)
+        except Exception as exc:  # noqa: BLE001 - 保存失败要明确告知
+            logger.warning(f"115 网盘秒传助手 恢复旧配置失败：{exc}")
+            return self._fail(f"恢复配置失败：{exc}")
+        self._cfg = merged
+        state.pop("pending_config", None)
+        self._save_state(state)
+        logger.info("115 网盘秒传助手 已恢复上一轮安装保留的配置")
+        return self._ok(
+            {"config": merged},
+            "已恢复旧配置；请重载/重启插件让定时任务按新配置生效",
+        )
+
+    def api_config_discard(self, payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        """接口：忽略上一轮安装保留的配置，继续使用默认配置。"""
+        state = self._load_state()
+        if not isinstance(state.get("pending_config"), dict):
+            return self._fail("没有需要忽略的旧配置")
+        state.pop("pending_config", None)
+        self._save_state(state)
+        logger.info("115 网盘秒传助手 已忽略上一轮安装保留的配置，继续使用默认配置")
+        return self._ok(None, "已忽略旧配置，继续保持默认配置（未启用）")
+
+    def _record_notify_test(self, ok: bool, detail: str) -> None:
+        """把模拟通知结果写入运行日志，便于在详情页确认点击已生效。"""
+        try:
+            state = self._load_state()
+            self._record(state, "模拟通知", "测试", ok, detail)
+            self._save_state(state)
+        except Exception as exc:  # noqa: BLE001 - 记录失败不影响接口返回
+            logger.debug(f"115 网盘秒传助手 记录模拟通知日志失败：{exc}")

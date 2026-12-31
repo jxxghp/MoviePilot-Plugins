@@ -1,0 +1,1386 @@
+<script setup>
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+
+const props = defineProps({
+  api: { type: Object, default: () => ({}) },
+  pluginId: { type: String, default: 'CloudArchiveTransfer' },
+  show_switch: { type: Boolean, default: true },
+})
+const emit = defineEmits(['close', 'switch'])
+
+const base = computed(() => `plugin/${props.pluginId || 'CloudArchiveTransfer'}`)
+
+const tab = ref('overview')
+const loading = ref(false)
+const acting = ref('')
+const error = ref('')
+const notice = ref('')
+
+const overview = ref({})
+const pendingGroups = ref([])
+const pendingTotal = ref(0)
+const groupOpenMap = ref({})
+const collapsedEntries = ref([])
+
+const browsing = ref({ root: '', path: '', parent: null, entries: [] })
+const selection = ref([])
+const precheck = ref(null)
+const prechecking = ref(false)
+const logKeyword = ref('')
+
+let timer = null
+let ticking = false
+// 当前任务标签页里各分组的展开状态，默认全部收起
+
+
+const task = computed(() => overview.value.task || {})
+const taskRunning = computed(() => Boolean(task.value.running))
+const config = computed(() => overview.value.config || {})
+const counts = computed(() => overview.value.counts || {})
+const schedules = computed(() => overview.value.schedules || [])
+const logs = computed(() => overview.value.logs || [])
+const notifyHint = computed(() => overview.value.notify_hint || '')
+const pendingConfig = computed(() => overview.value.pending_config || null)
+
+const progress = computed(() => {
+  const total = Number(task.value.total) || 0
+  const processed = Number(task.value.processed) || 0
+  if (!total) return taskRunning.value ? 0 : 100
+  return Math.min(100, Math.round((processed / total) * 100))
+})
+
+const scopeText = computed(() => {
+  const parts = []
+  if (config.value.enable_movie) parts.push('电影')
+  if (config.value.enable_tv_completed) parts.push('已完结季')
+  if (config.value.enable_tv_incomplete) parts.push('未完结季')
+  return parts.length ? parts.join(' / ') : '未选择任何范围'
+})
+
+const filteredLogs = computed(() => {
+  const keyword = logKeyword.value.trim().toLowerCase()
+  if (!keyword) return logs.value
+  return logs.value.filter(item => (
+    `${item.kind}${item.name}${item.detail}`.toLowerCase().includes(keyword)
+  ))
+})
+
+const precheckSummary = computed(() => precheck.value?.summary || {})
+const allBrowsableSelected = computed(() => {
+  const items = browsableEntries.value
+  return items.length > 0 && selection.value.length === items.length
+})
+const browsableEntries = computed(() => (browsing.value.entries || []).filter(entry => !entry.blocked))
+const breadcrumb = computed(() => {
+  const segments = String(browsing.value.path || '').split('/').filter(Boolean)
+  const crumbs = [{ name: '源目录', path: '' }]
+  let current = ''
+  for (const segment of segments) {
+    current = current ? `${current}/${segment}` : segment
+    crumbs.push({ name: segment, path: current })
+  }
+  return crumbs
+})
+
+function unwrap(response) {
+  const body = response && Object.prototype.hasOwnProperty.call(response, 'success')
+    ? response
+    : (response?.data ?? response)
+  if (body?.success === false) {
+    throw new Error(body.message || '请求失败')
+  }
+  return body?.data ?? body ?? {}
+}
+
+function fmtSize(bytes) {
+  const size = Number(bytes) || 0
+  if (!size) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let index = 0
+  let value = size
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`
+}
+
+function fmtMtime(value) {
+  const seconds = Number(value) || 0
+  if (!seconds) return ''
+  const date = new Date(seconds * 1000)
+  const pad = number => String(number).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function kindLabel(kind) {
+  return { movie: '电影', tv: '剧集', manual: '手动' }[kind] || '条目'
+}
+
+function kindColor(kind) {
+  return { movie: 'primary', tv: 'teal', manual: 'grey' }[kind] || 'grey'
+}
+
+function stateLabel(state) {
+  return { hit: '可秒传', miss: '不可秒传', unavailable: '预检不可用', unknown: '未知' }[state] || state
+}
+
+function stateColor(state) {
+  return { hit: 'success', miss: 'error', unavailable: 'warning', unknown: 'warning' }[state] || 'grey'
+}
+
+function taskLabel(kind) {
+  return { scan: '扫描', retry: '重试', manual: '手动上传' }[kind] || '任务'
+}
+
+async function loadOverview() {
+  overview.value = unwrap(await props.api.get(`${base.value}/overview`)) || {}
+}
+
+async function loadPending() {
+  const data = unwrap(await props.api.get(`${base.value}/pending`)) || {}
+  pendingGroups.value = data.groups || []
+  pendingTotal.value = data.total_files || 0
+}
+
+async function loadBrowse(path = '') {
+  const data = unwrap(await props.api.get(`${base.value}/browse`, { params: { path } })) || {}
+  browsing.value = data
+  precheck.value = null
+}
+
+async function reloadAll() {
+  loading.value = true
+  error.value = ''
+  try {
+    await loadOverview()
+    await loadPending()
+    if (tab.value === 'manual') await loadBrowse(browsing.value.path || '')
+  } catch (e) {
+    error.value = e.message || String(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function runAction(key, action, successText) {
+  acting.value = key
+  error.value = ''
+  notice.value = ''
+  try {
+    const data = await action()
+    notice.value = successText || data?.message || '操作已提交'
+    await loadOverview()
+    return data
+  } catch (e) {
+    error.value = e.message || String(e)
+    return null
+  } finally {
+    acting.value = ''
+  }
+}
+
+function runScan() {
+  return runAction('scan', async () => unwrap(await props.api.post(`${base.value}/scan`, {})), '已开始扫描源目录')
+}
+
+function stopTask() {
+  return runAction('stop', async () => unwrap(await props.api.post(`${base.value}/task/stop`, {})),
+    '已发送中断指令')
+}
+
+function notifyTest() {
+  return runAction('notify', async () => unwrap(await props.api.post(`${base.value}/notify/test`, {})),
+    '模拟通知已发送')
+}
+
+async function restoreConfig() {
+  if (!window.confirm('恢复上次安装保留的配置会覆盖当前默认配置，确定继续？')) return
+  await runAction('config:restore',
+    async () => unwrap(await props.api.post(`${base.value}/config/restore`, {})),
+    '已恢复旧配置；请重载或重启插件让定时任务按新配置生效')
+}
+
+async function discardConfig() {
+  await runAction('config:discard',
+    async () => unwrap(await props.api.post(`${base.value}/config/discard`, {})),
+    '已忽略旧配置，继续保持默认配置')
+}
+
+async function resetPlugin() {
+  if (!window.confirm('确定清空插件配置、已搬运记录、待重试队列与运行日志？此操作不可撤销，但不会删除网盘或本地文件。')) {
+    return
+  }
+  const done = await runAction('reset', async () => unwrap(await props.api.post(`${base.value}/reset`, {})),
+    '已清空配置与运行状态，插件回到停用状态，建议重启插件')
+  if (done) {
+    selection.value = []
+    precheck.value = null
+    pendingGroups.value = []
+    pendingTotal.value = 0
+    groupOpenMap.value = {}
+    collapsedEntries.value = []
+  }
+}
+
+function retryKeys(keys, files, force, label) {
+  const key = `retry:${keys.join(',')}:${(files || []).join(',')}:${force}`
+  return runAction(key, async () => unwrap(await props.api.post(`${base.value}/retry`, {
+    keys,
+    files: files || [],
+    force: Boolean(force),
+  })), label)
+}
+
+function retryGroup(group, force) {
+  return retryKeys(
+    group.entries.map(entry => entry.key), [],
+    force,
+    force ? `已开始强制上传：${group.title}` : `已开始整项重试：${group.title}`,
+  )
+}
+
+function retryEntry(entry, force, title) {
+  return retryKeys([entry.key], [], force, force ? `已开始强制上传：${title}` : `已开始重试：${title}`)
+}
+
+function retryFile(entry, file, force) {
+  return retryKeys(
+    [entry.key], [file.name], force,
+    force ? `已开始强制上传：${file.name}` : `已开始重试：${file.name}`,
+  )
+}
+
+function removeKeys(keys, files) {
+  const key = `remove:${keys.join(',')}:${(files || []).join(',')}`
+  return runAction(key, async () => {
+    const data = unwrap(await props.api.post(`${base.value}/pending/remove`, { keys, files: files || [] }))
+    await loadPending()
+    return data
+  }, '已移出待重试队列')
+}
+
+function removeGroup(group) {
+  return removeKeys(group.entries.map(entry => entry.key), [])
+}
+
+function removeEntry(entry) {
+  return removeKeys([entry.key], [])
+}
+
+function removeFile(entry, file) {
+  return removeKeys([entry.key], [file.name])
+}
+
+function toggleGroup(group) {
+  groupOpenMap.value = { ...groupOpenMap.value, [group.group]: !isGroupOpen(group) }
+}
+
+function isGroupOpen(group) {
+  // 待重试列表默认全部收起，由用户按需展开
+  return groupOpenMap.value[group.group] === true
+}
+
+function toggleEntry(entry) {
+  collapsedEntries.value = collapsedEntries.value.includes(entry.key)
+    ? collapsedEntries.value.filter(item => item !== entry.key)
+    : [...collapsedEntries.value, entry.key]
+}
+
+function isEntryOpen(entry) {
+  // 季层默认展开，展开分组后即可直接看到分集；单点收起
+  return !collapsedEntries.value.includes(entry.key)
+}
+
+function isSelected(path) {
+  return selection.value.includes(path)
+}
+
+function toggleSelect(path) {
+  selection.value = selection.value.includes(path)
+    ? selection.value.filter(item => item !== path)
+    : [...selection.value, path]
+}
+
+function toggleSelectAll() {
+  selection.value = allBrowsableSelected.value ? [] : browsableEntries.value.map(entry => entry.path)
+}
+
+function clearSelection() {
+  selection.value = []
+  precheck.value = null
+}
+
+async function openDir(entry) {
+  if (!entry || entry.type !== 'dir') return
+  try {
+    await loadBrowse(entry.path)
+    clearSelection()
+  } catch (e) {
+    error.value = e.message || String(e)
+  }
+}
+
+async function goPath(path) {
+  try {
+    await loadBrowse(path === null ? browsing.value.parent || '' : path)
+    clearSelection()
+  } catch (e) {
+    error.value = e.message || String(e)
+  }
+}
+
+async function runPrecheck() {
+  if (!selection.value.length || prechecking.value) return
+  prechecking.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    precheck.value = unwrap(await props.api.post(`${base.value}/precheck`, {
+      paths: selection.value,
+    }))
+    const summary = precheck.value.summary || {}
+    notice.value = `预检完成：可秒传 ${summary.hit || 0} 个，不可秒传 ${summary.miss || 0} 个`
+  } catch (e) {
+    error.value = e.message || String(e)
+  } finally {
+    prechecking.value = false
+  }
+}
+
+function uploadSelection(force) {
+  if (!selection.value.length) return
+  const key = `upload:${force}`
+  return runAction(key, async () => unwrap(await props.api.post(`${base.value}/upload`, {
+    paths: selection.value,
+    force: Boolean(force),
+  })), force ? '已开始强制上传所选内容' : '已开始上传所选内容（仅秒传）')
+}
+
+async function poll() {
+  if (ticking) return
+  ticking = true
+  const wasRunning = taskRunning.value
+  try {
+    await loadOverview()
+    if (taskRunning.value || tab.value === 'pending') {
+      await loadPending()
+    }
+    if (wasRunning && !taskRunning.value) {
+      await loadPending()
+      notice.value = '任务已结束，可在运行日志中查看结果'
+    }
+  } catch (e) {
+    // 轮询失败不打断界面，交给下一次刷新
+  } finally {
+    ticking = false
+  }
+}
+
+function switchTab(value) {
+  tab.value = value
+  if (value === 'pending') loadPending().catch(() => {})
+  if (value === 'manual' && !browsing.value.root) {
+    loadBrowse('').catch(e => { error.value = e.message || String(e) })
+  }
+}
+
+onMounted(async () => {
+  await reloadAll()
+  timer = setInterval(poll, 3000)
+})
+
+onUnmounted(() => {
+  if (timer) clearInterval(timer)
+})
+</script>
+
+<template>
+  <div class="cat-page">
+    <VToolbar density="comfortable" class="cat-page__toolbar">
+      <VIcon icon="mdi-cloud-upload-outline" class="me-2" />
+      <div class="cat-page__title">115 网盘秒传助手</div>
+      <VChip size="small" variant="tonal" class="ms-3"
+             :color="overview.enabled ? 'success' : 'grey'">
+        {{ overview.enabled ? '已启用' : '未启用' }}
+      </VChip>
+      <VSpacer />
+      <VBtn icon="mdi-refresh" variant="text" :loading="loading" aria-label="刷新" @click="reloadAll" />
+      <VBtn v-if="props.show_switch" icon="mdi-cog-outline" variant="text"
+            aria-label="插件设置" @click="emit('switch')" />
+      <VBtn icon="mdi-close" variant="text" aria-label="关闭" @click="emit('close')" />
+    </VToolbar>
+    <VDivider />
+
+    <VTabs :model-value="tab" density="comfortable" class="cat-page__tabs" @update:model-value="switchTab">
+      <VTab value="overview" prepend-icon="mdi-view-dashboard-outline">概览</VTab>
+      <VTab value="pending" prepend-icon="mdi-flash-alert-outline">
+        待重试
+        <VChip v-if="pendingTotal" size="x-small" color="warning" variant="flat" class="ms-2">
+          {{ pendingTotal }}
+        </VChip>
+      </VTab>
+      <VTab value="manual" prepend-icon="mdi-folder-search-outline">手动上传</VTab>
+      <VTab value="logs" prepend-icon="mdi-text-box-search-outline">运行日志</VTab>
+    </VTabs>
+    <VDivider />
+
+    <div class="cat-page__body">
+      <VAlert v-if="error" type="error" variant="tonal" density="comfortable" closable class="mb-3"
+              @click:close="error = ''">{{ error }}</VAlert>
+      <VAlert v-if="notice" type="success" variant="tonal" density="comfortable" closable class="mb-3"
+              @click:close="notice = ''">{{ notice }}</VAlert>
+      <VAlert v-if="!overview.enabled" type="warning" variant="tonal" density="comfortable" class="mb-3">
+        插件处于停用状态：定时扫描与待重试复查都不会执行，手动上传也会被拒绝。请到插件设置里开启。
+      </VAlert>
+
+      <VAlert v-if="pendingConfig" type="warning" variant="tonal" density="comfortable" class="cat-confirm mb-3">
+        <div class="cat-confirm__title">检测到上次安装保留的插件配置</div>
+        <div class="cat-confirm__body">
+          源目录 {{ pendingConfig.source_path || '未设置' }} ·
+          目标 {{ pendingConfig.target_storage || '-' }} → {{ pendingConfig.target_path || '-' }} ·
+          上次为{{ pendingConfig.enabled ? '启用' : '停用' }}状态（共 {{ pendingConfig.keys }} 项）。
+          恢复会覆盖当前默认配置，忽略则继续使用默认值。
+        </div>
+        <div class="cat-confirm__actions">
+          <VBtn size="small" color="warning" variant="flat" :loading="acting === 'config:restore'"
+                @click="restoreConfig">恢复配置</VBtn>
+          <VBtn size="small" variant="text" :loading="acting === 'config:discard'"
+                @click="discardConfig">保持默认</VBtn>
+        </div>
+      </VAlert>
+
+      <VCard v-if="taskRunning || task.finished" variant="tonal" class="cat-task mb-3">
+        <div class="cat-task__head">
+          <VIcon :icon="taskRunning ? 'mdi-progress-wrench' : 'mdi-check-circle-outline'"
+                 :color="taskRunning ? 'primary' : 'success'" class="me-2" />
+          <span class="cat-task__label">{{ task.label || taskLabel(task.kind) }}</span>
+          <VChip v-if="task.force" size="x-small" color="warning" variant="flat" class="ms-2">强制</VChip>
+          <VChip v-if="task.stopping" size="x-small" color="error" variant="flat" class="ms-2">正在中断</VChip>
+          <VSpacer />
+          <span class="cat-task__counters">
+            上传 {{ task.uploaded || 0 }} · 暂缓 {{ task.held || 0 }} · 失败 {{ task.failed || 0 }}
+          </span>
+          <VBtn v-if="taskRunning" size="small" color="error" variant="tonal"
+                prepend-icon="mdi-stop-circle-outline" class="ms-3" :loading="acting === 'stop'"
+                @click="stopTask">中断任务</VBtn>
+        </div>
+        <VProgressLinear :model-value="progress" :indeterminate="taskRunning && !task.total"
+                         :color="taskRunning ? 'primary' : 'success'" height="6" rounded class="mt-2" />
+        <div class="cat-task__foot">
+          <span v-if="taskRunning">
+            {{ task.processed || 0 }} / {{ task.total || '?' }} ·
+            {{ task.current || '准备中…' }}
+          </span>
+          <span v-else>{{ task.started }} → {{ task.finished }}</span>
+          <span v-if="task.note" class="cat-task__note">{{ task.note }}</span>
+        </div>
+      </VCard>
+
+      <!-- 概览 -->
+      <div v-if="tab === 'overview'" class="cat-overview">
+        <div class="cat-overview__cards">
+          <VCard variant="outlined" class="cat-metric">
+            <div class="cat-metric__value">{{ counts.done || 0 }}</div>
+            <div class="cat-metric__label">已搬运条目</div>
+          </VCard>
+          <VCard variant="outlined" class="cat-metric">
+            <div class="cat-metric__value">{{ counts.pending_items || 0 }}</div>
+            <div class="cat-metric__label">待重试条目</div>
+          </VCard>
+          <VCard variant="outlined" class="cat-metric">
+            <div class="cat-metric__value">{{ counts.pending_files || 0 }}</div>
+            <div class="cat-metric__label">待重试文件</div>
+          </VCard>
+          <VCard variant="outlined" class="cat-metric">
+            <div class="cat-metric__value">{{ config.retry_interval_minutes || 10 }}</div>
+            <div class="cat-metric__label">复查间隔（分钟）</div>
+          </VCard>
+        </div>
+
+        <VCard variant="outlined" class="cat-block">
+          <div class="cat-block__head">
+            <div class="cat-block__title">运行</div>
+            <VSpacer />
+            <VBtn size="small" variant="tonal" color="primary" prepend-icon="mdi-magnify-scan"
+                  :loading="acting === 'scan'" :disabled="taskRunning" @click="runScan">
+              立即扫描
+            </VBtn>
+            <VBtn size="small" variant="tonal" color="info" prepend-icon="mdi-bell-ring-outline"
+                  class="ms-2" :loading="acting === 'notify'" @click="notifyTest">测试通知</VBtn>
+          </div>
+          <div class="cat-block__lines">
+            <div class="cat-line"><span class="cat-line__key">上次运行</span>
+              <span>{{ overview.last_run?.time || '暂无' }}
+                <template v-if="overview.last_run?.trigger">（{{ overview.last_run.trigger }}）</template>
+              </span>
+            </div>
+            <div v-if="overview.last_run?.error" class="cat-line cat-line--error">
+              <span class="cat-line__key">上次错误</span><span>{{ overview.last_run.error }}</span>
+            </div>
+            <div class="cat-line"><span class="cat-line__key">搬运范围</span><span>{{ scopeText }}</span></div>
+            <div class="cat-line">
+              <span class="cat-line__key">目标</span>
+              <span>{{ config.target_storage || '未配置' }} · {{ config.target_path || '未配置' }}</span>
+            </div>
+            <div class="cat-line">
+              <span class="cat-line__key">源目录</span><span>{{ config.source_path || '未配置' }}</span>
+            </div>
+            <div class="cat-line">
+              <span class="cat-line__key">禁传后缀</span>
+              <span>{{ config.block_exts || '不限制格式' }}</span>
+            </div>
+            <div class="cat-line">
+              <span class="cat-line__key">TMDB</span>
+              <span>{{ config.tmdb_key_custom ? '使用插件自定义 Key' : '沿用 MoviePilot 全局配置' }}</span>
+            </div>
+          </div>
+        </VCard>
+
+        <VAlert v-if="notifyHint" type="warning" variant="tonal" density="comfortable" class="mt-3">
+          {{ notifyHint }}
+        </VAlert>
+
+        <VCard variant="outlined" class="cat-block mt-3">
+          <div class="cat-block__head">
+            <div class="cat-block__title">调度</div>
+            <VSpacer />
+            <span class="cat-block__hint">秒传预检常开，不可秒传即入队列</span>
+          </div>
+          <VTable density="compact" class="cat-table">
+            <thead>
+              <tr><th>Cron</th><th>说明</th><th>接下来 3 次</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in schedules" :key="row.expr">
+                <td class="cat-table__mono">{{ row.expr }}</td>
+                <td>{{ row.label || '-' }}</td>
+                <td>
+                  <span v-if="row.error" class="cat-table__error">{{ row.error }}</span>
+                  <template v-else>
+                    <div v-for="next in row.next" :key="next" class="cat-table__next">{{ next }}</div>
+                  </template>
+                </td>
+              </tr>
+              <tr v-if="!schedules.length">
+                <td colspan="3" class="cat-table__empty">尚未配置触发时间</td>
+              </tr>
+            </tbody>
+          </VTable>
+        </VCard>
+
+        <VCard variant="outlined" class="cat-block mt-3">
+          <div class="cat-block__head">
+            <div class="cat-block__title">维护</div>
+            <VSpacer />
+            <VBtn size="small" variant="text" color="error" prepend-icon="mdi-broom"
+                  :loading="acting === 'reset'" @click="resetPlugin">
+              清空配置与运行状态
+            </VBtn>
+          </div>
+          <p class="cat-block__note">
+            清空后恢复默认配置并停用插件，同时删除已搬运记录、待重试队列与运行日志；不会删除网盘或本地文件。
+            升级或重装都不会自动覆盖你的本地配置：重装后只要检测到上一轮保留的配置，页面顶部会询问是否恢复。
+          </p>
+        </VCard>
+      </div>
+
+      <!-- 待重试 -->
+      <div v-if="tab === 'pending'" class="cat-pending">
+        <div class="cat-pending__toolbar">
+          <span class="cat-pending__summary">
+            共 {{ pendingGroups.length }} 个条目 / {{ pendingTotal }} 个文件
+          </span>
+          <VSpacer />
+          <VBtn size="small" variant="text" prepend-icon="mdi-refresh" @click="loadPending">刷新</VBtn>
+        </div>
+
+        <VAlert v-if="!pendingGroups.length" type="info" variant="tonal" density="comfortable">
+          没有待重试文件。剧集里某个分集不能秒传时会整条中断（命中与剩余文件一起入队）；
+          电影多版本各自独立，只有不可秒传的那个版本入队。可整项、按季、按集重试或强制上传。
+        </VAlert>
+
+        <VCard v-for="group in pendingGroups" :key="group.group" variant="outlined" class="cat-pending__card">
+          <div class="cat-pending__head" @click="toggleGroup(group)">
+            <VIcon :icon="isGroupOpen(group) ? 'mdi-chevron-down' : 'mdi-chevron-right'"
+                   size="20" class="cat-pending__chevron" />
+            <VChip size="small" variant="tonal" :color="kindColor(group.kind)" class="me-2">
+              {{ kindLabel(group.kind) }}
+            </VChip>
+            <span class="cat-pending__title">{{ group.title }}</span>
+            <span v-if="group.tmdb" class="cat-pending__tmdb">TMDB {{ group.tmdb }}</span>
+            <span class="cat-pending__meta">{{ group.total_files }} 个文件 · {{ fmtSize(group.total_size) }}</span>
+            <span class="cat-pending__time">{{ group.latest }}</span>
+            <div class="cat-pending__actions">
+              <VBtn size="small" variant="tonal" color="primary" prepend-icon="mdi-flash"
+                    :loading="acting.startsWith('retry:')" @click.stop="retryGroup(group, false)">
+                整项重试
+              </VBtn>
+              <VBtn size="small" variant="tonal" color="warning" prepend-icon="mdi-cloud-upload"
+                    :disabled="taskRunning" @click.stop="retryGroup(group, true)">
+                强制上传
+              </VBtn>
+              <VBtn size="small" variant="text" color="error" icon="mdi-trash-can-outline"
+                    aria-label="移出队列" @click.stop="removeGroup(group)" />
+            </div>
+          </div>
+
+          <template v-if="isGroupOpen(group)">
+            <VDivider />
+            <div class="cat-pending__body">
+              <div v-for="entry in group.entries" :key="entry.key" class="cat-pending__entry">
+                <div v-if="entry.season_label || group.entries.length > 1" class="cat-pending__entry-head"
+                     @click="toggleEntry(entry)">
+                  <VIcon :icon="isEntryOpen(entry) ? 'mdi-chevron-down' : 'mdi-chevron-right'" size="18" />
+                  <span class="cat-pending__entry-title">{{ entry.season_label || entry.key }}</span>
+                  <span class="cat-pending__meta">{{ entry.files.length }} 个文件</span>
+                  <div class="cat-pending__actions">
+                    <VBtn size="x-small" variant="text" prepend-icon="mdi-flash"
+                          @click.stop="retryEntry(entry, false, `${group.title} ${entry.season_label}`)">
+                      本项重试
+                    </VBtn>
+                    <VBtn size="x-small" variant="text" color="warning" prepend-icon="mdi-cloud-upload"
+                          @click.stop="retryEntry(entry, true, `${group.title} ${entry.season_label}`)">
+                      强制
+                    </VBtn>
+                    <VBtn size="x-small" variant="text" color="error" icon="mdi-trash-can-outline"
+                          aria-label="移出本项" @click.stop="removeEntry(entry)" />
+                  </div>
+                </div>
+
+                <VTable v-if="isEntryOpen(entry)" density="compact" class="cat-table cat-pending__table">
+                  <thead>
+                    <tr>
+                      <th class="cat-pending__col-ep">集</th>
+                      <th>文件</th>
+                      <th class="cat-pending__col-size">大小</th>
+                      <th class="cat-pending__col-time">记录时间</th>
+                      <th class="cat-pending__col-action">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="file in entry.files" :key="file.name">
+                      <td>
+                        <VChip v-if="file.episode" size="x-small" variant="tonal" color="primary">
+                          E{{ String(file.episode).padStart(2, '0') }}
+                        </VChip>
+                        <span v-else class="cat-table__muted">-</span>
+                      </td>
+                      <td class="cat-pending__file">
+                        <span class="cat-pending__filename">{{ file.name }}</span>
+                        <span v-if="file.reason" class="cat-pending__reason">{{ file.reason }}</span>
+                      </td>
+                      <td>{{ fmtSize(file.size) }}</td>
+                      <td class="cat-table__muted">{{ file.time || '-' }}</td>
+                      <td>
+                        <VBtn size="x-small" variant="text" prepend-icon="mdi-flash"
+                              @click="retryFile(entry, file, false)">重试</VBtn>
+                        <VBtn size="x-small" variant="text" color="warning" prepend-icon="mdi-cloud-upload"
+                              @click="retryFile(entry, file, true)">强制</VBtn>
+                        <VBtn size="x-small" variant="text" color="error" icon="mdi-trash-can-outline"
+                              aria-label="移出该文件" @click="removeFile(entry, file)" />
+                      </td>
+                    </tr>
+                  </tbody>
+                </VTable>
+              </div>
+            </div>
+          </template>
+        </VCard>
+      </div>
+
+      <!-- 手动上传 -->
+      <div v-if="tab === 'manual'" class="cat-manual">
+        <div class="cat-manual__bar">
+          <VBtn size="small" icon="mdi-arrow-up" variant="text" aria-label="上级目录"
+                :disabled="browsing.parent === null" @click="goPath(null)" />
+          <div class="cat-manual__crumbs">
+            <template v-for="(crumb, index) in breadcrumb" :key="crumb.path">
+              <VBtn size="small" variant="text" class="cat-manual__crumb px-1"
+                    @click="goPath(crumb.path)">{{ crumb.name }}</VBtn>
+              <VIcon v-if="index < breadcrumb.length - 1" icon="mdi-chevron-right" size="14" />
+            </template>
+          </div>
+          <VSpacer />
+          <VBtn size="small" variant="text" :disabled="!browsableEntries.length" @click="toggleSelectAll">
+            {{ allBrowsableSelected ? '取消全选' : '全选本页' }}
+          </VBtn>
+        </div>
+
+        <VCard variant="outlined" class="cat-block">
+          <VTable density="compact" class="cat-table cat-manual__table">
+            <thead>
+              <tr>
+                <th class="cat-manual__col-check"></th>
+                <th>名称</th>
+                <th>信息</th>
+                <th class="cat-manual__col-action">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="entry in browsing.entries" :key="entry.path"
+                  :class="{ 'cat-manual__row--blocked': entry.blocked }">
+                <td>
+                  <VCheckboxBtn :model-value="isSelected(entry.path)" :disabled="entry.blocked"
+                                density="compact" hide-details
+                                @update:model-value="toggleSelect(entry.path)" />
+                </td>
+                <td>
+                  <div class="cat-manual__name">
+                    <VIcon :icon="entry.type === 'dir'
+                      ? (entry.season_dirs ? 'mdi-folder-star-outline' : 'mdi-folder-outline')
+                      : (entry.video ? 'mdi-filmstrip' : 'mdi-file-outline')"
+                           size="18" class="me-2" />
+                    <button v-if="entry.type === 'dir'" type="button" class="cat-manual__link"
+                            @click="openDir(entry)">{{ entry.name }}</button>
+                    <span v-else>{{ entry.name }}</span>
+                  </div>
+                </td>
+                <td class="cat-manual__info">
+                  <VChip v-if="entry.tmdb" size="x-small" variant="tonal" color="primary" class="me-1">
+                    TMDB {{ entry.tmdb }}
+                  </VChip>
+                  <VChip v-if="entry.season" size="x-small" variant="tonal" color="teal" class="me-1">
+                    S{{ String(entry.season).padStart(2, '0') }}
+                  </VChip>
+                  <VChip v-if="entry.season_dirs" size="x-small" variant="tonal" class="me-1">
+                    {{ entry.season_dirs }} 季
+                  </VChip>
+                  <span v-if="entry.type === 'dir'" class="cat-table__muted">{{ entry.file_count }} 个可上传文件</span>
+                  <span v-else class="cat-table__muted">{{ fmtSize(entry.size) }}</span>
+                  <span class="cat-table__mtime">{{ fmtMtime(entry.mtime) }}</span>
+                  <VChip v-if="entry.blocked" size="x-small" variant="flat" color="error" class="ms-1">禁传</VChip>
+                  <VChip v-else-if="entry.episode" size="x-small" variant="tonal" class="ms-1">
+                    E{{ String(entry.episode).padStart(2, '0') }}
+                  </VChip>
+                </td>
+                <td>
+                  <VBtn v-if="entry.type === 'dir'" size="x-small" variant="text"
+                        prepend-icon="mdi-folder-open-outline" @click="openDir(entry)">进入</VBtn>
+                  <VBtn v-else size="x-small" variant="text" :disabled="entry.blocked"
+                        prepend-icon="mdi-checkbox-multiple-marked-outline"
+                        @click="toggleSelect(entry.path)">选择</VBtn>
+                </td>
+              </tr>
+              <tr v-if="!browsing.entries.length">
+                <td colspan="4" class="cat-table__empty">当前目录没有可展示的内容</td>
+              </tr>
+            </tbody>
+          </VTable>
+        </VCard>
+
+        <VCard variant="outlined" class="cat-block mt-3">
+          <div class="cat-block__head">
+            <div class="cat-block__title">
+              已选 {{ selection.length }} 项
+            </div>
+            <VSpacer />
+            <VBtn size="small" variant="text" :disabled="!selection.length" @click="clearSelection">清空</VBtn>
+            <VBtn size="small" variant="tonal" color="info" prepend-icon="mdi-flash-outline"
+                  class="ms-2" :disabled="!selection.length || prechecking" :loading="prechecking"
+                  @click="runPrecheck">预检查</VBtn>
+            <VBtn size="small" variant="tonal" color="primary" prepend-icon="mdi-cloud-upload-outline"
+                  class="ms-2" :disabled="!selection.length || taskRunning"
+                  :loading="acting === 'upload:false'" @click="uploadSelection(false)">上传（仅秒传）</VBtn>
+            <VBtn size="small" variant="tonal" color="warning" prepend-icon="mdi-rocket-launch-outline"
+                  class="ms-2" :disabled="!selection.length || taskRunning"
+                  :loading="acting === 'upload:true'" @click="uploadSelection(true)">强制上传</VBtn>
+          </div>
+          <div class="cat-manual__selection">
+            <VChip v-for="path in selection" :key="path" size="small" variant="tonal" closable
+                   class="mb-1 me-1" @click:close="toggleSelect(path)">{{ path || '源目录' }}</VChip>
+            <span v-if="!selection.length" class="cat-table__muted">
+              勾选目录或文件后可以先预检查能否秒传，再决定上传方式
+            </span>
+          </div>
+          <p class="cat-manual__hint">
+            「上传（仅秒传）」会再走一次预检，不可秒传的文件中断并记入待重试；「强制上传」跳过预检直接传，可在上方任务条随时中断。
+          </p>
+        </VCard>
+
+        <VCard v-if="precheck" variant="outlined" class="cat-block mt-3">
+          <div class="cat-block__head">
+            <div class="cat-block__title">预检结果</div>
+            <VSpacer />
+            <VChip size="small" color="success" variant="tonal" class="me-2">
+              可秒传 {{ precheckSummary.hit || 0 }}
+            </VChip>
+            <VChip size="small" color="error" variant="tonal" class="me-2">
+              不可秒传 {{ precheckSummary.miss || 0 }}
+            </VChip>
+            <VChip size="small" color="warning" variant="tonal">
+              未知 {{ precheckSummary.unknown || 0 }}
+            </VChip>
+          </div>
+          <VAlert v-if="precheck.truncated" type="warning" variant="tonal" density="compact" class="mx-3 mb-2">
+            文件过多，只预检了前 {{ precheck.limit }} 个文件，其余会在上传时逐个判断。
+          </VAlert>
+          <VTable density="compact" class="cat-table">
+            <thead>
+              <tr><th>文件</th><th>条目</th><th>集</th><th>大小</th><th>结果</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="file in precheck.files" :key="`${file.key}-${file.name}`">
+                <td class="cat-pending__filename">{{ file.name }}</td>
+                <td class="cat-table__muted">{{ file.title }}<template v-if="file.season">
+                  S{{ String(file.season).padStart(2, '0') }}</template></td>
+                <td>
+                  <span v-if="file.episode">E{{ String(file.episode).padStart(2, '0') }}</span>
+                  <span v-else class="cat-table__muted">-</span>
+                </td>
+                <td>{{ fmtSize(file.size) }}</td>
+                <td>
+                  <VChip size="x-small" variant="tonal" :color="stateColor(file.state)">
+                    {{ stateLabel(file.state) }}
+                  </VChip>
+                </td>
+              </tr>
+              <tr v-if="!precheck.files.length">
+                <td colspan="5" class="cat-table__empty">所选内容没有可上传的文件</td>
+              </tr>
+            </tbody>
+          </VTable>
+        </VCard>
+      </div>
+
+      <!-- 运行日志 -->
+      <div v-if="tab === 'logs'" class="cat-logs">
+        <div class="cat-logs__bar">
+          <VTextField v-model="logKeyword" density="compact" hide-details clearable
+                      prepend-inner-icon="mdi-magnify" label="按类型 / 名称 / 说明过滤"
+                      class="cat-logs__search" />
+          <VSpacer />
+          <VBtn size="small" variant="text" prepend-icon="mdi-refresh" @click="loadOverview">刷新</VBtn>
+        </div>
+        <VCard variant="outlined" class="cat-block">
+          <VTable density="compact" class="cat-table">
+            <thead>
+              <tr><th>时间</th><th>类型</th><th>名称</th><th>结果</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(item, index) in filteredLogs" :key="`${item.time}-${index}`">
+                <td class="cat-table__mono">{{ item.time || '-' }}</td>
+                <td>{{ item.kind || '-' }}</td>
+                <td>{{ item.name || '-' }}</td>
+                <td>
+                  <VChip size="x-small" variant="tonal" :color="item.ok ? 'success' : 'error'">
+                    {{ item.ok ? '成功' : '失败' }}
+                  </VChip>
+                </td>
+                <td class="cat-logs__detail">
+                  {{ item.detail }}<span v-if="item.count > 1" class="cat-logs__count">×{{ item.count }}</span>
+                </td>
+              </tr>
+              <tr v-if="!filteredLogs.length">
+                <td colspan="5" class="cat-table__empty">暂无运行记录</td>
+              </tr>
+            </tbody>
+          </VTable>
+        </VCard>
+      </div>
+    </div>
+  </div>
+</template>
+
+/* 非 scoped：所有规则都以 .cat- 前缀命名，天然不会污染主程序 */
+<style>
+.cat-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  color: rgb(var(--v-theme-on-surface));
+
+  .cat-page__toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: rgb(var(--v-theme-surface));
+  }
+
+  .cat-page__title {
+    font-size: 1.05rem;
+    font-weight: 600;
+  }
+
+  .cat-page__tabs {
+    background: rgb(var(--v-theme-surface));
+  }
+
+  .cat-page__body {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+
+.cat-task {
+  padding: 12px 14px;
+
+  .cat-task__head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cat-task__label {
+    font-weight: 600;
+  }
+
+  .cat-task__counters {
+    font-size: 0.8rem;
+    opacity: 0.75;
+  }
+
+  .cat-task__foot {
+    display: flex;
+    gap: 12px;
+    margin-top: 6px;
+    font-size: 0.78rem;
+    opacity: 0.7;
+
+    .cat-task__note {
+      color: rgb(var(--v-theme-warning));
+    }
+  }
+}
+
+.cat-overview {
+  .cat-overview__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
+  .cat-metric {
+    padding: 14px 16px;
+
+    .cat-metric__value {
+      font-size: 1.6rem;
+      font-weight: 600;
+      line-height: 1.2;
+    }
+
+    .cat-metric__label {
+      font-size: 0.78rem;
+      opacity: 0.65;
+      margin-top: 2px;
+    }
+  }
+}
+
+.cat-block {
+  padding: 12px 14px;
+
+  .cat-block__head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .cat-block__title {
+    font-weight: 600;
+    font-size: 0.92rem;
+  }
+
+  .cat-block__hint {
+    font-size: 0.75rem;
+    opacity: 0.6;
+  }
+
+  .cat-block__note {
+    font-size: 0.75rem;
+    line-height: 1.5;
+    opacity: 0.65;
+    margin: 0;
+  }
+
+  .cat-block__lines {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cat-line {
+    display: flex;
+    gap: 12px;
+    font-size: 0.82rem;
+
+    .cat-line__key {
+      width: 84px;
+      flex: none;
+      opacity: 0.6;
+    }
+
+    &.cat-line--error {
+      color: rgb(var(--v-theme-error));
+    }
+  }
+}
+
+.cat-table {
+  font-size: 0.82rem;
+  overflow-x: auto;
+
+  .cat-table__mono {
+    font-family: ui-monospace, Menlo, monospace;
+    white-space: nowrap;
+  }
+
+  .cat-table__muted {
+    opacity: 0.6;
+  }
+
+  .cat-table__mtime {
+    margin-left: 8px;
+    font-size: 0.75rem;
+    opacity: 0.5;
+  }
+
+  .cat-table__error {
+    color: rgb(var(--v-theme-error));
+  }
+
+  .cat-table__next {
+    white-space: nowrap;
+    opacity: 0.8;
+  }
+
+  .cat-table__empty {
+    text-align: center;
+    opacity: 0.6;
+    padding: 12px 0;
+  }
+}
+
+/* 表格：长文本不换行，窄屏横向滚动而不是把列挤变形 */
+/* 作用域改用 cat- 前缀命名自带隔离，不再依赖 Vue scoped 属性，
+   避免宿主联邦加载链路未注入 data-v 时整页样式失效 */
+.cat-table table {
+  min-width: 100%;
+}
+
+.cat-table th,
+.cat-table td {
+  white-space: nowrap;
+}
+
+.cat-confirm {
+  .cat-confirm__title {
+    font-weight: 600;
+    font-size: 0.88rem;
+    margin-bottom: 4px;
+  }
+
+  .cat-confirm__body {
+    font-size: 0.8rem;
+    line-height: 1.5;
+  }
+
+  .cat-confirm__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+}
+
+.cat-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+
+  .cat-pending__toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+
+  .cat-pending__summary {
+    font-size: 0.82rem;
+    opacity: 0.7;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cat-pending__card {
+    overflow: hidden;
+  }
+
+  .cat-pending__head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 12px;
+    cursor: pointer;
+
+    &:hover {
+      background: rgba(var(--v-theme-primary), 0.04);
+    }
+  }
+
+  .cat-pending__chevron {
+    opacity: 0.7;
+  }
+
+  .cat-pending__title {
+    font-weight: 600;
+    font-size: 0.9rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cat-pending__tmdb {
+    font-size: 0.74rem;
+    opacity: 0.55;
+    flex: 0 0 auto;
+  }
+
+  .cat-pending__meta,
+  .cat-pending__time {
+    font-size: 0.75rem;
+    opacity: 0.65;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  /* 操作按钮固定靠右、不换行；由自身撑开剩余空间 */
+  .cat-pending__actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .cat-pending__body {
+    padding: 4px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cat-pending__entry {
+    border-left: 2px solid rgba(var(--v-theme-primary), 0.25);
+    padding-left: 10px;
+
+    .cat-pending__entry-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 0;
+      cursor: pointer;
+      flex-wrap: nowrap;
+      min-width: 0;
+
+      .cat-pending__entry-title {
+        font-size: 0.85rem;
+        font-weight: 600;
+      }
+    }
+
+    .cat-pending__table {
+      margin-bottom: 8px;
+    }
+  }
+
+  .cat-pending__col-ep {
+    width: 64px;
+  }
+
+  .cat-pending__col-size {
+    width: 90px;
+  }
+
+  .cat-pending__col-time {
+    width: 160px;
+  }
+
+  .cat-pending__col-action {
+    width: 230px;
+  }
+
+  .cat-pending__file {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+
+    .cat-pending__filename {
+      word-break: break-all;
+    }
+
+    .cat-pending__reason {
+      font-size: 0.72rem;
+      opacity: 0.55;
+    }
+  }
+}
+
+.cat-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  .cat-manual__bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .cat-manual__crumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px;
+
+    .cat-manual__crumb {
+      text-transform: none;
+      min-width: 0;
+    }
+  }
+
+  .cat-manual__table {
+    .cat-manual__col-check {
+      width: 44px;
+    }
+
+    .cat-manual__col-action {
+      width: 140px;
+    }
+
+    .cat-manual__row--blocked {
+      opacity: 0.55;
+    }
+
+    .cat-manual__name {
+      display: flex;
+      align-items: center;
+    }
+
+    .cat-manual__link {
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      color: rgb(var(--v-theme-primary));
+      cursor: pointer;
+      text-align: left;
+      word-break: break-all;
+
+      &:hover {
+        text-decoration: underline;
+      }
+    }
+
+    .cat-manual__info {
+      font-size: 0.78rem;
+    }
+  }
+
+  .cat-manual__selection {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.8rem;
+    margin-top: 8px;
+  }
+
+  .cat-manual__hint {
+    font-size: 0.75rem;
+    opacity: 0.6;
+    margin: 8px 0 0;
+  }
+}
+
+.cat-logs {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  .cat-logs__bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .cat-logs__search {
+    max-width: 320px;
+  }
+
+  .cat-logs__detail {
+    word-break: break-all;
+  }
+
+  .cat-logs__count {
+    margin-left: 4px;
+    opacity: 0.6;
+  }
+}
+
+/* 窄屏（手机/竖屏平板）：整体改为纵向堆叠，表格交给横向滚动 */
+@media (max-width: 960px) {
+  .cat-page .cat-page__body {
+    padding: 10px;
+  }
+
+  .cat-page .cat-page__title {
+    font-size: 0.95rem;
+  }
+
+  .cat-overview .cat-overview__cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .cat-task .cat-task__head,
+  .cat-block .cat-block__head,
+  .cat-manual .cat-manual__bar,
+  .cat-pending .cat-pending__head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .cat-block .cat-block__head .cat-block__title {
+    flex: 1 1 100%;
+  }
+
+  .cat-manual .cat-manual__crumbs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .cat-logs .cat-logs__search {
+    max-width: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .cat-pending .cat-pending__meta,
+  .cat-pending .cat-pending__time {
+    display: none;
+  }
+
+  .cat-overview .cat-overview__cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cat-overview .cat-metric {
+    padding: 10px 12px;
+  }
+
+  .cat-overview .cat-metric .cat-metric__value {
+    font-size: 1.3rem;
+  }
+}
+</style>
