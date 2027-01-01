@@ -3,7 +3,7 @@
 from json import dumps
 
 from .engine import execution_result, run_errors
-from .evidence import completed, selection
+from .evidence import automatically_managed, completed, selection
 
 MANUAL_FAILURE = "本轮未完成，请查看插件日志"
 
@@ -14,13 +14,13 @@ DEFAULTS = {
     "once": False,
     "server": "",
     "user": "",
-    "trigger_mode": "storage",
     "threshold": 90,
     "episode_threshold": 20,
     "cron": "0 * * * *",
     "mapping": "",
     "roots": [],
     "subscriptions": [],
+    "auto_manage_new": False,
     "subscription_filter": "",
 }
 
@@ -76,7 +76,7 @@ def form_label(text, css="text-body-2"):
     return node("VSheet", text, tag="span", color="transparent", **{"class": f"no-blur d-block {css}"})
 
 
-def subscription_picker(subs):
+def subscription_picker(subs, config):
     """使用宿主的多选按钮组，把现有订阅标识原样写回配置。"""
     if not subs:
         return [form_label("暂无可管理的剧季。", "text-body-2 text-medium-emphasis")]
@@ -100,6 +100,8 @@ def subscription_picker(subs):
             },
         )
         status = "已完成" if completed(sub) else f"从 E{sub.start_episode or 1:02} 开始"
+        if automatically_managed(sub, config):
+            status = "自动纳管"
         progress = f"S{sub.season:02} · {status}"
         # FormRender 将 show 作为表达式处理。搜索文本以 JSON 字符串字面量插入。
         search_text = dumps(f"{sub.name.lower()} s{sub.season:02} 第{sub.season}季 {status.lower()}")
@@ -178,7 +180,7 @@ def subscription_picker(subs):
     ]
 
 
-def form(servers, roots, subs):
+def form(servers, roots, subs, config=None):
     def field(kind, key, name, **props):
         return node(kind, model=key, label=name, density="compact", **props)
 
@@ -235,30 +237,6 @@ def form(servers, roots, subs):
             ]
         ],
     )
-    trigger_tabs = node(
-        "VTabs",
-        model="trigger_mode",
-        density="compact",
-        height=36,
-        **{"aria-label": "清理触发条件", "class": "mb-1"},
-        children=[
-            node(
-                "VTab",
-                "按存储使用率",
-                value="storage",
-                id="cleanup-trigger-storage",
-                **{"aria-controls": "cleanup-limit-storage"},
-            ),
-            node(
-                "VTab",
-                "按订阅在库集数",
-                value="episodes",
-                id="cleanup-trigger-episodes",
-                **{"aria-controls": "cleanup-limit-episodes"},
-            ),
-        ],
-    )
-
     volume_picker = field(
         "VSelect",
         "roots",
@@ -270,59 +248,13 @@ def form(servers, roots, subs):
         clearable=True,
         noDataText="没有可选项",
     )
-    limits = node(
-        "VWindow",
-        model="trigger_mode",
-        touch=False,
-        **{"class": "px-1 pt-2 mx-n1 mt-n2"},
-        children=[
-            node(
-                "VWindowItem",
-                value="storage",
-                id="cleanup-limit-storage",
-                role="tabpanel",
-                **{"aria-labelledby": "cleanup-trigger-storage"},
-                children=[
-                    field(
-                        "VTextField",
-                        "threshold",
-                        "存储使用率超过",
-                        type="number",
-                        min=1,
-                        max=99,
-                        suffix="%",
-                    ),
-                ],
-            ),
-            node(
-                "VWindowItem",
-                value="episodes",
-                id="cleanup-limit-episodes",
-                role="tabpanel",
-                **{"aria-labelledby": "cleanup-trigger-episodes"},
-                children=[
-                    field(
-                        "VTextField",
-                        "episode_threshold",
-                        "单个订阅在库超过",
-                        type="number",
-                        min=1,
-                        max=99999,
-                        suffix="集",
-                        hint="按在订起始集或完成历史的剧集范围统计，同一集的不同版本只计一次。",
-                        persistentHint=True,
-                    ),
-                ],
-            ),
-        ],
-    )
     sections = [
         section(
             "运行方式",
             "power",
             grid(enabled, toggle("dry_run", "仅检查（保留订阅和文件）")),
             alert(
-                "正式清理会直接移除库内视频。存储允许时请继续做种，启用前请核对其他插件的删除联动。",
+                "正式清理只移除核实过的媒体库视频硬链接。存储允许时请继续做种，启用前请核对其他插件的删除联动。",
                 "warning",
                 show="enabled === true && dry_run === false",
             ),
@@ -330,8 +262,22 @@ def form(servers, roots, subs):
         section(
             "定时检查",
             "clock-outline",
-            trigger_tabs,
-            grid(field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *"), limits),
+            form_label(
+                "两项条件满足任一项即可触发。填 0 可停用对应条件。", "text-caption text-medium-emphasis"
+            ),
+            grid(
+                field("VTextField", "threshold", "存储使用率超过", type="number", min=0, max=99, suffix="%"),
+                field(
+                    "VTextField",
+                    "episode_threshold",
+                    "单个订阅在库超过",
+                    type="number",
+                    min=0,
+                    max=99999,
+                    suffix="集",
+                ),
+            ),
+            grid(field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *")),
         ),
         section(
             "媒体库与 Plex",
@@ -352,7 +298,16 @@ def form(servers, roots, subs):
                 persistentHint=True,
             ),
         ),
-        section("管理剧季", "television-guide", *subscription_picker(subs)),
+        section(
+            "管理剧季",
+            "television-guide",
+            grid(toggle("auto_manage_new", "自动纳管新订阅剧季")),
+            form_label(
+                "开启后新建的在订剧季会自动纳管。已有剧季和已完成剧季可手动勾选。",
+                "text-caption text-medium-emphasis",
+            ),
+            *subscription_picker(subs, config or {}),
+        ),
         section(
             "通知与首次检查",
             "bell-outline",
@@ -427,11 +382,12 @@ def controls(config, state, plugin_id):
         if not enabled
         else chip("已启用", "check-circle-outline", "success")
     )
-    trigger_mode = config.get("trigger_mode", "storage")
-    condition = {
-        "storage": f"存储使用率超过 {config['threshold']}% 时触发",
-        "episodes": f"单个订阅在库超过 {config['episode_threshold']} 集时触发",
-    }.get(trigger_mode, "")
+    conditions = []
+    if str(config["threshold"]) != "0":
+        conditions.append(f"存储使用率超过 {config['threshold']}%")
+    if str(config["episode_threshold"]) != "0":
+        conditions.append(f"单个订阅在库超过 {config['episode_threshold']} 集")
+    condition = " 或 ".join(conditions) if conditions else "清理触发条件均已停用"
     if preview:
         condition = f"仅检查 · {condition}" if condition else "仅检查"
     return node(
@@ -642,7 +598,7 @@ def report_heading(report):
     return row_layout(status, label(report_caption(report), "text-caption text-medium-emphasis"))
 
 
-def subscription_card(sub):
+def subscription_card(sub, automatic=False):
     status = "已完成" if completed(sub) else f"起订 E{sub.start_episode or 1:02}"
     poster = sub.poster if sub.poster and sub.poster.startswith(("https://", "http://")) else None
     thumbnail = (
@@ -682,7 +638,7 @@ def subscription_card(sub):
                         children=[
                             label(sub.name, "text-body-2 font-weight-medium text-truncate"),
                             label(
-                                f"S{sub.season:02} · {status}",
+                                f"S{sub.season:02} · {status}" + (" · 自动" if automatic else ""),
                                 "text-caption text-medium-emphasis",
                             ),
                         ],
@@ -733,7 +689,11 @@ def manual_feedback(manual, history, state):
 
 def page(config, volumes, subs, history, manual, state, plugin_id):
     selected_keys = set(config.get("subscriptions") or ())
-    selected = [subscription_card(sub) for sub in subs if selection(sub) in selected_keys]
+    selected = [
+        subscription_card(sub, automatic)
+        for sub in subs
+        if (automatic := automatically_managed(sub, config)) or selection(sub) in selected_keys
+    ]
     history = [report for report in history if execution_result(report)]
     return [
         node(

@@ -57,6 +57,17 @@ def eligible(sub):
     )
 
 
+def automatically_managed(sub, config):
+    """Only include eligible active subscriptions created after the user opted in."""
+    if config.get("auto_manage_new") is not True or completed(sub):
+        return False
+    try:
+        # MoviePilot stores both creation and activation as local timestamps.
+        return datetime.fromisoformat(sub.date) > datetime.fromisoformat(config["auto_manage_since"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def snapshot(sub):
     return digest(
         [

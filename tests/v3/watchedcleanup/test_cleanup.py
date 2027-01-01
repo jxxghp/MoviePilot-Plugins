@@ -101,6 +101,7 @@ def setup(tmp_path, db, monkeypatch):
         mapping=f"/plex => {library}",
         server="test",
         threshold=90,
+        episode_threshold=0,
         notify=False,
     )
     pressure = {"percent": 91}
@@ -819,11 +820,33 @@ def test_unmounted_and_same_disk(setup):
     assert len(storage.disk_rows(mounts, 90)) == 1
 
 
-@pytest.mark.parametrize("bad", [0, 100, -2, "NaN", "", None, True])
+@pytest.mark.parametrize("bad", [100, -2, "NaN", "", None, True])
 def test_invalid_threshold(setup, bad):
     path = setup.add(1)
     setup.config["threshold"] = bad
     assert setup.run()["errors"] and path.exists()
+
+
+def test_zero_disables_both_thresholds_without_disabling_explicit_check(setup):
+    setup.config.update(threshold=0, episode_threshold=0)
+    path = setup.add(1)
+    assert setup.run()["removed"] == 0 and path.exists()
+    assert setup.run(manual=True)["planned"] == 1
+
+
+def test_source_replacement_after_commit_preserves_the_remaining_entry(setup, monkeypatch):
+    path = setup.add(1)
+    source = setup.download / path.name
+    advance = setup.host.advance
+
+    def replace_source(sub, target):
+        advance(sub, target)
+        source.unlink()
+        source.write_bytes(b"replacement")
+
+    monkeypatch.setattr(setup.host, "advance", replace_source)
+    assert setup.run()["removed"] == 0
+    assert path.read_bytes() == b"sample" and source.read_bytes() == b"replacement"
 
 
 def test_directory_links_and_traversal(setup):
@@ -942,13 +965,76 @@ def test_episode_trigger_is_strict_and_independent_of_storage(setup, limit, disk
 
 
 def test_legacy_storage_trigger_ignores_episode_limit(setup):
-    setup.config["episode_threshold"] = "无效值"
+    setup.config.update(trigger_mode="storage", episode_threshold="无效值")
     setup.pressure["percent"] = 90
     setup.add(1)
     setup.add(2)
     result = setup.run()
     assert result["condition"] == {"mode": "storage", "limit": 90}
     assert result["rows"] == [] and result["removed"] == 0
+
+
+@pytest.mark.parametrize("percent,limit,removed", [(91, 2, 1), (90, 1, 1), (91, 1, 1), (90, 2, 0)])
+def test_thresholds_trigger_when_either_is_exceeded(setup, percent, limit, removed):
+    setup.pressure["percent"] = percent
+    setup.config.update(threshold=90, episode_threshold=limit)
+    watched = setup.add(1)
+    unwatched = setup.add(2, watched=False)
+
+    report = setup.run()
+
+    assert report["condition"] == {"mode": "either", "storage_limit": 90, "episode_limit": limit}
+    assert report["rows"][0]["episode_count"] == 2
+    assert report["removed"] == removed
+    assert watched.exists() == (removed == 0)
+    assert unwatched.exists()
+
+
+@pytest.mark.parametrize("case", ["copy", "unrelated-link", "source-removed", "source-symlink"])
+def test_only_verified_library_hardlinks_can_be_removed(setup, case):
+    target = setup.add(1)
+    source = setup.download / target.name
+    if case in ("copy", "unrelated-link"):
+        target.unlink()
+        target.write_bytes(b"sample")
+        if case == "unrelated-link":
+            os.link(target, setup.download / "unrelated.mkv")
+    elif case == "source-removed":
+        source.unlink()
+    else:
+        another_entry = source.with_suffix(".original")
+        source.rename(another_entry)
+        source.symlink_to(another_entry)
+
+    assert setup.run(manual=True)["planned"] == 0
+    assert setup.run()["removed"] == 0
+    assert target.is_file() and setup.get().start_episode == 1
+
+
+@pytest.mark.parametrize("date,managed", [("2026-02-01 00:00:00", False), ("2026-02-03 00:00:00", True)])
+def test_new_subscriptions_are_managed_only_after_opt_in(setup, date, managed):
+    setup.config.update(subscriptions=[], auto_manage_new=True, auto_manage_since="2026-02-02 00:00:00")
+    with get_session_factory().begin() as session:
+        session.get(Subscribe, setup.sid).date = date
+    video_path = setup.add(1)
+
+    assert setup.run()["removed"] == int(managed)
+    assert video_path.exists() != managed
+
+
+def test_legacy_threshold_and_auto_start_are_saved_once(setup, monkeypatch):
+    plugin = WatchedCleanup()
+    save = Mock()
+    monkeypatch.setattr(plugin, "update_config", save)
+    plugin.init_plugin(dict(setup.config, trigger_mode="storage", episode_threshold=20, auto_manage_new=True))
+    updated = save.call_args.args[0]
+    assert "trigger_mode" not in updated and updated["episode_threshold"] == 0
+    assert updated["auto_manage_since"]
+    plugin.init_plugin(updated)
+    save.assert_called_once()
+    plugin.init_plugin(dict(updated, auto_manage_new=False))
+    assert "auto_manage_since" not in save.call_args.args[0]
+    plugin.stop_service()
 
 
 def test_episode_count_uses_active_season_real_files_and_deduplicates_versions(setup, db):
@@ -1047,7 +1133,7 @@ def test_episode_mode_retries_committed_work_even_if_count_has_dropped(setup, mo
     assert not second.exists() and not third.exists()
 
 
-@pytest.mark.parametrize("mode,limit", [("episodes", "0"), ("episodes", "1.5"), ("unknown", "10")])
+@pytest.mark.parametrize("mode,limit", [("episodes", "-1"), ("episodes", "1.5"), ("unknown", "10")])
 def test_invalid_trigger_config_blocks_cleanup_but_allows_explicit_check(setup, mode, limit):
     setup.config.update(trigger_mode=mode, episode_threshold=limit)
     path = setup.add(1)
