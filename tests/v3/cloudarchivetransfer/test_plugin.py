@@ -25,7 +25,7 @@ def test_plugin_version_matches_market_index() -> None:
     package_path = Path(__file__).resolve().parents[3] / "package.v3.json"
     meta = json.loads(package_path.read_text(encoding="utf-8"))["CloudArchiveTransfer"]
 
-    assert CloudArchiveTransfer.plugin_version == "2.1.0"
+    assert CloudArchiveTransfer.plugin_version == "2.1.1"
     assert meta["version"] == CloudArchiveTransfer.plugin_version
     assert list(meta["history"])[0].lstrip("v") == meta["version"]
     assert meta["release"] is True

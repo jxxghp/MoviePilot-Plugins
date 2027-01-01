@@ -73,7 +73,7 @@ watch(
   { immediate: true, deep: true },
 );
 
-/** 逐行解析 Cron：返回 {expr, label, error} 列表，供表单实时提示。 */
+/** 逐行解析 Cron：返回 {expr, label, error} 列表，供表单实时提示；纯注释行直接忽略。 */
 const scheduleRows = computed(() => {
   return form.value.schedules
     .split('\n')
@@ -87,11 +87,15 @@ const scheduleRows = computed(() => {
         expr = parts[0].trim();
         label = parts.slice(1).join('#').trim();
       }
-      const segments = expr.split(/\s+/).filter(Boolean);
+      return { expr, label }
+    })
+    .filter(row => row.expr)
+    .map(row => {
+      const segments = row.expr.split(/\s+/).filter(Boolean);
       let error = '';
       if (segments.length !== 5) error = '需要 5 段：分 时 日 月 周';
       else if (segments.some(segment => !/^[0-9*/,:-]+$/.test(segment))) error = '只能使用数字与 * , - / 符号';
-      return { expr, label, error }
+      return { ...row, error }
     })
 });
 
@@ -352,7 +356,7 @@ return (_ctx, _cache) => {
                   "auto-grow": "",
                   density: "comfortable",
                   label: "触发时间（每行一条 Cron：分 时 日 月 周，可用 # 写说明）",
-                  placeholder: "0 3 * * * # 每天凌晨 3 点"
+                  placeholder: "0 3 * * * # 每天凌晨 3 点扫描新增"
                 }, null, 8, ["modelValue"]),
                 _createElementVNode("div", _hoisted_5, [
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(scheduleRows.value, (row, index) => {
@@ -376,7 +380,27 @@ return (_ctx, _cache) => {
                     ? (_openBlock(), _createElementBlock("div", _hoisted_9, "还没有配置触发时间"))
                     : _createCommentVNode("", true)
                 ]),
-                _cache[21] || (_cache[21] = _createElementVNode("p", { class: "cat-hint" }, " 周按宿主调度器语义：0=周一、6=周日，也可写 mon/tue/sun。保存后详情页会显示每条表达式接下来的实际触发时间。 ", -1))
+                _cache[21] || (_cache[21] = _createElementVNode("ul", { class: "cat-hint cat-hint--list" }, [
+                  _createElementVNode("li", null, "每行会触发一次完整流程：遍历源目录 → 比对增量基线 → 判断季是否完结 → 秒传搬运。"),
+                  _createElementVNode("li", null, "多条 Cron 是并列关系，各自到点各跑一次，互不覆盖；忙时会跳过，不会重复跑同一个任务。"),
+                  _createElementVNode("li", null, [
+                    _createElementVNode("code", null, "#"),
+                    _createTextVNode(" 之后是说明文字，可以整行只写注释，不影响解析；纯注释行会被忽略。")
+                  ]),
+                  _createElementVNode("li", null, "周按宿主调度器语义：0=周一、6=周日，也可写 mon/tue/sun。"),
+                  _createElementVNode("li", null, "秒传失败的复查由下方「秒传复查间隔」控制（默认每 10 分钟），片源整理完成后约 2 分钟还会补扫一次，都不需要在这里另写 Cron。"),
+                  _createElementVNode("li", null, [
+                    _createTextVNode(" 常见写法： "),
+                    _createElementVNode("code", null, "0 3 * * *"),
+                    _createTextVNode(" 每天 3:00 · "),
+                    _createElementVNode("code", null, "0 */6 * * *"),
+                    _createTextVNode(" 每 6 小时 · "),
+                    _createElementVNode("code", null, "*/30 * * * *"),
+                    _createTextVNode(" 每 30 分钟 · "),
+                    _createElementVNode("code", null, "0 9 * * mon-fri"),
+                    _createTextVNode(" 工作日 9:00 ")
+                  ])
+                ], -1))
               ]),
               _createElementVNode("section", _hoisted_10, [
                 _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cat-section__title" }, "秒传与黑名单", -1)),
