@@ -52,6 +52,15 @@ function isFileDone(state) {
   return state === 'ok' || state === 'held' || state === 'fail'
 }
 
+/** 正在预检或上传的文件：页面上给个转圈图标，避免看起来像卡死 */
+function isFileActive(state) {
+  return state === 'precheck' || state === 'upload'
+}
+
+function groupActive(group) {
+  return (group.files || []).some(file => isFileActive(file.state))
+}
+
 function groupDone(group) {
   return (group.files || []).filter(file => isFileDone(file.state)).length
 }
@@ -67,13 +76,21 @@ function toggleQueueGroup(index) {
 }
 
 function fileLabel(state) {
-  return { wait: '等待', upload: '上传中', ok: '成功', held: '入队', fail: '失败' }[state] || state
+  return {
+    wait: '等待',
+    precheck: '预检中',
+    upload: '上传中',
+    ok: '成功',
+    held: '入队',
+    fail: '失败',
+  }[state] || state
 }
 
 function fileIcon(state) {
   return {
     wait: 'mdi-clock-outline',
-    upload: 'mdi-cloud-upload-outline',
+    precheck: 'mdi-loading',
+    upload: 'mdi-loading',
     ok: 'mdi-check-circle-outline',
     held: 'mdi-pause-circle-outline',
     fail: 'mdi-alert-circle-outline',
@@ -82,8 +99,17 @@ function fileIcon(state) {
 
 function fileColor(state) {
   return {
-    wait: 'grey', upload: 'primary', ok: 'success', held: 'warning', fail: 'error',
+    wait: 'grey', precheck: 'info', upload: 'primary', ok: 'success', held: 'warning', fail: 'error',
   }[state] || 'grey'
+}
+
+/** 把秒数格式化成「12 秒」「1 分 05 秒」，用于展示任务与当前文件的耗时 */
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0))
+  if (total < 60) return `${total} 秒`
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  return `${minutes} 分 ${String(rest).padStart(2, '0')} 秒`
 }
 const config = computed(() => overview.value.config || {})
 const counts = computed(() => overview.value.counts || {})
@@ -99,6 +125,33 @@ const progress = computed(() => {
   const processed = Number(task.value.processed) || 0
   if (!total) return taskRunning.value ? 0 : 100
   return Math.min(100, Math.round((processed / total) * 100))
+})
+
+// 秒表：服务端给出「已耗时」，页面每秒按本地时钟补差，避免 3 秒一次的轮询看起来像卡住
+const clock = ref(0)
+let clockTimer = null
+let elapsedAnchor = { base: 0, at: 0 }
+let currentAnchor = { base: 0, at: 0 }
+
+const elapsedSeconds = computed(() => {
+  clock.value
+  if (!taskRunning.value) return 0
+  return Math.max(0, elapsedAnchor.base + (Date.now() - elapsedAnchor.at) / 1000)
+})
+
+const currentSeconds = computed(() => {
+  clock.value
+  if (!taskRunning.value) return 0
+  return Math.max(0, currentAnchor.base + (Date.now() - currentAnchor.at) / 1000)
+})
+
+/** 当前正在做什么：阶段 + 条目 + 文件名，缺哪个就省哪个 */
+const liveText = computed(() => {
+  const parts = []
+  if (task.value.stage) parts.push(task.value.stage)
+  if (task.value.item) parts.push(task.value.item)
+  if (task.value.current) parts.push(task.value.current)
+  return parts.join(' · ')
 })
 
 const scopeText = computed(() => {
@@ -193,7 +246,12 @@ function taskLabel(kind) {
 }
 
 async function loadOverview() {
-  overview.value = unwrap(await props.api.get(`${base.value}/overview`)) || {}
+  const data = unwrap(await props.api.get(`${base.value}/overview`)) || {}
+  overview.value = data
+  // 记录服务端耗时的基准点，配合本地秒针做平滑跳动
+  const snapshot = data.task || {}
+  elapsedAnchor = { base: Number(snapshot.elapsed) || 0, at: Date.now() }
+  currentAnchor = { base: Number(snapshot.current_elapsed) || 0, at: Date.now() }
 }
 
 async function loadPending() {
@@ -465,10 +523,12 @@ function switchTab(value) {
 onMounted(async () => {
   await reloadAll()
   timer = setInterval(poll, 3000)
+  clockTimer = setInterval(() => { clock.value += 1 }, 1000)
 })
 
 onUnmounted(() => {
   if (timer) clearInterval(timer)
+  if (clockTimer) clearInterval(clockTimer)
 })
 </script>
 
@@ -529,8 +589,9 @@ onUnmounted(() => {
 
       <VCard v-if="taskRunning" variant="tonal" class="cat-task mb-3">
         <div class="cat-task__head">
-          <VIcon :icon="taskRunning ? 'mdi-progress-wrench' : 'mdi-check-circle-outline'"
-                 :color="taskRunning ? 'primary' : 'success'" class="me-2" />
+          <VIcon :icon="taskRunning ? 'mdi-loading' : 'mdi-check-circle-outline'"
+                 :color="taskRunning ? 'primary' : 'success'" :class="{ 'cat-spin': taskRunning }"
+                 class="me-2" />
           <span class="cat-task__label">{{ task.label || taskLabel(task.kind) }}</span>
           <VChip v-if="task.force" size="x-small" color="warning" variant="flat" class="ms-2">强制</VChip>
           <VChip v-if="task.stopping" size="x-small" color="error" variant="flat" class="ms-2">正在中断</VChip>
@@ -547,11 +608,18 @@ onUnmounted(() => {
         </div>
         <VProgressLinear :model-value="progress" :indeterminate="taskRunning && !task.total"
                          :color="taskRunning ? 'primary' : 'success'" height="6" rounded class="mt-2" />
-        <div class="cat-task__foot">
-          <span v-if="taskRunning">
-            {{ task.processed || 0 }} / {{ task.total || '?' }} ·
-            {{ task.current || '准备中…' }}
+        <div v-if="taskRunning" class="cat-task__live">
+          <VIcon icon="mdi-progress-upload" size="15" class="cat-task__live-icon" />
+          <span class="cat-task__live-text">{{ liveText || '准备中…' }}</span>
+          <VChip size="x-small" variant="tonal" color="primary" class="cat-task__live-timer">
+            已用 {{ fmtDuration(elapsedSeconds) }}
+          </VChip>
+          <span v-if="task.current_elapsed" class="cat-task__live-step">
+            当前文件 {{ fmtDuration(currentSeconds) }}
           </span>
+        </div>
+        <div class="cat-task__foot">
+          <span v-if="taskRunning">{{ task.processed || 0 }} / {{ task.total || '?' }} 个文件</span>
           <span v-else>{{ task.started }} → {{ task.finished }}</span>
           <span v-if="task.note" class="cat-task__note">{{ task.note }}</span>
           <span v-if="task.queue && task.queue.length" class="cat-task__note">
@@ -563,11 +631,13 @@ onUnmounted(() => {
       <div v-if="taskRunning && taskFiles.length" class="cat-queue mb-3">
         <VCard variant="outlined" class="cat-queue__overall">
           <div class="cat-queue__overall-head">
+            <VIcon icon="mdi-loading" size="16" color="primary" class="cat-spin" />
             <span class="cat-queue__overall-title">整体进度</span>
             <span class="cat-queue__overall-count">
               {{ queueTotals.done }} / {{ queueTotals.total }} 个文件
             </span>
             <span class="cat-queue__overall-percent">{{ Math.round(progress) }}%</span>
+            <span class="cat-queue__overall-live">{{ liveText || '准备中…' }}</span>
             <VSpacer />
             <VBtn size="small" color="error" variant="tonal" prepend-icon="mdi-stop-circle-outline"
                   :loading="acting === 'stop'" @click="stopTask">全部停止</VBtn>
@@ -578,11 +648,15 @@ onUnmounted(() => {
 
         <div class="cat-queue__list">
           <VCard v-for="(group, index) in taskFiles" :key="`${group.folder}-${index}`"
-                 variant="outlined" class="cat-queue__card">
+                 variant="outlined" class="cat-queue__card"
+                 :class="{ 'cat-queue__card--active': groupActive(group) }">
             <div class="cat-queue__cover">
               <VIcon :icon="group.kind === 'tv' ? 'mdi-television-classic' : 'mdi-filmstrip'"
                      size="30" class="cat-queue__cover-icon" />
               <span class="cat-queue__cover-percent">{{ groupPercent(group) }}%</span>
+              <span v-if="groupActive(group)" class="cat-queue__cover-badge">
+                <VIcon icon="mdi-loading" size="13" class="cat-spin" />
+              </span>
             </div>
             <div class="cat-queue__panel">
               <div class="cat-queue__head" @click="toggleQueueGroup(index)">
@@ -600,10 +674,16 @@ onUnmounted(() => {
                 <div class="cat-queue__row cat-queue__row--head">
                   <span>文件名</span><span>大小</span><span>状态</span><span>进度</span>
                 </div>
-                <div v-for="file in group.files" :key="file.name" class="cat-queue__row">
-                  <span class="cat-queue__name">{{ file.name }}</span>
+                <div v-for="file in group.files" :key="file.name" class="cat-queue__row"
+                     :class="{ 'cat-queue__row--active': isFileActive(file.state) }">
+                  <span class="cat-queue__name">
+                    <span class="cat-queue__filename">{{ file.name }}</span>
+                    <span v-if="file.reason" class="cat-queue__reason">{{ file.reason }}</span>
+                  </span>
                   <span class="cat-queue__size">{{ fmtSize(file.size) }}</span>
                   <span class="cat-queue__state" :class="`cat-queue__state--${file.state}`">
+                    <VIcon :icon="fileIcon(file.state)" size="13" :color="fileColor(file.state)"
+                           :class="{ 'cat-spin': isFileActive(file.state) }" class="me-1" />
                     {{ fileLabel(file.state) }}
                   </span>
                   <span class="cat-queue__bar">
@@ -1079,6 +1159,16 @@ onUnmounted(() => {
     white-space: nowrap;
   }
 
+  .cat-queue__overall-live {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 0.75rem;
+    opacity: 0.7;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .cat-queue__list {
     display: flex;
     flex-direction: column;
@@ -1089,6 +1179,11 @@ onUnmounted(() => {
     display: flex;
     align-items: stretch;
     overflow: hidden;
+
+    /* 正在处理的那一卡片描边高亮，一眼能看出进度停在哪 */
+    &.cat-queue__card--active {
+      border-color: rgb(var(--v-theme-primary));
+    }
   }
 
   .cat-queue__cover {
@@ -1099,6 +1194,12 @@ onUnmounted(() => {
     justify-content: center;
     gap: 6px;
     background: linear-gradient(160deg, rgba(var(--v-theme-primary), 0.35), rgba(var(--v-theme-primary), 0.06));
+
+    .cat-queue__cover-badge {
+      display: inline-flex;
+      align-items: center;
+      color: rgb(var(--v-theme-primary));
+    }
   }
 
   .cat-queue__cover-percent {
@@ -1156,20 +1257,46 @@ onUnmounted(() => {
     gap: 8px;
     font-size: 0.78rem;
     white-space: nowrap;
+
+    /* 正在预检/上传的那一行轻微底色，配合转圈图标说明「在动」 */
+    &.cat-queue__row--active {
+      background: rgba(var(--v-theme-primary), 0.08);
+      border-radius: 4px;
+    }
   }
 
   .cat-queue__row--head {
     font-size: 0.72rem;
     opacity: 0.55;
+    background: transparent;
   }
 
   .cat-queue__name {
-    overflow: hidden;
-    text-overflow: ellipsis;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+
+    .cat-queue__filename {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cat-queue__reason {
+      font-size: 0.7rem;
+      opacity: 0.6;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
 
   .cat-queue__size {
     opacity: 0.75;
+  }
+
+  .cat-queue__state {
+    display: inline-flex;
+    align-items: center;
   }
 
   .cat-queue__state--ok {
@@ -1182,6 +1309,10 @@ onUnmounted(() => {
 
   .cat-queue__state--fail {
     color: rgb(var(--v-theme-error));
+  }
+
+  .cat-queue__state--precheck {
+    color: rgb(var(--v-theme-info));
   }
 
   .cat-queue__state--upload {
@@ -1210,6 +1341,13 @@ onUnmounted(() => {
   .cat-queue__bar-fill--upload {
     width: 45%;
     background: rgb(var(--v-theme-primary));
+    animation: cat-queue-sweep 1.4s ease-in-out infinite;
+  }
+
+  .cat-queue__bar-fill--precheck {
+    width: 45%;
+    background: rgb(var(--v-theme-info));
+    animation: cat-queue-sweep 1.4s ease-in-out infinite;
   }
 
   .cat-queue__bar-fill--ok {
@@ -1268,12 +1406,50 @@ onUnmounted(() => {
     opacity: 0.75;
   }
 
+  .cat-task__live {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(var(--v-theme-primary), 0.08);
+    font-size: 0.78rem;
+    min-width: 0;
+
+    .cat-task__live-icon {
+      color: rgb(var(--v-theme-primary));
+      flex: 0 0 auto;
+    }
+
+    .cat-task__live-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cat-task__live-timer {
+      flex: 0 0 auto;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cat-task__live-step {
+      flex: 0 0 auto;
+      font-size: 0.72rem;
+      opacity: 0.65;
+      font-variant-numeric: tabular-nums;
+    }
+  }
+
   .cat-task__foot {
     display: flex;
     gap: 12px;
     margin-top: 6px;
     font-size: 0.78rem;
     opacity: 0.7;
+    flex-wrap: wrap;
 
     .cat-task__note {
       color: rgb(var(--v-theme-warning));
@@ -1756,6 +1932,31 @@ onUnmounted(() => {
 
   .cat-overview .cat-metric .cat-metric__value {
     font-size: 1.3rem;
+  }
+}
+
+/* 转圈与进度条扫动：全部以 cat- 前缀命名，避免和主程序动画重名 */
+.cat-spin {
+  animation: cat-spin 1s linear infinite;
+}
+
+@keyframes cat-spin {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cat-queue-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(240%);
   }
 }
 </style>

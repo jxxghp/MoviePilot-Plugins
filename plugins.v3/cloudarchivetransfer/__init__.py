@@ -107,7 +107,7 @@ class CloudArchiveTransfer(_PluginBase):
     )
     plugin_icon = "clouddisk.png"
     plugin_color = "#1565C0"
-    plugin_version = "2.1.1"
+    plugin_version = "2.1.2"
     plugin_author = "local"
     author_url = ""
     plugin_config_prefix = "cloudarchivetransfer_"
@@ -539,6 +539,12 @@ class CloudArchiveTransfer(_PluginBase):
             "held": 0,
             "failed": 0,
             "current": "",
+            "current_size": 0,
+            # 当前步骤（如「秒传预检」「上传文件」）与开始时间，页面据此显示 loading 与耗时
+            "stage": "准备中",
+            "item": "",
+            "current_started": 0.0,
+            "started_mono": time.monotonic(),
             "note": "",
         }
 
@@ -551,7 +557,10 @@ class CloudArchiveTransfer(_PluginBase):
                 self._task_add(failed=1)
                 self._task_set(note=f"任务异常：{exc}")
             finally:
-                self._task_set(running=False, stopping=False, current="", finished=self._now())
+                self._task_set(
+                    running=False, stopping=False, current="", current_size=0,
+                    stage="", current_started=0.0, finished=self._now(),
+                )
                 self._stop.clear()
                 self._task_lock.release()
                 self._drain_queue()
@@ -572,6 +581,44 @@ class CloudArchiveTransfer(_PluginBase):
         if isinstance(self._task, dict):
             self._task.update(kwargs)
 
+    def _task_current(self, stage: str, item: str = "", name: str = "", size: int = 0) -> None:
+        """
+        记录「现在正在做什么」，页面据此显示阶段、当前文件、loading 与耗时。
+
+        :param stage: 阶段文字，如「秒传预检」「上传文件」
+        :param item: 当前条目（片名或剧名 + 季）
+        :param name: 当前文件名，为空表示还没进入具体文件
+        :param size: 当前文件大小（字节）
+        """
+        if not isinstance(self._task, dict):
+            return
+        self._task.update(
+            {
+                "stage": stage,
+                "item": item or self._task.get("item") or "",
+                "current": name,
+                "current_size": int(size or 0),
+                "current_started": time.monotonic(),
+            }
+        )
+
+    @staticmethod
+    def _file_size(path: Path) -> int:
+        """读取文件大小，取不到时按 0 处理（只用于展示）。"""
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    @staticmethod
+    def _task_item_label(meta: Dict[str, Any]) -> str:
+        """把条目元信息拼成页面显示的「当前条目」文字。"""
+        title = str(meta.get("title") or Path(str(meta.get("folder") or "")).name or "")
+        season = meta.get("season")
+        if season is None:
+            return title
+        return f"{title} S{int(season):02d}"
+
     def _task_add(self, processed: int = 0, uploaded: int = 0, held: int = 0, failed: int = 0) -> None:
         """累加当前任务的计数。"""
         if not isinstance(self._task, dict):
@@ -591,6 +638,15 @@ class CloudArchiveTransfer(_PluginBase):
         task["busy"] = self._task_lock.locked()
         task["files"] = [dict(group) for group in getattr(self, "_task_files", [])]
         task["files_truncated"] = bool(getattr(self, "_task_truncated", False))
+        # 已运行时长与当前文件耗时：页面用它做本地秒级跳动，避免只有 3 秒一次的轮询像卡死
+        now = time.monotonic()
+        running = bool(task.get("running"))
+        started_mono = task.pop("started_mono", 0) or 0
+        current_started = task.pop("current_started", 0) or 0
+        task["elapsed"] = int(max(0.0, now - started_mono)) if running and started_mono else 0
+        task["current_elapsed"] = (
+            int(max(0.0, now - current_started)) if running and current_started else 0
+        )
         with self._queue_lock:
             task["queued"] = len(self._queue)
             task["queue"] = [str(item.get("label") or "") for item in self._queue]
@@ -682,6 +738,8 @@ class CloudArchiveTransfer(_PluginBase):
         try:
             if not root.is_dir():
                 raise ValueError(f"源目录不存在：{root}")
+            # 先给出「正在遍历」的反馈：大库目录遍历本身就要一会儿
+            self._task_current("遍历源目录", str(root))
             movies = self._discover_movies(root) if self._cfg.get("enable_movie") else []
             seasons = (
                 self._discover_seasons(root)
@@ -707,6 +765,7 @@ class CloudArchiveTransfer(_PluginBase):
                 )
                 return
             self._task_set(total=self._estimate_scan_files(movies, seasons))
+            self._task_current("比对增量基线", str(root))
             notifications: Dict[str, Dict[str, Any]] = {}
             for movie in movies:
                 if self._stop_requested():
@@ -760,6 +819,7 @@ class CloudArchiveTransfer(_PluginBase):
         title = self._display_name(movie["name"])
         folder = Path(movie["path"])
         stats["scanned"] += 1
+        self._task_current("检查电影条目", title)
         files = self._uploadable_files(folder)
         if not files:
             stats["skipped"] += 1
@@ -821,6 +881,7 @@ class CloudArchiveTransfer(_PluginBase):
         episodes: Dict[int, List[Path]] = season["episodes"]
         local_numbers = set(episodes)
         stats["scanned"] += 1
+        self._task_current("检查剧集季", title)
         record = self._done_record(state, key, "电视剧", title)
         if not record.get("files"):
             record["files"] = sorted(self._legacy_season_files(record, folder, episodes))
@@ -861,6 +922,7 @@ class CloudArchiveTransfer(_PluginBase):
             )
             return
 
+        self._task_current("读取 TMDB 季信息", title)
         status = self._season_status(season["tmdb"], season["season"])
         if status is None:
             stats["failed"] += 1
@@ -1042,6 +1104,7 @@ class CloudArchiveTransfer(_PluginBase):
         held: List[str] = []
         pending_files = list(files)
         group = self._task_group(meta, pending_files)
+        item_label = self._task_item_label(meta)
         stopped = False
         # 分批并发预检：批内并发，批间保留「遇到不可秒传立即中断」的语义
         for start in range(0, len(pending_files), RAPID_BATCH):
@@ -1051,6 +1114,14 @@ class CloudArchiveTransfer(_PluginBase):
                 stopped = True
                 break
             batch = pending_files[start:start + RAPID_BATCH]
+            if not force:
+                # 预检整批并发，先把这一批标成「预检中」，让页面能看到正在检查哪些文件
+                for item in batch:
+                    self._task_file_update(group, item.name, "precheck", "秒传预检中")
+                self._task_current(
+                    f"秒传预检 {start + 1}-{start + len(batch)}/{len(pending_files)}",
+                    item_label, batch[0].name, self._file_size(batch[0]),
+                )
             verdicts = {} if force else self._rapid_batch(batch, target_dir)
             for offset, file in enumerate(batch):
                 index = start + offset
@@ -1059,8 +1130,11 @@ class CloudArchiveTransfer(_PluginBase):
                     self._task_set(note="已被手动中断")
                     stopped = True
                     break
-                self._task_set(current=file.name)
-                self._task_file_update(group, file.name, "upload")
+                self._task_current(
+                    f"上传文件 {index + 1}/{len(pending_files)}",
+                    item_label, file.name, self._file_size(file),
+                )
+                self._task_file_update(group, file.name, "upload", "上传中")
                 if not force:
                     verdict = verdicts.get(file.name) or {"state": "unknown", "reason": "未预检"}
                     state_name = str(verdict.get("state") or "unknown")
@@ -1146,10 +1220,7 @@ class CloudArchiveTransfer(_PluginBase):
             if tracked + len(group["files"]) >= TASK_FILE_LIMIT:
                 self._task_truncated = True
                 break
-            try:
-                size = file.stat().st_size
-            except OSError:
-                size = 0
+            size = self._file_size(file)
             total_size += size
             group["files"].append(
                 {"name": file.name, "size": size, "state": "wait", "reason": ""}
@@ -1668,6 +1739,7 @@ class CloudArchiveTransfer(_PluginBase):
         :param trigger: 触发来源，用于日志
         """
         state = self._load_state()
+        self._task_current("整理待重试队列")
         pending = state.get("pending") or {}
         wanted = {str(name) for name in files if str(name)}
         targets: List[Tuple[str, Dict[str, Any], List[str]]] = []
@@ -1747,6 +1819,7 @@ class CloudArchiveTransfer(_PluginBase):
     def _manual_body(self, paths: Sequence[Path], force: bool) -> None:
         """把用户手动选择的目录或文件按同一套秒传策略上传。"""
         state = self._load_state()
+        self._task_current("收集待上传文件")
         units: List[Dict[str, Any]] = []
         for path in paths:
             units.extend(self._collect_units(path))

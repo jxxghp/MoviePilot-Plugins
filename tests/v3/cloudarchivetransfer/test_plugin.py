@@ -25,7 +25,7 @@ def test_plugin_version_matches_market_index() -> None:
     package_path = Path(__file__).resolve().parents[3] / "package.v3.json"
     meta = json.loads(package_path.read_text(encoding="utf-8"))["CloudArchiveTransfer"]
 
-    assert CloudArchiveTransfer.plugin_version == "2.1.1"
+    assert CloudArchiveTransfer.plugin_version == "2.1.2"
     assert meta["version"] == CloudArchiveTransfer.plugin_version
     assert list(meta["history"])[0].lstrip("v") == meta["version"]
     assert meta["release"] is True
@@ -170,6 +170,63 @@ def test_handle_files_keeps_other_versions_when_movie_miss(tmp_path) -> None:
     assert failed == []
     assert held == ["Movie.1080p.mkv"]
     assert list(state["pending"]["movie:123:示例电影 {tmdb=123}"]["files"]) == ["Movie.1080p.mkv"]
+
+
+def test_task_snapshot_exposes_live_stage_and_file_states(tmp_path) -> None:
+    """运行中给出阶段、当前文件与耗时，页面据此显示 loading，避免看起来像卡死。"""
+    import threading
+    import time
+
+    folder = tmp_path / "Season 01"
+    folder.mkdir()
+    path = folder / "S01E01.mkv"
+    path.write_bytes(b"x")
+
+    plugin = _plugin()
+    plugin._task = {
+        "id": 1,
+        "kind": "manual",
+        "label": "手动上传",
+        "running": True,
+        "stage": "准备中",
+        "item": "",
+        "current": "",
+        "current_size": 0,
+        "current_started": 0.0,
+        "started_mono": time.monotonic(),
+    }
+    plugin._task_files = []
+    plugin._task_truncated = False
+    plugin._task_lock = threading.Lock()
+    plugin._queue = []
+    plugin._queue_lock = threading.Lock()
+    plugin._stop = threading.Event()
+    plugin._last_state_save = 0.0
+    plugin._save_state = lambda state: None
+    plugin._rapid_status = lambda path, target_dir=None: {"state": "hit"}
+    plugin._upload_file = lambda path, target_dir: True
+
+    meta = {
+        "key": "tv:9:S1",
+        "kind": "tv",
+        "tmdb": "9",
+        "title": "示例剧",
+        "season": 1,
+        "folder": str(folder),
+    }
+
+    plugin._handle_files({"pending": {}}, object(), [path], meta)
+
+    group = plugin._task_files[0]
+    assert [item["state"] for item in group["files"]] == ["ok"]
+    assert plugin._task["item"] == "示例剧 S01"
+    assert str(plugin._task["stage"]).startswith("上传文件")
+
+    snapshot = plugin._task_snapshot()
+    assert isinstance(snapshot["elapsed"], int)
+    assert isinstance(snapshot["current_elapsed"], int)
+    assert "started_mono" not in snapshot
+    assert "current_started" not in snapshot
 
 
 def test_new_files_in_folder_tracks_added_versions(tmp_path) -> None:

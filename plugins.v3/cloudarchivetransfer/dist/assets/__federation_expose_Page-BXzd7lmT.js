@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 
-const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createElementBlock:_createElementBlock,renderList:_renderList,Fragment:_Fragment,normalizeClass:_normalizeClass,withModifiers:_withModifiers} = await importShared('vue');
+const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,normalizeClass:_normalizeClass,createElementBlock:_createElementBlock,renderList:_renderList,Fragment:_Fragment,withModifiers:_withModifiers} = await importShared('vue');
 
 
 const _hoisted_1 = { class: "cat-page" };
@@ -10,149 +10,168 @@ const _hoisted_4 = { class: "cat-confirm__actions" };
 const _hoisted_5 = { class: "cat-task__head" };
 const _hoisted_6 = { class: "cat-task__label" };
 const _hoisted_7 = { class: "cat-task__counters" };
-const _hoisted_8 = { class: "cat-task__foot" };
-const _hoisted_9 = { key: 0 };
-const _hoisted_10 = { key: 1 };
-const _hoisted_11 = {
+const _hoisted_8 = {
+  key: 0,
+  class: "cat-task__live"
+};
+const _hoisted_9 = { class: "cat-task__live-text" };
+const _hoisted_10 = {
+  key: 0,
+  class: "cat-task__live-step"
+};
+const _hoisted_11 = { class: "cat-task__foot" };
+const _hoisted_12 = { key: 0 };
+const _hoisted_13 = { key: 1 };
+const _hoisted_14 = {
   key: 2,
   class: "cat-task__note"
 };
-const _hoisted_12 = {
+const _hoisted_15 = {
   key: 3,
   class: "cat-task__note"
 };
-const _hoisted_13 = {
+const _hoisted_16 = {
   key: 5,
   class: "cat-queue mb-3"
 };
-const _hoisted_14 = { class: "cat-queue__overall-head" };
-const _hoisted_15 = { class: "cat-queue__overall-count" };
-const _hoisted_16 = { class: "cat-queue__overall-percent" };
-const _hoisted_17 = { class: "cat-queue__list" };
-const _hoisted_18 = { class: "cat-queue__cover" };
-const _hoisted_19 = { class: "cat-queue__cover-percent" };
-const _hoisted_20 = { class: "cat-queue__panel" };
-const _hoisted_21 = ["onClick"];
-const _hoisted_22 = { class: "cat-queue__titles" };
-const _hoisted_23 = { class: "cat-queue__title" };
-const _hoisted_24 = { class: "cat-queue__sub" };
-const _hoisted_25 = {
+const _hoisted_17 = { class: "cat-queue__overall-head" };
+const _hoisted_18 = { class: "cat-queue__overall-count" };
+const _hoisted_19 = { class: "cat-queue__overall-percent" };
+const _hoisted_20 = { class: "cat-queue__overall-live" };
+const _hoisted_21 = { class: "cat-queue__list" };
+const _hoisted_22 = { class: "cat-queue__cover" };
+const _hoisted_23 = { class: "cat-queue__cover-percent" };
+const _hoisted_24 = {
+  key: 0,
+  class: "cat-queue__cover-badge"
+};
+const _hoisted_25 = { class: "cat-queue__panel" };
+const _hoisted_26 = ["onClick"];
+const _hoisted_27 = { class: "cat-queue__titles" };
+const _hoisted_28 = { class: "cat-queue__title" };
+const _hoisted_29 = { class: "cat-queue__sub" };
+const _hoisted_30 = {
   key: 0,
   class: "cat-queue__rows"
 };
-const _hoisted_26 = { class: "cat-queue__name" };
-const _hoisted_27 = { class: "cat-queue__size" };
-const _hoisted_28 = { class: "cat-queue__bar" };
-const _hoisted_29 = {
+const _hoisted_31 = { class: "cat-queue__name" };
+const _hoisted_32 = { class: "cat-queue__filename" };
+const _hoisted_33 = {
+  key: 0,
+  class: "cat-queue__reason"
+};
+const _hoisted_34 = { class: "cat-queue__size" };
+const _hoisted_35 = { class: "cat-queue__bar" };
+const _hoisted_36 = {
   key: 6,
   class: "cat-overview"
 };
-const _hoisted_30 = { class: "cat-overview__cards" };
-const _hoisted_31 = { class: "cat-metric__value" };
-const _hoisted_32 = { class: "cat-metric__value" };
-const _hoisted_33 = { class: "cat-metric__value" };
-const _hoisted_34 = { class: "cat-metric__value" };
-const _hoisted_35 = { class: "cat-block__head" };
-const _hoisted_36 = { class: "cat-block__lines" };
-const _hoisted_37 = { class: "cat-line" };
-const _hoisted_38 = { key: 0 };
-const _hoisted_39 = { key: 1 };
-const _hoisted_40 = { class: "cat-line" };
-const _hoisted_41 = {
+const _hoisted_37 = { class: "cat-overview__cards" };
+const _hoisted_38 = { class: "cat-metric__value" };
+const _hoisted_39 = { class: "cat-metric__value" };
+const _hoisted_40 = { class: "cat-metric__value" };
+const _hoisted_41 = { class: "cat-metric__value" };
+const _hoisted_42 = { class: "cat-block__head" };
+const _hoisted_43 = { class: "cat-block__lines" };
+const _hoisted_44 = { class: "cat-line" };
+const _hoisted_45 = { key: 0 };
+const _hoisted_46 = { key: 1 };
+const _hoisted_47 = { class: "cat-line" };
+const _hoisted_48 = {
   key: 0,
   class: "cat-line cat-line--error"
 };
-const _hoisted_42 = { class: "cat-line" };
-const _hoisted_43 = { class: "cat-line" };
-const _hoisted_44 = { class: "cat-line" };
-const _hoisted_45 = { class: "cat-line" };
-const _hoisted_46 = { class: "cat-line" };
-const _hoisted_47 = { class: "cat-rapid__title" };
-const _hoisted_48 = { class: "cat-rapid__body" };
-const _hoisted_49 = { class: "cat-block__head" };
-const _hoisted_50 = { class: "cat-table__mono" };
-const _hoisted_51 = {
+const _hoisted_49 = { class: "cat-line" };
+const _hoisted_50 = { class: "cat-line" };
+const _hoisted_51 = { class: "cat-line" };
+const _hoisted_52 = { class: "cat-line" };
+const _hoisted_53 = { class: "cat-line" };
+const _hoisted_54 = { class: "cat-rapid__title" };
+const _hoisted_55 = { class: "cat-rapid__body" };
+const _hoisted_56 = { class: "cat-block__head" };
+const _hoisted_57 = { class: "cat-table__mono" };
+const _hoisted_58 = {
   key: 0,
   class: "cat-table__error"
 };
-const _hoisted_52 = { key: 0 };
-const _hoisted_53 = { class: "cat-block__head" };
-const _hoisted_54 = {
+const _hoisted_59 = { key: 0 };
+const _hoisted_60 = { class: "cat-block__head" };
+const _hoisted_61 = {
   key: 7,
   class: "cat-pending"
 };
-const _hoisted_55 = { class: "cat-pending__toolbar" };
-const _hoisted_56 = { class: "cat-pending__summary" };
-const _hoisted_57 = ["onClick"];
-const _hoisted_58 = { class: "cat-pending__title" };
-const _hoisted_59 = {
+const _hoisted_62 = { class: "cat-pending__toolbar" };
+const _hoisted_63 = { class: "cat-pending__summary" };
+const _hoisted_64 = ["onClick"];
+const _hoisted_65 = { class: "cat-pending__title" };
+const _hoisted_66 = {
   key: 0,
   class: "cat-pending__tmdb"
 };
-const _hoisted_60 = { class: "cat-pending__meta" };
-const _hoisted_61 = { class: "cat-pending__time" };
-const _hoisted_62 = { class: "cat-pending__actions" };
-const _hoisted_63 = { class: "cat-pending__body" };
-const _hoisted_64 = ["onClick"];
-const _hoisted_65 = { class: "cat-pending__entry-title" };
-const _hoisted_66 = { class: "cat-pending__meta" };
-const _hoisted_67 = { class: "cat-pending__actions" };
-const _hoisted_68 = {
+const _hoisted_67 = { class: "cat-pending__meta" };
+const _hoisted_68 = { class: "cat-pending__time" };
+const _hoisted_69 = { class: "cat-pending__actions" };
+const _hoisted_70 = { class: "cat-pending__body" };
+const _hoisted_71 = ["onClick"];
+const _hoisted_72 = { class: "cat-pending__entry-title" };
+const _hoisted_73 = { class: "cat-pending__meta" };
+const _hoisted_74 = { class: "cat-pending__actions" };
+const _hoisted_75 = {
   key: 1,
   class: "cat-table__muted"
 };
-const _hoisted_69 = { class: "cat-pending__file" };
-const _hoisted_70 = { class: "cat-pending__filename" };
-const _hoisted_71 = {
+const _hoisted_76 = { class: "cat-pending__file" };
+const _hoisted_77 = { class: "cat-pending__filename" };
+const _hoisted_78 = {
   key: 0,
   class: "cat-pending__reason"
 };
-const _hoisted_72 = { class: "cat-table__muted" };
-const _hoisted_73 = {
+const _hoisted_79 = { class: "cat-table__muted" };
+const _hoisted_80 = {
   key: 8,
   class: "cat-manual"
 };
-const _hoisted_74 = { class: "cat-manual__bar" };
-const _hoisted_75 = { class: "cat-manual__crumbs" };
-const _hoisted_76 = { class: "cat-manual__name" };
-const _hoisted_77 = ["onClick"];
-const _hoisted_78 = { key: 1 };
-const _hoisted_79 = { class: "cat-manual__info" };
-const _hoisted_80 = {
+const _hoisted_81 = { class: "cat-manual__bar" };
+const _hoisted_82 = { class: "cat-manual__crumbs" };
+const _hoisted_83 = { class: "cat-manual__name" };
+const _hoisted_84 = ["onClick"];
+const _hoisted_85 = { key: 1 };
+const _hoisted_86 = { class: "cat-manual__info" };
+const _hoisted_87 = {
   key: 3,
   class: "cat-table__muted"
 };
-const _hoisted_81 = {
+const _hoisted_88 = {
   key: 4,
   class: "cat-table__muted"
 };
-const _hoisted_82 = { class: "cat-table__mtime" };
-const _hoisted_83 = { class: "cat-manual__actions" };
-const _hoisted_84 = { key: 0 };
-const _hoisted_85 = { class: "cat-block__head" };
-const _hoisted_86 = { class: "cat-block__title" };
-const _hoisted_87 = { class: "cat-manual__selection" };
-const _hoisted_88 = {
+const _hoisted_89 = { class: "cat-table__mtime" };
+const _hoisted_90 = { class: "cat-manual__actions" };
+const _hoisted_91 = { key: 0 };
+const _hoisted_92 = { class: "cat-block__head" };
+const _hoisted_93 = { class: "cat-block__title" };
+const _hoisted_94 = { class: "cat-manual__selection" };
+const _hoisted_95 = {
   key: 0,
   class: "cat-table__muted"
 };
-const _hoisted_89 = {
+const _hoisted_96 = {
   key: 9,
   class: "cat-logs"
 };
-const _hoisted_90 = { class: "cat-logs__bar" };
-const _hoisted_91 = { class: "cat-table__mono" };
-const _hoisted_92 = { class: "cat-logs__detail" };
-const _hoisted_93 = {
+const _hoisted_97 = { class: "cat-logs__bar" };
+const _hoisted_98 = { class: "cat-table__mono" };
+const _hoisted_99 = { class: "cat-logs__detail" };
+const _hoisted_100 = {
   key: 0,
   class: "cat-logs__count"
 };
-const _hoisted_94 = { key: 0 };
-const _hoisted_95 = {
+const _hoisted_101 = { key: 0 };
+const _hoisted_102 = {
   key: 0,
   class: "cat-logs__pager"
 };
-const _hoisted_96 = { class: "cat-logs__total" };
+const _hoisted_103 = { class: "cat-logs__total" };
 
 const {computed,onMounted,onUnmounted,ref,watch} = await importShared('vue');
 
@@ -215,6 +234,15 @@ function isFileDone(state) {
   return state === 'ok' || state === 'held' || state === 'fail'
 }
 
+/** 正在预检或上传的文件：页面上给个转圈图标，避免看起来像卡死 */
+function isFileActive(state) {
+  return state === 'precheck' || state === 'upload'
+}
+
+function groupActive(group) {
+  return (group.files || []).some(file => isFileActive(file.state))
+}
+
 function groupDone(group) {
   return (group.files || []).filter(file => isFileDone(file.state)).length
 }
@@ -230,7 +258,40 @@ function toggleQueueGroup(index) {
 }
 
 function fileLabel(state) {
-  return { wait: '等待', upload: '上传中', ok: '成功', held: '入队', fail: '失败' }[state] || state
+  return {
+    wait: '等待',
+    precheck: '预检中',
+    upload: '上传中',
+    ok: '成功',
+    held: '入队',
+    fail: '失败',
+  }[state] || state
+}
+
+function fileIcon(state) {
+  return {
+    wait: 'mdi-clock-outline',
+    precheck: 'mdi-loading',
+    upload: 'mdi-loading',
+    ok: 'mdi-check-circle-outline',
+    held: 'mdi-pause-circle-outline',
+    fail: 'mdi-alert-circle-outline',
+  }[state] || 'mdi-circle-outline'
+}
+
+function fileColor(state) {
+  return {
+    wait: 'grey', precheck: 'info', upload: 'primary', ok: 'success', held: 'warning', fail: 'error',
+  }[state] || 'grey'
+}
+
+/** 把秒数格式化成「12 秒」「1 分 05 秒」，用于展示任务与当前文件的耗时 */
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (total < 60) return `${total} 秒`
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes} 分 ${String(rest).padStart(2, '0')} 秒`
 }
 const config = computed(() => overview.value.config || {});
 const counts = computed(() => overview.value.counts || {});
@@ -246,6 +307,33 @@ const progress = computed(() => {
   const processed = Number(task.value.processed) || 0;
   if (!total) return taskRunning.value ? 0 : 100
   return Math.min(100, Math.round((processed / total) * 100))
+});
+
+// 秒表：服务端给出「已耗时」，页面每秒按本地时钟补差，避免 3 秒一次的轮询看起来像卡住
+const clock = ref(0);
+let clockTimer = null;
+let elapsedAnchor = { base: 0, at: 0 };
+let currentAnchor = { base: 0, at: 0 };
+
+const elapsedSeconds = computed(() => {
+  clock.value;
+  if (!taskRunning.value) return 0
+  return Math.max(0, elapsedAnchor.base + (Date.now() - elapsedAnchor.at) / 1000)
+});
+
+const currentSeconds = computed(() => {
+  clock.value;
+  if (!taskRunning.value) return 0
+  return Math.max(0, currentAnchor.base + (Date.now() - currentAnchor.at) / 1000)
+});
+
+/** 当前正在做什么：阶段 + 条目 + 文件名，缺哪个就省哪个 */
+const liveText = computed(() => {
+  const parts = [];
+  if (task.value.stage) parts.push(task.value.stage);
+  if (task.value.item) parts.push(task.value.item);
+  if (task.value.current) parts.push(task.value.current);
+  return parts.join(' · ')
 });
 
 const scopeText = computed(() => {
@@ -332,7 +420,12 @@ function taskLabel(kind) {
 }
 
 async function loadOverview() {
-  overview.value = unwrap(await props.api.get(`${base.value}/overview`)) || {};
+  const data = unwrap(await props.api.get(`${base.value}/overview`)) || {};
+  overview.value = data;
+  // 记录服务端耗时的基准点，配合本地秒针做平滑跳动
+  const snapshot = data.task || {};
+  elapsedAnchor = { base: Number(snapshot.elapsed) || 0, at: Date.now() };
+  currentAnchor = { base: Number(snapshot.current_elapsed) || 0, at: Date.now() };
 }
 
 async function loadPending() {
@@ -604,10 +697,12 @@ function switchTab(value) {
 onMounted(async () => {
   await reloadAll();
   timer = setInterval(poll, 3000);
+  clockTimer = setInterval(() => { clock.value += 1; }, 1000);
 });
 
 onUnmounted(() => {
   if (timer) clearInterval(timer);
+  if (clockTimer) clearInterval(clockTimer);
 });
 
 return (_ctx, _cache) => {
@@ -832,10 +927,10 @@ return (_ctx, _cache) => {
             default: _withCtx(() => [
               _createElementVNode("div", _hoisted_5, [
                 _createVNode(_component_VIcon, {
-                  icon: taskRunning.value ? 'mdi-progress-wrench' : 'mdi-check-circle-outline',
+                  icon: taskRunning.value ? 'mdi-loading' : 'mdi-check-circle-outline',
                   color: taskRunning.value ? 'primary' : 'success',
-                  class: "me-2"
-                }, null, 8, ["icon", "color"]),
+                  class: _normalizeClass([{ 'cat-spin': taskRunning.value }, "me-2"])
+                }, null, 8, ["icon", "color", "class"]),
                 _createElementVNode("span", _hoisted_6, _toDisplayString(task.value.label || taskLabel(task.value.kind)), 1),
                 (task.value.force)
                   ? (_openBlock(), _createBlock(_component_VChip, {
@@ -907,15 +1002,39 @@ return (_ctx, _cache) => {
                 rounded: "",
                 class: "mt-2"
               }, null, 8, ["model-value", "indeterminate", "color"]),
-              _createElementVNode("div", _hoisted_8, [
+              (taskRunning.value)
+                ? (_openBlock(), _createElementBlock("div", _hoisted_8, [
+                    _createVNode(_component_VIcon, {
+                      icon: "mdi-progress-upload",
+                      size: "15",
+                      class: "cat-task__live-icon"
+                    }),
+                    _createElementVNode("span", _hoisted_9, _toDisplayString(liveText.value || '准备中…'), 1),
+                    _createVNode(_component_VChip, {
+                      size: "x-small",
+                      variant: "tonal",
+                      color: "primary",
+                      class: "cat-task__live-timer"
+                    }, {
+                      default: _withCtx(() => [
+                        _createTextVNode(" 已用 " + _toDisplayString(fmtDuration(elapsedSeconds.value)), 1)
+                      ]),
+                      _: 1
+                    }),
+                    (task.value.current_elapsed)
+                      ? (_openBlock(), _createElementBlock("span", _hoisted_10, " 当前文件 " + _toDisplayString(fmtDuration(currentSeconds.value)), 1))
+                      : _createCommentVNode("", true)
+                  ]))
+                : _createCommentVNode("", true),
+              _createElementVNode("div", _hoisted_11, [
                 (taskRunning.value)
-                  ? (_openBlock(), _createElementBlock("span", _hoisted_9, _toDisplayString(task.value.processed || 0) + " / " + _toDisplayString(task.value.total || '?') + " · " + _toDisplayString(task.value.current || '准备中…'), 1))
-                  : (_openBlock(), _createElementBlock("span", _hoisted_10, _toDisplayString(task.value.started) + " → " + _toDisplayString(task.value.finished), 1)),
+                  ? (_openBlock(), _createElementBlock("span", _hoisted_12, _toDisplayString(task.value.processed || 0) + " / " + _toDisplayString(task.value.total || '?') + " 个文件", 1))
+                  : (_openBlock(), _createElementBlock("span", _hoisted_13, _toDisplayString(task.value.started) + " → " + _toDisplayString(task.value.finished), 1)),
                 (task.value.note)
-                  ? (_openBlock(), _createElementBlock("span", _hoisted_11, _toDisplayString(task.value.note), 1))
+                  ? (_openBlock(), _createElementBlock("span", _hoisted_14, _toDisplayString(task.value.note), 1))
                   : _createCommentVNode("", true),
                 (task.value.queue && task.value.queue.length)
-                  ? (_openBlock(), _createElementBlock("span", _hoisted_12, " 排队：" + _toDisplayString(task.value.queue.join('、')), 1))
+                  ? (_openBlock(), _createElementBlock("span", _hoisted_15, " 排队：" + _toDisplayString(task.value.queue.join('、')), 1))
                   : _createCommentVNode("", true)
               ])
             ]),
@@ -923,16 +1042,23 @@ return (_ctx, _cache) => {
           }))
         : _createCommentVNode("", true),
       (taskRunning.value && taskFiles.value.length)
-        ? (_openBlock(), _createElementBlock("div", _hoisted_13, [
+        ? (_openBlock(), _createElementBlock("div", _hoisted_16, [
             _createVNode(_component_VCard, {
               variant: "outlined",
               class: "cat-queue__overall"
             }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_14, [
+                _createElementVNode("div", _hoisted_17, [
+                  _createVNode(_component_VIcon, {
+                    icon: "mdi-loading",
+                    size: "16",
+                    color: "primary",
+                    class: "cat-spin"
+                  }),
                   _cache[23] || (_cache[23] = _createElementVNode("span", { class: "cat-queue__overall-title" }, "整体进度", -1)),
-                  _createElementVNode("span", _hoisted_15, _toDisplayString(queueTotals.value.done) + " / " + _toDisplayString(queueTotals.value.total) + " 个文件 ", 1),
-                  _createElementVNode("span", _hoisted_16, _toDisplayString(Math.round(progress.value)) + "%", 1),
+                  _createElementVNode("span", _hoisted_18, _toDisplayString(queueTotals.value.done) + " / " + _toDisplayString(queueTotals.value.total) + " 个文件 ", 1),
+                  _createElementVNode("span", _hoisted_19, _toDisplayString(Math.round(progress.value)) + "%", 1),
+                  _createElementVNode("span", _hoisted_20, _toDisplayString(liveText.value || '准备中…'), 1),
                   _createVNode(_component_VSpacer),
                   _createVNode(_component_VBtn, {
                     size: "small",
@@ -959,39 +1085,48 @@ return (_ctx, _cache) => {
               ]),
               _: 1
             }),
-            _createElementVNode("div", _hoisted_17, [
+            _createElementVNode("div", _hoisted_21, [
               (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(taskFiles.value, (group, index) => {
                 return (_openBlock(), _createBlock(_component_VCard, {
                   key: `${group.folder}-${index}`,
                   variant: "outlined",
-                  class: "cat-queue__card"
+                  class: _normalizeClass(["cat-queue__card", { 'cat-queue__card--active': groupActive(group) }])
                 }, {
                   default: _withCtx(() => [
-                    _createElementVNode("div", _hoisted_18, [
+                    _createElementVNode("div", _hoisted_22, [
                       _createVNode(_component_VIcon, {
                         icon: group.kind === 'tv' ? 'mdi-television-classic' : 'mdi-filmstrip',
                         size: "30",
                         class: "cat-queue__cover-icon"
                       }, null, 8, ["icon"]),
-                      _createElementVNode("span", _hoisted_19, _toDisplayString(groupPercent(group)) + "%", 1)
+                      _createElementVNode("span", _hoisted_23, _toDisplayString(groupPercent(group)) + "%", 1),
+                      (groupActive(group))
+                        ? (_openBlock(), _createElementBlock("span", _hoisted_24, [
+                            _createVNode(_component_VIcon, {
+                              icon: "mdi-loading",
+                              size: "13",
+                              class: "cat-spin"
+                            })
+                          ]))
+                        : _createCommentVNode("", true)
                     ]),
-                    _createElementVNode("div", _hoisted_20, [
+                    _createElementVNode("div", _hoisted_25, [
                       _createElementVNode("div", {
                         class: "cat-queue__head",
                         onClick: $event => (toggleQueueGroup(index))
                       }, [
-                        _createElementVNode("div", _hoisted_22, [
-                          _createElementVNode("div", _hoisted_23, _toDisplayString(group.title || group.folder), 1),
-                          _createElementVNode("div", _hoisted_24, _toDisplayString(group.files.length) + " 个文件 · 共 " + _toDisplayString(fmtSize(group.size)) + " · 已完成 " + _toDisplayString(groupDone(group)), 1)
+                        _createElementVNode("div", _hoisted_27, [
+                          _createElementVNode("div", _hoisted_28, _toDisplayString(group.title || group.folder), 1),
+                          _createElementVNode("div", _hoisted_29, _toDisplayString(group.files.length) + " 个文件 · 共 " + _toDisplayString(fmtSize(group.size)) + " · 已完成 " + _toDisplayString(groupDone(group)), 1)
                         ]),
                         _createVNode(_component_VSpacer),
                         _createVNode(_component_VIcon, {
                           icon: queueOpen.value[index] === false ? 'mdi-chevron-down' : 'mdi-chevron-up',
                           size: "18"
                         }, null, 8, ["icon"])
-                      ], 8, _hoisted_21),
+                      ], 8, _hoisted_26),
                       (queueOpen.value[index] !== false)
-                        ? (_openBlock(), _createElementBlock("div", _hoisted_25, [
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_30, [
                             _cache[24] || (_cache[24] = _createElementVNode("div", { class: "cat-queue__row cat-queue__row--head" }, [
                               _createElementVNode("span", null, "文件名"),
                               _createElementVNode("span", null, "大小"),
@@ -1001,39 +1136,52 @@ return (_ctx, _cache) => {
                             (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(group.files, (file) => {
                               return (_openBlock(), _createElementBlock("div", {
                                 key: file.name,
-                                class: "cat-queue__row"
+                                class: _normalizeClass(["cat-queue__row", { 'cat-queue__row--active': isFileActive(file.state) }])
                               }, [
-                                _createElementVNode("span", _hoisted_26, _toDisplayString(file.name), 1),
-                                _createElementVNode("span", _hoisted_27, _toDisplayString(fmtSize(file.size)), 1),
+                                _createElementVNode("span", _hoisted_31, [
+                                  _createElementVNode("span", _hoisted_32, _toDisplayString(file.name), 1),
+                                  (file.reason)
+                                    ? (_openBlock(), _createElementBlock("span", _hoisted_33, _toDisplayString(file.reason), 1))
+                                    : _createCommentVNode("", true)
+                                ]),
+                                _createElementVNode("span", _hoisted_34, _toDisplayString(fmtSize(file.size)), 1),
                                 _createElementVNode("span", {
                                   class: _normalizeClass(["cat-queue__state", `cat-queue__state--${file.state}`])
-                                }, _toDisplayString(fileLabel(file.state)), 3),
-                                _createElementVNode("span", _hoisted_28, [
+                                }, [
+                                  _createVNode(_component_VIcon, {
+                                    icon: fileIcon(file.state),
+                                    size: "13",
+                                    color: fileColor(file.state),
+                                    class: _normalizeClass([{ 'cat-spin': isFileActive(file.state) }, "me-1"])
+                                  }, null, 8, ["icon", "color", "class"]),
+                                  _createTextVNode(" " + _toDisplayString(fileLabel(file.state)), 1)
+                                ], 2),
+                                _createElementVNode("span", _hoisted_35, [
                                   _createElementVNode("span", {
                                     class: _normalizeClass(["cat-queue__bar-fill", `cat-queue__bar-fill--${file.state}`])
                                   }, null, 2)
                                 ])
-                              ]))
+                              ], 2))
                             }), 128))
                           ]))
                         : _createCommentVNode("", true)
                     ])
                   ]),
                   _: 2
-                }, 1024))
+                }, 1032, ["class"]))
               }), 128))
             ])
           ]))
         : _createCommentVNode("", true),
       (tab.value === 'overview')
-        ? (_openBlock(), _createElementBlock("div", _hoisted_29, [
-            _createElementVNode("div", _hoisted_30, [
+        ? (_openBlock(), _createElementBlock("div", _hoisted_36, [
+            _createElementVNode("div", _hoisted_37, [
               _createVNode(_component_VCard, {
                 variant: "outlined",
                 class: "cat-metric"
               }, {
                 default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_31, _toDisplayString(counts.value.done || 0), 1),
+                  _createElementVNode("div", _hoisted_38, _toDisplayString(counts.value.done || 0), 1),
                   _cache[25] || (_cache[25] = _createElementVNode("div", { class: "cat-metric__label" }, "已搬运条目", -1))
                 ]),
                 _: 1
@@ -1043,7 +1191,7 @@ return (_ctx, _cache) => {
                 class: "cat-metric"
               }, {
                 default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_32, _toDisplayString(counts.value.pending_items || 0), 1),
+                  _createElementVNode("div", _hoisted_39, _toDisplayString(counts.value.pending_items || 0), 1),
                   _cache[26] || (_cache[26] = _createElementVNode("div", { class: "cat-metric__label" }, "待重试条目", -1))
                 ]),
                 _: 1
@@ -1053,7 +1201,7 @@ return (_ctx, _cache) => {
                 class: "cat-metric"
               }, {
                 default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_33, _toDisplayString(counts.value.pending_files || 0), 1),
+                  _createElementVNode("div", _hoisted_40, _toDisplayString(counts.value.pending_files || 0), 1),
                   _cache[27] || (_cache[27] = _createElementVNode("div", { class: "cat-metric__label" }, "待重试文件", -1))
                 ]),
                 _: 1
@@ -1063,7 +1211,7 @@ return (_ctx, _cache) => {
                 class: "cat-metric"
               }, {
                 default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_34, _toDisplayString(config.value.retry_interval_minutes || 10), 1),
+                  _createElementVNode("div", _hoisted_41, _toDisplayString(config.value.retry_interval_minutes || 10), 1),
                   _cache[28] || (_cache[28] = _createElementVNode("div", { class: "cat-metric__label" }, "复查间隔（分钟）", -1))
                 ]),
                 _: 1
@@ -1074,7 +1222,7 @@ return (_ctx, _cache) => {
               class: "cat-block"
             }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_35, [
+                _createElementVNode("div", _hoisted_42, [
                   _cache[32] || (_cache[32] = _createElementVNode("div", { class: "cat-block__title" }, "运行", -1)),
                   _createVNode(_component_VSpacer),
                   _createVNode(_component_VBtn, {
@@ -1120,11 +1268,11 @@ return (_ctx, _cache) => {
                     _: 1
                   }, 8, ["loading", "disabled"])
                 ]),
-                _createElementVNode("div", _hoisted_36, [
-                  _createElementVNode("div", _hoisted_37, [
+                _createElementVNode("div", _hoisted_43, [
+                  _createElementVNode("div", _hoisted_44, [
                     _cache[33] || (_cache[33] = _createElementVNode("span", { class: "cat-line__key" }, "增量基线", -1)),
                     (baseline.value.time)
-                      ? (_openBlock(), _createElementBlock("span", _hoisted_38, [
+                      ? (_openBlock(), _createElementBlock("span", _hoisted_45, [
                           _createTextVNode(_toDisplayString(baseline.value.time) + " · " + _toDisplayString(baseline.value.count) + " 个文件 ", 1),
                           (!baseline.value.matches)
                             ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
@@ -1132,9 +1280,9 @@ return (_ctx, _cache) => {
                               ], 64))
                             : _createCommentVNode("", true)
                         ]))
-                      : (_openBlock(), _createElementBlock("span", _hoisted_39, "尚未建立，下次扫描会先记录存量再只处理新增"))
+                      : (_openBlock(), _createElementBlock("span", _hoisted_46, "尚未建立，下次扫描会先记录存量再只处理新增"))
                   ]),
-                  _createElementVNode("div", _hoisted_40, [
+                  _createElementVNode("div", _hoisted_47, [
                     _cache[34] || (_cache[34] = _createElementVNode("span", { class: "cat-line__key" }, "上次运行", -1)),
                     _createElementVNode("span", null, [
                       _createTextVNode(_toDisplayString(overview.value.last_run?.time || '暂无') + " ", 1),
@@ -1146,28 +1294,28 @@ return (_ctx, _cache) => {
                     ])
                   ]),
                   (overview.value.last_run?.error)
-                    ? (_openBlock(), _createElementBlock("div", _hoisted_41, [
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_48, [
                         _cache[35] || (_cache[35] = _createElementVNode("span", { class: "cat-line__key" }, "上次错误", -1)),
                         _createElementVNode("span", null, _toDisplayString(overview.value.last_run.error), 1)
                       ]))
                     : _createCommentVNode("", true),
-                  _createElementVNode("div", _hoisted_42, [
+                  _createElementVNode("div", _hoisted_49, [
                     _cache[36] || (_cache[36] = _createElementVNode("span", { class: "cat-line__key" }, "搬运范围", -1)),
                     _createElementVNode("span", null, _toDisplayString(scopeText.value), 1)
                   ]),
-                  _createElementVNode("div", _hoisted_43, [
+                  _createElementVNode("div", _hoisted_50, [
                     _cache[37] || (_cache[37] = _createElementVNode("span", { class: "cat-line__key" }, "目标", -1)),
                     _createElementVNode("span", null, _toDisplayString(config.value.target_storage || '未配置') + " · " + _toDisplayString(config.value.target_path || '未配置'), 1)
                   ]),
-                  _createElementVNode("div", _hoisted_44, [
+                  _createElementVNode("div", _hoisted_51, [
                     _cache[38] || (_cache[38] = _createElementVNode("span", { class: "cat-line__key" }, "源目录", -1)),
                     _createElementVNode("span", null, _toDisplayString(config.value.source_path || '未配置'), 1)
                   ]),
-                  _createElementVNode("div", _hoisted_45, [
+                  _createElementVNode("div", _hoisted_52, [
                     _cache[39] || (_cache[39] = _createElementVNode("span", { class: "cat-line__key" }, "禁传后缀", -1)),
                     _createElementVNode("span", null, _toDisplayString(config.value.block_exts || '不限制格式'), 1)
                   ]),
-                  _createElementVNode("div", _hoisted_46, [
+                  _createElementVNode("div", _hoisted_53, [
                     _cache[40] || (_cache[40] = _createElementVNode("span", { class: "cat-line__key" }, "TMDB", -1)),
                     _createElementVNode("span", null, _toDisplayString(config.value.tmdb_key_custom ? '使用插件自定义 Key' : '沿用 MoviePilot 全局配置'), 1)
                   ])
@@ -1198,8 +1346,8 @@ return (_ctx, _cache) => {
                   class: "cat-rapid mt-3"
                 }, {
                   default: _withCtx(() => [
-                    _createElementVNode("div", _hoisted_47, "秒传预检：" + _toDisplayString(rapidProbe.value.available ? '可用' : '不可用'), 1),
-                    _createElementVNode("div", _hoisted_48, _toDisplayString(rapidProbe.value.reason), 1),
+                    _createElementVNode("div", _hoisted_54, "秒传预检：" + _toDisplayString(rapidProbe.value.available ? '可用' : '不可用'), 1),
+                    _createElementVNode("div", _hoisted_55, _toDisplayString(rapidProbe.value.reason), 1),
                     _cache[41] || (_cache[41] = _createElementVNode("div", { class: "cat-rapid__body" }, " 未命中表示 115 云端没有相同内容（SHA1）的文件，只能真实上传；插件按秒传策略中断并记入待重试。 ", -1))
                   ]),
                   _: 1
@@ -1210,7 +1358,7 @@ return (_ctx, _cache) => {
               class: "cat-block mt-3"
             }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_49, [
+                _createElementVNode("div", _hoisted_56, [
                   _cache[42] || (_cache[42] = _createElementVNode("div", { class: "cat-block__title" }, "调度", -1)),
                   _createVNode(_component_VSpacer),
                   _cache[43] || (_cache[43] = _createElementVNode("span", { class: "cat-block__hint" }, "秒传预检常开，不可秒传即入队列", -1))
@@ -1232,11 +1380,11 @@ return (_ctx, _cache) => {
                         return (_openBlock(), _createElementBlock("tr", {
                           key: row.expr
                         }, [
-                          _createElementVNode("td", _hoisted_50, _toDisplayString(row.expr), 1),
+                          _createElementVNode("td", _hoisted_57, _toDisplayString(row.expr), 1),
                           _createElementVNode("td", null, _toDisplayString(row.label || '-'), 1),
                           _createElementVNode("td", null, [
                             (row.error)
-                              ? (_openBlock(), _createElementBlock("span", _hoisted_51, _toDisplayString(row.error), 1))
+                              ? (_openBlock(), _createElementBlock("span", _hoisted_58, _toDisplayString(row.error), 1))
                               : (_openBlock(true), _createElementBlock(_Fragment, { key: 1 }, _renderList(row.next, (next) => {
                                   return (_openBlock(), _createElementBlock("div", {
                                     key: next,
@@ -1247,7 +1395,7 @@ return (_ctx, _cache) => {
                         ]))
                       }), 128)),
                       (!schedules.value.length)
-                        ? (_openBlock(), _createElementBlock("tr", _hoisted_52, [...(_cache[44] || (_cache[44] = [
+                        ? (_openBlock(), _createElementBlock("tr", _hoisted_59, [...(_cache[44] || (_cache[44] = [
                             _createElementVNode("td", {
                               colspan: "3",
                               class: "cat-table__empty"
@@ -1266,7 +1414,7 @@ return (_ctx, _cache) => {
               class: "cat-block mt-3"
             }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_53, [
+                _createElementVNode("div", _hoisted_60, [
                   _cache[47] || (_cache[47] = _createElementVNode("div", { class: "cat-block__title" }, "维护", -1)),
                   _createVNode(_component_VSpacer),
                   _createVNode(_component_VBtn, {
@@ -1290,9 +1438,9 @@ return (_ctx, _cache) => {
           ]))
         : _createCommentVNode("", true),
       (tab.value === 'pending')
-        ? (_openBlock(), _createElementBlock("div", _hoisted_54, [
-            _createElementVNode("div", _hoisted_55, [
-              _createElementVNode("span", _hoisted_56, " 共 " + _toDisplayString(pendingGroups.value.length) + " 个条目 / " + _toDisplayString(pendingTotal.value) + " 个文件 ", 1),
+        ? (_openBlock(), _createElementBlock("div", _hoisted_61, [
+            _createElementVNode("div", _hoisted_62, [
+              _createElementVNode("span", _hoisted_63, " 共 " + _toDisplayString(pendingGroups.value.length) + " 个条目 / " + _toDisplayString(pendingTotal.value) + " 个文件 ", 1),
               _createVNode(_component_VSpacer),
               _createVNode(_component_VBtn, {
                 size: "small",
@@ -1360,13 +1508,13 @@ return (_ctx, _cache) => {
                       ]),
                       _: 2
                     }, 1032, ["color"]),
-                    _createElementVNode("span", _hoisted_58, _toDisplayString(group.title), 1),
+                    _createElementVNode("span", _hoisted_65, _toDisplayString(group.title), 1),
                     (group.tmdb)
-                      ? (_openBlock(), _createElementBlock("span", _hoisted_59, "TMDB " + _toDisplayString(group.tmdb), 1))
+                      ? (_openBlock(), _createElementBlock("span", _hoisted_66, "TMDB " + _toDisplayString(group.tmdb), 1))
                       : _createCommentVNode("", true),
-                    _createElementVNode("span", _hoisted_60, _toDisplayString(group.total_files) + " 个文件 · " + _toDisplayString(fmtSize(group.total_size)), 1),
-                    _createElementVNode("span", _hoisted_61, _toDisplayString(group.latest), 1),
-                    _createElementVNode("div", _hoisted_62, [
+                    _createElementVNode("span", _hoisted_67, _toDisplayString(group.total_files) + " 个文件 · " + _toDisplayString(fmtSize(group.total_size)), 1),
+                    _createElementVNode("span", _hoisted_68, _toDisplayString(group.latest), 1),
+                    _createElementVNode("div", _hoisted_69, [
                       _createVNode(_component_VBtn, {
                         size: "small",
                         variant: "tonal",
@@ -1402,11 +1550,11 @@ return (_ctx, _cache) => {
                         onClick: _withModifiers($event => (removeGroup(group)), ["stop"])
                       }, null, 8, ["onClick"])
                     ])
-                  ], 8, _hoisted_57),
+                  ], 8, _hoisted_64),
                   (isGroupOpen(group))
                     ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
                         _createVNode(_component_VDivider),
-                        _createElementVNode("div", _hoisted_63, [
+                        _createElementVNode("div", _hoisted_70, [
                           (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(group.entries, (entry) => {
                             return (_openBlock(), _createElementBlock("div", {
                               key: entry.key,
@@ -1422,9 +1570,9 @@ return (_ctx, _cache) => {
                                       icon: isEntryOpen(entry) ? 'mdi-chevron-down' : 'mdi-chevron-right',
                                       size: "18"
                                     }, null, 8, ["icon"]),
-                                    _createElementVNode("span", _hoisted_65, _toDisplayString(entry.season_label || entry.key), 1),
-                                    _createElementVNode("span", _hoisted_66, _toDisplayString(entry.files.length) + " 个文件", 1),
-                                    _createElementVNode("div", _hoisted_67, [
+                                    _createElementVNode("span", _hoisted_72, _toDisplayString(entry.season_label || entry.key), 1),
+                                    _createElementVNode("span", _hoisted_73, _toDisplayString(entry.files.length) + " 个文件", 1),
+                                    _createElementVNode("div", _hoisted_74, [
                                       _createVNode(_component_VBtn, {
                                         size: "x-small",
                                         variant: "text",
@@ -1457,7 +1605,7 @@ return (_ctx, _cache) => {
                                         onClick: _withModifiers($event => (removeEntry(entry)), ["stop"])
                                       }, null, 8, ["onClick"])
                                     ])
-                                  ], 8, _hoisted_64))
+                                  ], 8, _hoisted_71))
                                 : _createCommentVNode("", true),
                               (isEntryOpen(entry))
                                 ? (_openBlock(), _createBlock(_component_VTable, {
@@ -1493,16 +1641,16 @@ return (_ctx, _cache) => {
                                                     ]),
                                                     _: 2
                                                   }, 1024))
-                                                : (_openBlock(), _createElementBlock("span", _hoisted_68, "-"))
+                                                : (_openBlock(), _createElementBlock("span", _hoisted_75, "-"))
                                             ]),
-                                            _createElementVNode("td", _hoisted_69, [
-                                              _createElementVNode("span", _hoisted_70, _toDisplayString(file.name), 1),
+                                            _createElementVNode("td", _hoisted_76, [
+                                              _createElementVNode("span", _hoisted_77, _toDisplayString(file.name), 1),
                                               (file.reason)
-                                                ? (_openBlock(), _createElementBlock("span", _hoisted_71, _toDisplayString(file.reason), 1))
+                                                ? (_openBlock(), _createElementBlock("span", _hoisted_78, _toDisplayString(file.reason), 1))
                                                 : _createCommentVNode("", true)
                                             ]),
                                             _createElementVNode("td", null, _toDisplayString(fmtSize(file.size)), 1),
-                                            _createElementVNode("td", _hoisted_72, _toDisplayString(file.time || '-'), 1),
+                                            _createElementVNode("td", _hoisted_79, _toDisplayString(file.time || '-'), 1),
                                             _createElementVNode("td", null, [
                                               _createVNode(_component_VBtn, {
                                                 size: "x-small",
@@ -1555,8 +1703,8 @@ return (_ctx, _cache) => {
           ]))
         : _createCommentVNode("", true),
       (tab.value === 'manual')
-        ? (_openBlock(), _createElementBlock("div", _hoisted_73, [
-            _createElementVNode("div", _hoisted_74, [
+        ? (_openBlock(), _createElementBlock("div", _hoisted_80, [
+            _createElementVNode("div", _hoisted_81, [
               _createVNode(_component_VBtn, {
                 size: "small",
                 icon: "mdi-arrow-up",
@@ -1565,7 +1713,7 @@ return (_ctx, _cache) => {
                 disabled: browsing.value.parent === null,
                 onClick: _cache[4] || (_cache[4] = $event => (goPath(null)))
               }, null, 8, ["disabled"]),
-              _createElementVNode("div", _hoisted_75, [
+              _createElementVNode("div", _hoisted_82, [
                 (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(breadcrumb.value, (crumb, index) => {
                   return (_openBlock(), _createElementBlock(_Fragment, {
                     key: crumb.path
@@ -1638,7 +1786,7 @@ return (_ctx, _cache) => {
                             }, null, 8, ["model-value", "disabled", "onUpdate:modelValue"])
                           ]),
                           _createElementVNode("td", null, [
-                            _createElementVNode("div", _hoisted_76, [
+                            _createElementVNode("div", _hoisted_83, [
                               _createVNode(_component_VIcon, {
                                 icon: entry.type === 'dir'
                       ? (entry.season_dirs ? 'mdi-folder-star-outline' : 'mdi-folder-outline')
@@ -1652,11 +1800,11 @@ return (_ctx, _cache) => {
                                     type: "button",
                                     class: "cat-manual__link",
                                     onClick: $event => (openDir(entry))
-                                  }, _toDisplayString(entry.name), 9, _hoisted_77))
-                                : (_openBlock(), _createElementBlock("span", _hoisted_78, _toDisplayString(entry.name), 1))
+                                  }, _toDisplayString(entry.name), 9, _hoisted_84))
+                                : (_openBlock(), _createElementBlock("span", _hoisted_85, _toDisplayString(entry.name), 1))
                             ])
                           ]),
-                          _createElementVNode("td", _hoisted_79, [
+                          _createElementVNode("td", _hoisted_86, [
                             (entry.tmdb)
                               ? (_openBlock(), _createBlock(_component_VChip, {
                                   key: 0,
@@ -1699,9 +1847,9 @@ return (_ctx, _cache) => {
                                 }, 1024))
                               : _createCommentVNode("", true),
                             (entry.type === 'dir')
-                              ? (_openBlock(), _createElementBlock("span", _hoisted_80, _toDisplayString(entry.file_count) + " 个可上传文件", 1))
-                              : (_openBlock(), _createElementBlock("span", _hoisted_81, _toDisplayString(fmtSize(entry.size)), 1)),
-                            _createElementVNode("span", _hoisted_82, _toDisplayString(fmtMtime(entry.mtime)), 1),
+                              ? (_openBlock(), _createElementBlock("span", _hoisted_87, _toDisplayString(entry.file_count) + " 个可上传文件", 1))
+                              : (_openBlock(), _createElementBlock("span", _hoisted_88, _toDisplayString(fmtSize(entry.size)), 1)),
+                            _createElementVNode("span", _hoisted_89, _toDisplayString(fmtMtime(entry.mtime)), 1),
                             (entry.blocked)
                               ? (_openBlock(), _createBlock(_component_VChip, {
                                   key: 5,
@@ -1729,7 +1877,7 @@ return (_ctx, _cache) => {
                                   }, 1024))
                                 : _createCommentVNode("", true)
                           ]),
-                          _createElementVNode("td", _hoisted_83, [
+                          _createElementVNode("td", _hoisted_90, [
                             (entry.type === 'dir')
                               ? (_openBlock(), _createBlock(_component_VBtn, {
                                   key: 0,
@@ -1788,7 +1936,7 @@ return (_ctx, _cache) => {
                         ], 2))
                       }), 128)),
                       (!browsing.value.entries.length)
-                        ? (_openBlock(), _createElementBlock("tr", _hoisted_84, [...(_cache[64] || (_cache[64] = [
+                        ? (_openBlock(), _createElementBlock("tr", _hoisted_91, [...(_cache[64] || (_cache[64] = [
                             _createElementVNode("td", {
                               colspan: "4",
                               class: "cat-table__empty"
@@ -1807,8 +1955,8 @@ return (_ctx, _cache) => {
               class: "cat-block mt-3"
             }, {
               default: _withCtx(() => [
-                _createElementVNode("div", _hoisted_85, [
-                  _createElementVNode("div", _hoisted_86, " 已选 " + _toDisplayString(selection.value.length) + " 项 ", 1),
+                _createElementVNode("div", _hoisted_92, [
+                  _createElementVNode("div", _hoisted_93, " 已选 " + _toDisplayString(selection.value.length) + " 项 ", 1),
                   _createVNode(_component_VSpacer),
                   _createVNode(_component_VBtn, {
                     size: "small",
@@ -1852,7 +2000,7 @@ return (_ctx, _cache) => {
                     _: 1
                   }, 8, ["disabled", "loading"])
                 ]),
-                _createElementVNode("div", _hoisted_87, [
+                _createElementVNode("div", _hoisted_94, [
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(selection.value, (path) => {
                     return (_openBlock(), _createBlock(_component_VChip, {
                       key: path,
@@ -1869,7 +2017,7 @@ return (_ctx, _cache) => {
                     }, 1032, ["onClick:close"]))
                   }), 128)),
                   (!selection.value.length)
-                    ? (_openBlock(), _createElementBlock("span", _hoisted_88, " 可直接点每行的按钮单条上传，也可以勾选多个目录/文件后批量提交 "))
+                    ? (_openBlock(), _createElementBlock("span", _hoisted_95, " 可直接点每行的按钮单条上传，也可以勾选多个目录/文件后批量提交 "))
                     : _createCommentVNode("", true)
                 ]),
                 _cache[69] || (_cache[69] = _createElementVNode("p", { class: "cat-manual__hint" }, " 每行可直接「仅秒传」或「强制上传」单个目录/文件，也可勾选后批量提交； 「仅秒传」遇到不可秒传会中断该条目并记入待重试，「强制上传」跳过预检直接传。 已有任务在跑时新任务会排队，按提交顺序依次执行，可随时在任务条「中断任务」并清空排队。 ", -1))
@@ -1879,8 +2027,8 @@ return (_ctx, _cache) => {
           ]))
         : _createCommentVNode("", true),
       (tab.value === 'logs')
-        ? (_openBlock(), _createElementBlock("div", _hoisted_89, [
-            _createElementVNode("div", _hoisted_90, [
+        ? (_openBlock(), _createElementBlock("div", _hoisted_96, [
+            _createElementVNode("div", _hoisted_97, [
               _createVNode(_component_VTextField, {
                 modelValue: logKeyword.value,
                 "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => ((logKeyword).value = $event)),
@@ -1942,7 +2090,7 @@ return (_ctx, _cache) => {
                         return (_openBlock(), _createElementBlock("tr", {
                           key: `${item.time}-${index}`
                         }, [
-                          _createElementVNode("td", _hoisted_91, _toDisplayString(item.time || '-'), 1),
+                          _createElementVNode("td", _hoisted_98, _toDisplayString(item.time || '-'), 1),
                           _createElementVNode("td", null, _toDisplayString(item.kind || '-'), 1),
                           _createElementVNode("td", null, _toDisplayString(item.name || '-'), 1),
                           _createElementVNode("td", null, [
@@ -1957,16 +2105,16 @@ return (_ctx, _cache) => {
                               _: 2
                             }, 1032, ["color"])
                           ]),
-                          _createElementVNode("td", _hoisted_92, [
+                          _createElementVNode("td", _hoisted_99, [
                             _createTextVNode(_toDisplayString(item.detail), 1),
                             (item.count > 1)
-                              ? (_openBlock(), _createElementBlock("span", _hoisted_93, "×" + _toDisplayString(item.count), 1))
+                              ? (_openBlock(), _createElementBlock("span", _hoisted_100, "×" + _toDisplayString(item.count), 1))
                               : _createCommentVNode("", true)
                           ])
                         ]))
                       }), 128)),
                       (!filteredLogs.value.length)
-                        ? (_openBlock(), _createElementBlock("tr", _hoisted_94, [...(_cache[72] || (_cache[72] = [
+                        ? (_openBlock(), _createElementBlock("tr", _hoisted_101, [...(_cache[72] || (_cache[72] = [
                             _createElementVNode("td", {
                               colspan: "5",
                               class: "cat-table__empty"
@@ -1978,8 +2126,8 @@ return (_ctx, _cache) => {
                   _: 1
                 }),
                 (filteredLogs.value.length)
-                  ? (_openBlock(), _createElementBlock("div", _hoisted_95, [
-                      _createElementVNode("span", _hoisted_96, "共 " + _toDisplayString(filteredLogs.value.length) + " 条 · 第 " + _toDisplayString(logPage.value) + " / " + _toDisplayString(logPages.value) + " 页", 1),
+                  ? (_openBlock(), _createElementBlock("div", _hoisted_102, [
+                      _createElementVNode("span", _hoisted_103, "共 " + _toDisplayString(filteredLogs.value.length) + " 条 · 第 " + _toDisplayString(logPage.value) + " / " + _toDisplayString(logPages.value) + " 页", 1),
                       _createVNode(_component_VSpacer),
                       _createVNode(_component_VBtn, {
                         size: "x-small",
