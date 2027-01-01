@@ -170,7 +170,9 @@ def hard_link_sources(dest, sources):
     return matched
 
 
-def inspect_file(record, mounts, downloads, *, expected=None, remove=False, absent=False):
+def inspect_file(
+    record, mounts, downloads, *, expected=None, remove=False, absent=False, require_hardlink=True
+):
     """重新打开父目录，核实挂载卷和路径，再验证文件身份或确认文件缺失。"""
     path = absolute(record.dest)
     volume = root_for(path, mounts)
@@ -201,33 +203,32 @@ def inspect_file(record, mounts, downloads, *, expected=None, remove=False, abse
             raise Blocked("库文件重新出现，需重新核对")
         if not stat.S_ISREG(item.st_mode) or item.st_dev != volume.device:
             raise Blocked("文件类型或所在磁盘不符")
-        if record.local_source:
-            source = absolute(record.src)
-            if source == path:
-                raise Blocked("目标路径与下载原件相同")
-            try:
-                src = source.stat()
-            except FileNotFoundError:
-                src = None
-            # 硬链接可以解除。两个路径映射到同一目录项时必须拒绝。
-            if (
-                src
-                and os.path.samestat(src, item)
-                and (
-                    item.st_nlink < 2
-                    or (source.name == path.name and os.path.samestat(source.parent.stat(), os.fstat(fd)))
-                )
-            ):
-                raise Blocked("目标与原件是同一个目录项")
         stamp = fingerprint(item)
         if expected is not None and stamp != expected:
             raise Blocked("文件已被替换或修改")
+        if require_hardlink or remove:
+            if not record.local_source or item.st_nlink < 2:
+                raise Blocked("库文件不是可核实的本地硬链接")
+            source = absolute(record.src)
+            try:
+                source_fd = stack.enter_context(directory(source.parent))
+                src = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise Blocked("无法核实硬链接的下载原件") from exc
+            if not stat.S_ISREG(src.st_mode) or not os.path.samestat(src, item):
+                raise Blocked("库文件与下载原件不是同一硬链接")
+            if source.name == path.name and os.path.samestat(os.fstat(source_fd), os.fstat(fd)):
+                raise Blocked("目标与原件是同一个目录项")
         if remove:
+            latest = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            original = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
             if (
                 expected is None
-                or fingerprint(os.stat(path.name, dir_fd=fd, follow_symlinks=False)) != expected
+                or fingerprint(latest) != expected
+                or latest.st_nlink < 2
+                or not os.path.samestat(latest, original)
             ):
-                raise Blocked("删除前文件身份发生变化")
+                raise Blocked("删除前硬链接或下载原件发生变化")
             os.unlink(path.name, dir_fd=fd)
             try:
                 os.stat(path.name, dir_fd=fd, follow_symlinks=False)

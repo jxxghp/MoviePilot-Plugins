@@ -15,7 +15,7 @@ from .engine import (
     PROGRESS_FAILURE,
     Cleanup,
     Journal,
-    cleanup_condition,
+    cleanup_limits,
     execution_result,
     now,
     progress_failures,
@@ -23,7 +23,7 @@ from .engine import (
     remeasure,
     run_errors,
 )
-from .evidence import selection
+from .evidence import automatically_managed, selection
 from .moviepilot import MoviePilot
 from .platform import (
     MediaServerHelper,
@@ -55,9 +55,9 @@ class WatchedCleanup(_PluginBase):
     """定时检查触发条件，按同季观看进度推进订阅并移除符合条件的文件。"""
 
     plugin_name = "已看剧集清理"
-    plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度管理在订与已完成剧季，清理媒体库文件。"
-    plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.3.2"
+    plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度管理剧季，只清理媒体库视频硬链接。"
+    plugin_icon = "watchedcleanup-v3.png"
+    plugin_version = "1.4.0"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -79,18 +79,34 @@ class WatchedCleanup(_PluginBase):
             self._cancel_local_jobs()
             self._manual_ticket = None
             self._manual_missing_report = False
-            self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
+            saved = deepcopy(config or {})
+            current = {**deepcopy(views.DEFAULTS), **saved}
+            # Preserve the previously authorized single threshold during upgrade.
+            mode = current.pop("trigger_mode", None)
+            if mode == "storage":
+                current["episode_threshold"] = 0
+            elif mode == "episodes":
+                current["threshold"] = 0
+            elif mode is not None:
+                current.update(threshold=0, episode_threshold=0)
+            if current.get("auto_manage_new") is not True:
+                current.pop("auto_manage_since", None)
+            elif not current.get("auto_manage_since"):
+                current["auto_manage_since"] = now()
+            check_once = current.get("once") is True
+            if check_once:
+                current["once"] = False
+            self._config = current
             self._stopped = False
+        if mode is not None or check_once or saved.get("auto_manage_since") != current.get("auto_manage_since"):
+            self.update_config(current)
         self._trigger = None
         try:
             self._trigger = CronTrigger.from_crontab(self._config["cron"], timezone=settings.TZ)
         except (TypeError, ValueError, AttributeError):
             logger.warning("已看剧集清理 Cron 无效，定时任务已停用")
-        if self._config.get("once") is True:
-            self._config["once"] = False
-            self.update_config(self._config)
-            if not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
-                logger.warning("已看剧集清理未能注册设置页提交的检查任务")
+        if check_once and not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
+            logger.warning("已看剧集清理未能注册设置页提交的检查任务")
         if self.get_state() and self._config.get("dry_run") is False:
             try:
                 history = Journal(self.get_data_path()).read("history", [])
@@ -316,7 +332,9 @@ class WatchedCleanup(_PluginBase):
             if not self.get_state() or self._config is not config:
                 return
             sub = current.get(row["key"])
-            if not sub or row["key"] not in configured or (sub.start_episode or 1) != row["new"]:
+            if not sub or (sub.start_episode or 1) != row["new"]:
+                continue
+            if row["key"] not in configured and not automatically_managed(sub, config):
                 continue
             try:
                 host.refresh(sub)
@@ -343,7 +361,7 @@ class WatchedCleanup(_PluginBase):
             servers = list(MediaServerHelper().get_services(type_filter="plex"))
         except Exception as exc:
             logger.warning(f"已看剧集清理读取设置选项失败 {reason(exc)}")
-        return views.form(servers, roots, subs)
+        return views.form(servers, roots, subs, self._config)
 
     def _data(self):
         disks, history, subs = [], [], []
@@ -361,8 +379,8 @@ class WatchedCleanup(_PluginBase):
                 return disks, subs, history, manual
             roots, _ = host.directories(self._config)
             mounts, failed = volumes(roots)
-            mode, limit = cleanup_condition(self._config)
-            disks = disk_rows(mounts, limit if mode == "storage" else None)
+            storage_limit, _ = cleanup_limits(self._config)
+            disks = disk_rows(mounts, storage_limit)
             for name in failed:
                 logger.warning(f"已看剧集清理目录或挂载不可用 {name}")
         except Exception as exc:
