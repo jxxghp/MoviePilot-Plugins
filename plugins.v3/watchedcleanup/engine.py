@@ -13,6 +13,7 @@ from pathlib import Path
 from .evidence import (
     PlexShowMissing,
     Record,
+    automatically_managed,
     completed,
     current_record,
     digest,
@@ -128,19 +129,31 @@ def remeasure(disks, key):
             continue
 
 
-def cleanup_condition(config):
-    """仅验证当前选中的条件，旧配置保留按存储使用率执行的规则。"""
-    mode = config.get("trigger_mode", "storage")
-    if mode == "storage":
-        raw, maximum, message = config.get("threshold", 90), 99, "存储阈值必须是 1 至 99 的整数"
-    elif mode == "episodes":
-        raw, maximum, message = config.get("episode_threshold", 20), 99999, "在库集数必须是 1 至 99999 的整数"
-    else:
-        raise Blocked("请选择有效的清理触发条件")
-    raw = str(raw)
-    if not raw.isascii() or not raw.isdecimal() or len(raw) > 5 or not 1 <= int(raw) <= maximum:
-        raise Blocked(message)
-    return mode, int(raw)
+def cleanup_limits(config):
+    """Validate two independent limits; zero disables that condition."""
+    mode = config.get("trigger_mode")
+    if mode not in (None, "storage", "episodes"):
+        raise Blocked("旧版清理条件无效，请重新保存阈值")
+    values = []
+    for key, option, default, maximum, name in (
+        ("threshold", "storage", 90, 99, "存储使用率"),
+        ("episode_threshold", "episodes", 20, 99999, "在库集数"),
+    ):
+        raw = str(config.get(key, default) if mode in (None, option) else 0)
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 5 or int(raw) > maximum:
+            raise Blocked(f"{name}阈值必须为 0 至 {maximum} 的整数")
+        values.append(int(raw) or None)
+    return tuple(values)
+
+
+def condition_report(storage_limit, episode_limit):
+    if storage_limit is not None and episode_limit is not None:
+        return {"mode": "either", "storage_limit": storage_limit, "episode_limit": episode_limit}
+    if storage_limit is not None:
+        return {"mode": "storage", "limit": storage_limit}
+    if episode_limit is not None:
+        return {"mode": "episodes", "limit": episode_limit}
+    return {"mode": None, "limit": None}
 
 
 def new_report(preview):
@@ -182,29 +195,38 @@ class Cleanup:
         config = self.config
         if not manual and config.get("enabled") is not True:
             raise Blocked("插件未启用")
-        mode, limit = cleanup_condition(config) if not manual else (None, None)
-        self.report["condition"] = {"mode": mode, "limit": limit}
+        storage_limit, episode_limit = cleanup_limits(config) if not manual else (None, None)
+        self.report["condition"] = condition_report(storage_limit, episode_limit)
         self.roots, self.downloads = self.host.directories(config)
         mounts, failed = volumes(self.roots)
-        storage_limit = limit if mode == "storage" else None
         self.report["disks"] = disk_rows(mounts, storage_limit)
         self.report["errors"].extend("目录或挂载不可用 " + name for name in failed)
-        self.mounts = (
+        self.available_mounts = mounts
+        self.storage_limit = storage_limit
+        pressure_mounts = (
             mounts
-            if storage_limit is None
-            else {name: volume for name, volume in mounts.items() if volume.over(storage_limit)}
+            if manual
+            else {
+                name: volume
+                for name, volume in mounts.items()
+                if storage_limit is not None and volume.over(storage_limit)
+            }
         )
-        if not self.mounts:
+        if not mounts or (not pressure_mounts and episode_limit is None):
             return
-        selected = config.get("subscriptions")
-        if not isinstance(selected, list) or not selected:
+        selected = config.get("subscriptions") or []
+        if not isinstance(selected, list) or (not selected and config.get("auto_manage_new") is not True):
             raise Blocked("尚未勾选要管理的剧季")
         self.plex = None
         found = set()
         for sub in self.host.managed_subscriptions():
-            if not eligible(sub) or (key := selection(sub)) not in selected:
+            if not eligible(sub):
+                continue
+            key = selection(sub)
+            if key not in selected and not automatically_managed(sub, config):
                 continue
             found.add(key)
+            self.mounts = pressure_mounts
             start = sub.start_episode or 1
             row = {
                 "name": f"{sub.name} · S{sub.season:02}",
@@ -218,7 +240,7 @@ class Cleanup:
             }
             self.report["rows"].append(row)
             try:
-                self.process(sub, row, limit if mode == "episodes" else None)
+                self.process(sub, row, episode_limit)
             except Exception as exc:
                 row["error"] = reason(exc)
             if not self.active():
@@ -251,7 +273,7 @@ class Cleanup:
                 begin = max(first, record.first)
                 if begin > last:
                     continue
-                inspect_file(record, self.mounts, self.downloads)
+                inspect_file(record, self.available_mounts, self.downloads, require_hardlink=False)
                 self.host.check_record(sub, record)
             except (Blocked, OSError):
                 continue
@@ -572,6 +594,19 @@ class Cleanup:
         retry = bool(pending and (archived or row["old"] == pending["new"]))
         if archived and retry and pending.get("target") != snapshot(sub):
             raise Blocked("待恢复记录与订阅完成历史不一致")
+        records = None
+        episode_triggered = False
+        if episode_limit is not None:
+            # An episode-triggered batch may have dropped below its limit after partial removal.
+            episode_triggered = retry and pending.get("episode_triggered", self.storage_limit is None)
+            if not episode_triggered:
+                records = self.records_by_path(sub)
+                row["episode_count"] = self.count_episodes(sub, records)
+                episode_triggered = row["episode_count"] > episode_limit
+            if episode_triggered:
+                self.mounts = self.available_mounts
+        if not self.mounts:
+            return
         if retry:
             self.connect_plex()
             if pending["scope"] != self.scope:
@@ -582,14 +617,11 @@ class Cleanup:
         else:
             if pending and row["old"] != pending["old"]:
                 raise Blocked("待恢复记录与当前订阅起始集不一致，已停止")
-            records = self.records_by_path(sub)
-            if episode_limit is not None:
-                row["episode_count"] = self.count_episodes(sub, records)
-                if row["episode_count"] <= episode_limit:
-                    row["note"] = f"当前在库 {row['episode_count']} 集，未超过 {episode_limit} 集。"
-                    return
+            if records is None:
+                records = self.records_by_path(sub)
             self.connect_plex()
             plan = self.plan(sub, row, records)
+            plan["episode_triggered"] = episode_triggered
         row["new"] = plan["new"]
         watch = plan.get("watch")
         if not plan["tasks"] and row["old"] == row["new"]:
