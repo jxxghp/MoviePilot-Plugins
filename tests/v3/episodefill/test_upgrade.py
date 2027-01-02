@@ -179,6 +179,7 @@ def test_api_scope(demo, monkeypatch):
         "season_number": 1,
         "episodes": [
             {
+                "show_id": 42,
                 "season_number": 1,
                 "episode_number": 1,
                 "id": 20,
@@ -869,3 +870,243 @@ def test_due_batches_keep_future_jobs(demo, tmp_path):
         == totals["sources"]["Emby"]["written"]
         == 25
     )
+
+
+def bare_episode(demo, monkeypatch, filename="示例 - S01E01"):
+    run, side, item, api = demo
+    side.with_suffix(".mkv").rename(side.with_name(filename + ".mkv"))
+    side = side.rename(side.with_name(filename + ".nfo"))
+    side.write_text(side.read_text().replace("<tmdbid>20</tmdbid>", ""))
+    item.update(
+        Path="/shows/" + filename + ".mkv",
+        ProviderIds={},
+        Name="第 1 集",
+        Overview="",
+        PremiereDate="",
+    )
+    call = api.side_effect
+
+    def lookup(*args, **kw):
+        if kw.get("IncludeItemTypes") == "Series":
+            return [{"Id": "3", "Name": "示例", "ProviderIds": {"Tmdb": "42"}}]
+        return call(*args, **kw)
+
+    api.side_effect = lookup
+    official = Mock(
+        return_value={
+            1: (
+                "独立中文标题",
+                "这是一段用于交叉验证剧集和编号的中文剧情介绍。",
+                "",
+                "2026-12-07",
+                "20",
+            )
+        }
+    )
+    monkeypatch.setattr(metadata, "official", official)
+    for key in ("tmdb", "Guide", "iqiyi"):
+        monkeypatch.setattr(
+            sources, key, Mock(side_effect=AssertionError("不得降级到网页"))
+        )
+    return run, side, item, api, official
+
+
+def test_episode_without_id_round_trip(demo, monkeypatch):
+    run, side, item, api, official = bare_episode(demo, monkeypatch)
+    before = side.read_bytes()
+    assert run(_key="fake", fields=["title", "plot", "date"], dry=True)
+    assert before == side.read_bytes()
+    assert run(_key="fake", fields=["title", "plot", "date"])
+    root = ET.parse(side)
+    assert root.findtext("title") == "独立中文标题"
+    assert root.findtext("aired") == "2026-12-07"
+    assert root.findtext("plot").startswith("这是一段")
+    assert root.findtext("tmdbid") is None
+    token = next(engine.backups(side.parents[1]))[0].name
+    run(kind="restore", backup=token)
+    assert side.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "no_key",
+        "no_record",
+        "conflict",
+        "wrong_season",
+        "multi",
+        "locked",
+        "changed_parent",
+        "nfo_conflict",
+    ],
+)
+def test_missing_id_protection(demo, monkeypatch, variant):
+    filename = {"wrong_season": "示例 S02E01", "multi": "示例 S01E01E02"}.get(
+        variant, "示例 S01E01"
+    )
+    run, side, item, api, official = bare_episode(demo, monkeypatch, filename)
+    if variant == "no_record":
+        official.return_value = {}
+    if variant == "conflict":
+        item["ProviderIds"] = {"Tmdb": "99"}
+    if variant == "locked":
+        item["LockData"] = True
+    if variant == "nfo_conflict":
+        item["ProviderIds"] = {"Tmdb": "20"}
+        side.write_text(
+            side.read_text().replace("<title>", "<tmdbid>99</tmdbid><title>")
+        )
+    if variant == "changed_parent":
+        lookup = api.side_effect
+
+        def changed(*args, **kw):
+            if kw.get("Fields") == "ProviderIds":
+                return [{"Id": "3", "ProviderIds": {"Tmdb": "99"}}]
+            return lookup(*args, **kw)
+
+        api.side_effect = changed
+    before = side.read_bytes()
+    assert not run(_key="" if variant == "no_key" else "fake", fields=["title"])
+    assert side.read_bytes() == before
+    if variant == "nfo_conflict":
+        assert (
+            "Emby 与 NFO 分集编号不符" in (side.parents[1] / "history.log").read_text()
+        )
+
+
+@pytest.mark.parametrize("show_id,repeat", [(12, False), (42, True), (None, False)])
+def test_official_rejects_ambiguous_episode(monkeypatch, show_id, repeat):
+    response = Mock(status_code=200)
+    row = dict(show_id=show_id, season_number=1, episode_number=1, id=20)
+    response.json.return_value = {
+        "season_number": 1,
+        "episodes": [row] * (2 if repeat else 1),
+    }
+    request = Mock()
+    request.return_value.__enter__ = Mock(return_value=response)
+    request.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(sources, "external_get", request)
+    assert metadata.official({"ProviderIds": {"Tmdb": "42"}}, 1, "test") == {}
+
+
+def test_missing_episode_respects_local_fields(demo, monkeypatch):
+    run, side, item, _, official = bare_episode(demo, monkeypatch)
+    item["Name"] = "保留本地标题"
+    assert run(_key="fake", fields=["title"])
+    official.assert_called_once()
+    assert ET.parse(side).findtext("title") == "保留本地标题"
+
+
+def test_placeholder_and_out_of_range(demo, monkeypatch, tmp_path):
+    run, side, item, _, api = bare_episode(demo, monkeypatch)
+    item["ProviderIds"] = {"Tmdb": "None"}
+    side.write_text(side.read_text().replace("<title>", "<tmdbid>None</tmdbid><title>"))
+    api.return_value = {2: ("候选", "剧情", "", "2026-01-01", "42", 45)}
+    before = side.read_bytes()
+    assert not run(_key="fake", fields=["title"])
+    assert side.read_bytes() == before
+    assert "季集错位" in next(tmp_path.glob("preview-*.json")).read_text()
+
+
+def test_version_evidence():
+    item = dict(
+        IndexNumber=31,
+        Name="独立片名",
+        Path="/example.mkv",
+        PremiereDate="2026-01-01",
+        RunTimeTicks=45 * 600000000,
+    )
+    rows = {1: ("独立片名", "", "", "2026-01-01", "123", 45)}
+    assert "候选第 1 集" in engine.review.compare(item, rows)
+    item["IndexNumber"] = 1
+    assert not engine.review.compare(item, rows)
+    item["RunTimeTicks"] *= 2
+    assert "时长" in engine.review.compare(item, rows)
+
+
+def test_manual_series(demo, monkeypatch):
+    run, side, item, _, official = bare_episode(demo, monkeypatch)
+    assert run(mapping="3=125", _key="test", fields=["title"])
+    assert official.call_args.args[0]["ProviderIds"]["Tmdb"] == "125"
+    assert ET.parse(side).findtext("title") == "独立中文标题"
+    for mapping in ("3=4\n3=5", "3=0", "bad"):
+        with pytest.raises(ValueError):
+            engine.review.mappings(mapping)
+
+
+def test_delayed_cleanup_and_priority():
+    jobs = {
+        "2": {"group": "12", "season": 1, "episode": 1, "due": 1000},
+        "5": {"refresh": True, "due": 1},
+        "8": {"due": 4},
+    }
+    state = {}
+    engine.review.prioritize(jobs, "12", 1, {1: ["a"]}, state, 100)
+    engine.review.prioritize(jobs, "12", 1, {1: ["b"]}, state, 200)
+    assert jobs["2"]["priority"] and jobs["2"]["due"] < 200
+    assert engine.retry_batch(jobs, 200, 2) == {"2", "5"}
+    api = Mock(return_value=[])
+    assert not engine.review.reconcile(jobs, {"2"}, 100, api)
+    assert not engine.review.reconcile(jobs, {"2"}, 600, api)
+    assert engine.review.reconcile(jobs, {"2"}, 90000, api) == ["8"]
+    assert set(jobs) == {"2", "5"}
+    assert (
+        engine.retry({"count": 6, "reason": "暂无匹配资料"}, 1)["due"] == 1 + 28 * 86400
+    )
+
+
+def test_batch_restore_and_verify(demo, tmp_path):
+    run, side, item, api = demo
+    before = side.read_bytes()
+    run()
+    folder, data = next(engine.backups(tmp_path))
+    run(kind="verify")
+    assert engine.read(tmp_path / "progress.json")["failed"] == 0
+    args = dict(kind="batch", _batch=data["batch"], _tokens=[folder.name])
+    with pytest.raises(ValueError):
+        run(**args, dry=True)
+    after = side.read_bytes()
+    side.write_bytes(after + b"\n")
+    with pytest.raises(ValueError):
+        run(**args)
+    side.write_bytes(after)
+    run(**args)
+    assert side.read_bytes() == before
+
+
+def test_inventory_cache_invalidation(demo, tmp_path, monkeypatch):
+    run, side, item, _ = demo
+    side.write_text(side.read_text().replace("第1集", "自定标题"))
+    run(fields=["title"])
+    q = engine.read(next(tmp_path.glob("queue-*.json")))
+    assert q["inventory"]["3"]["total"] == 1
+    run(fields=["title"])
+    assert engine.read(tmp_path / "progress.json")["cached"] == 1
+    side.write_text(side.read_text().replace("自定标题", "第1集"))
+    assert run(fields=["title"])
+    assert "初见" in next(tmp_path.glob("preview-*.json")).read_text()
+
+
+def test_group_pause_and_filter(tmp_path, monkeypatch):
+    p = plugin(
+        tmp_path,
+        monkeypatch,
+        {"dry": False, "query": "S02E01", "filter_field": "title"},
+    )
+    _, _, _, q = p.context()
+    job = dict(
+        group="3", season=2, episode=1, missing=["title"], reason="季集错位", due=0
+    )
+    engine.save(q, {"jobs": {"11": job, "12": {**job, "episode": 2}}})
+    assert p.api_group("3", "pause").success
+    assert not p.api_single("filtered").success
+    assert p.api_group("3", "unpause").success
+    assert "筛选结果 · 1" in str(p.get_page())
+    assert list(
+        engine.review.filtered(engine.read(q)["jobs"], "S02E02", "conflict")
+    ) == ["12"]
+
+
+def test_duplicate_report():
+    rows = {i: {"series": True, "name": "重名剧"} for i in ("2", "3")}
+    assert engine.review.duplicates(rows) == ["疑似重复剧集：重名剧 · Emby 2 / 3"]

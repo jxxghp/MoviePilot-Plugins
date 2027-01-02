@@ -17,6 +17,7 @@ from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from . import metadata as meta
+from . import review
 from . import sources as src
 from .library import bindings, client, translate
 from .movies import inspect_movie
@@ -57,6 +58,45 @@ def atomic(path, data, mode=0o600):
         Path(name).unlink(missing_ok=True)
 
 
+class EpisodeConflict(ValueError):
+    """本地编号相互矛盾，不能降级为按季集匹配。"""
+
+
+def episode_evidence(x, tree, video):
+    emby = str((x.get("ProviderIds") or {}).get("Tmdb") or "").strip()
+    ids = {
+        t.text.strip()
+        for t in tree
+        if t.text
+        and t.text.strip()
+        and (
+            t.tag == "tmdbid"
+            or (t.tag == "uniqueid" and t.get("type", "").lower() == "tmdb")
+        )
+    }
+    ids = {i for i in ids if i.lower() not in ("none", "null", "0")}
+    if emby.lower() in ("none", "null", "0"):
+        emby = ""
+    nfo_ids = bool(ids)
+    if emby:
+        ids.add(emby)
+    if len(ids) > 1 or any(not re.fullmatch(r"[1-9][0-9]*", i) for i in ids):
+        raise EpisodeConflict("Emby 与 NFO 分集编号不符")
+    if emby and nfo_ids:
+        return None
+    # 编号缺一端时，需要文件名、NFO 和 Emby 三者的季集一致。
+    matches = re.findall(r"(?i)(?<![a-z0-9])S([0-9]+)E([0-9]+)(?![0-9])", video.stem)
+    if (
+        len(matches) != 1
+        or tuple(map(int, matches[0])) != (x["ParentIndexNumber"], x["IndexNumber"])
+        or re.search(r"(?i)S[0-9]+E[0-9]+(?:[ ._-]*E[0-9]+| *[-~] *[0-9]+)", video.stem)
+        or len(tree.findall("season")) != 1
+        or len(tree.findall("episode")) != 1
+    ):
+        raise EpisodeConflict("缺少分集编号，文件名与季集无法核对")
+    return next(iter(ids), "")
+
+
 def inspect_episode(x, video):
     """核对分集编号、锁定标志和两端已有字段。"""
     if x.get("LockData") or x.get("LockedFields") or not video:
@@ -83,12 +123,14 @@ def inspect_episode(x, video):
     ):
         return
     if (tree.findtext("season"), tree.findtext("episode")) != (str(season), str(n)):
+        if x.get("Type") == "Episode":
+            raise EpisodeConflict("Emby 与 NFO 季集编号不符")
         return
-    tid = x.get("ProviderIds", {}).get("Tmdb")
-    if not str(tid).isdigit() or tid != (
-        tree.findtext("tmdbid") or tree.findtext("uniqueid[@type='tmdb']")
-    ):
-        return
+    evidence = episode_evidence(x, tree, video)
+    if evidence is not None:
+        x["_episode_hint"] = evidence
+    else:
+        x.pop("_episode_hint", None)
     missing = set()
     if src.generic(tree.findtext("title")) or tree.findtext("title") == video.stem:
         missing.add("title")
@@ -252,7 +294,19 @@ class ThumbnailWriteError(OSError):
     """剧照写入失败，正文可能已提交。"""
 
 
-def commit(base, api, x, f, raw, changes, image, video, server="", before_refresh=None):
+def commit(
+    base,
+    api,
+    x,
+    f,
+    raw,
+    changes,
+    image,
+    video,
+    server="",
+    before_refresh=None,
+    batch="",
+):
     """二次核对锁定和编号，保留原件及写后摘要。"""
     latest = api(Ids=x["Id"], Fields=FIELDS)[0]
     if identity(latest) != identity(x) or meta.local_values(
@@ -267,6 +321,17 @@ def commit(base, api, x, f, raw, changes, image, video, server="", before_refres
         or (image and "image" not in result[2])
     ):
         raise ValueError("文件变化")
+    if "_episode_hint" in latest or "_verified_series" in x:
+        parent = api(
+            Ids=x["SeriesId"], IncludeItemTypes="Series", Fields="ProviderIds"
+        )[0]
+        if (
+            parent.get("Id") != x["SeriesId"]
+            or "_verified_series" not in x
+            or str((parent.get("ProviderIds") or {}).get("Tmdb"))
+            != x["_verified_series"]
+        ):
+            raise ValueError("剧集编号变化")
     edits = changes.copy()
     if "date" in edits:
         edits["premiered" if x["Type"] == "Movie" else "aired"] = edits.pop("date")
@@ -281,6 +346,7 @@ def commit(base, api, x, f, raw, changes, image, video, server="", before_refres
         "path": str(f),
         "identity": identity(x),
         "server": server,
+        "batch": batch,
         "created": raw is None,
         "original": digest(raw) if raw is not None else "",
         "after": digest(new),
@@ -330,13 +396,21 @@ def backups(base, include_restored=False):
             continue
 
 
-def restore(base, api, token, roots, mapped, server, before_refresh):
+def restore(base, api, token, roots, mapped, server, before_refresh, verify=False):
     """仅恢复本实例、当前所选范围且补刮后未经修改的文件。"""
-    folder, data = next(
-        ((d, r) for d, r in backups(base) if d.name == token and r["server"] == server),
-        (None, None),
-    )
-    if not folder:
+    if not token or not str(token).isdigit():
+        raise ValueError("请选择有效备份")
+    folder = base / "backup" / str(token)
+    manifest = folder / "restore.json"
+    if (
+        folder.parent.is_symlink()
+        or folder.is_symlink()
+        or manifest.is_symlink()
+        or not manifest.is_file()
+    ):
+        raise ValueError("请选择有效备份")
+    data = read(manifest)
+    if data.get("server") != server or data.get("restored") or not data.get("after"):
         raise ValueError("请选择有效备份")
     x = api(Ids=data["id"], Fields=FIELDS)[0]
     f = Path(data["path"])
@@ -372,6 +446,15 @@ def restore(base, api, token, roots, mapped, server, before_refresh):
         or digest(f.read_bytes()) != data["after"]
     ):
         raise ValueError("检查文件，已变化")
+    if not data["created"]:
+        original_path = folder / f.name
+        if (
+            original_path.is_symlink()
+            or digest(original_path.read_bytes()) != data["original"]
+        ):
+            raise ValueError("备份损坏")
+    if verify:
+        return x["Id"]
     if data["created"]:
         f.unlink()
     else:
@@ -422,7 +505,11 @@ def scope_id(server, roots):
 
 def due(base, scope):
     state = read(base / f"queue-{scope}.json")
-    return any(j["due"] <= time.time() for j in state.get("jobs", {}).values())
+    return any(
+        j["due"] <= time.time()
+        and (j.get("refresh") or j.get("group") not in state.get("paused", {}))
+        for j in state.get("jobs", {}).values()
+    )
 
 
 def retry_batch(jobs, now, size=24):
@@ -431,6 +518,7 @@ def retry_batch(jobs, now, size=24):
     ready.sort(
         key=lambda k: (
             not jobs[k].get("refresh", False),
+            not jobs[k].get("priority", False),
             jobs[k]["due"],
             jobs[k].get("group", ""),
             k,
@@ -492,12 +580,21 @@ def retry(job, now, reason="暂无匹配资料", missing=(), item=None):
         "刷新失败",
     ):
         due = now + min(21600, 900 * 2 ** min(n, 5))
-    elif reason in ("编号或文件异常", "分集编号不符", "暂不可访问") or (
-        reason == "暂无独立标题" and n >= 2 and not recent
+    elif (
+        review.anomalies(reason)
+        or reason == "暂不可访问"
+        or (reason == "暂无独立标题" and n >= 2 and not recent)
     ):
         due = (
             now + (28 if reason == "暂无独立标题" and title_retries >= 5 else 7) * 86400
         )
+    elif (
+        not recent
+        and n >= 5
+        and reason == "暂无匹配资料"
+        and job.get("reason") == reason
+    ):
+        due = now + 28 * 86400
     elif n < 3:
         due = max(now + 3600, first + (6, 24, 72)[n] * 3600)
     elif recent and now - first < 14 * 86400:
@@ -575,7 +672,11 @@ def run(base, config, available, roots, server, stop):
             stats["eta"] = None
             report(base, stats)
             record(base, summary(stats))
-            if not config["dry"] and config.get("kind") != "restore":
+            if not config["dry"] and config.get("kind") not in (
+                "restore",
+                "batch",
+                "verify",
+            ):
                 history(base, stats)
 
 
@@ -618,15 +719,63 @@ def scan(base, cfg, available, roots, server, stop, stats):
         }
         persist()
 
-    if kind == "restore":
+    if kind in ("restore", "batch", "verify"):
+        if kind == "verify":
+            good = bad = 0
+            for folder, info in backups(base):
+                if stop():
+                    break
+                if info.get("server") != instance or not any(
+                    Path(info["path"]).is_relative_to(root) for root in roots
+                ):
+                    continue
+                try:
+                    srcfile = folder / Path(info["path"]).name
+                    if not info["created"] and (
+                        srcfile.is_symlink()
+                        or digest(srcfile.read_bytes()) != info["original"]
+                    ):
+                        raise ValueError
+                    good += 1
+                except (OSError, ValueError, KeyError):
+                    bad += 1
+                    log(f"备份损坏：{folder.name}")
+            pending = len(list((base / "backup").glob("*/pending.json")))
+            log(f"备份校验：原件通过 {good}，损坏 {bad}，中断待检查 {pending}")
+            stats.update(scanned=good + bad, failed=bad)
+            return {}
         if dry:
             raise ValueError("请关闭试跑后再恢复")
+        if kind == "batch":
+            tokens = [
+                folder.name
+                for folder, info in backups(base)
+                if info.get("batch") == cfg.get("_batch")
+                and info.get("server") == instance
+                and any(Path(info["path"]).is_relative_to(root) for root in roots)
+            ]
+            if not tokens or tokens != cfg.get("_tokens"):
+                raise ValueError("备份已变化")
+            for token in tokens:
+                if stop():
+                    return {}
+                restore(base, api, token, roots, mapped, instance, mark, verify=True)
+            for token in tokens:
+                if stop():
+                    return {}
+                ident = restore(base, api, token, roots, mapped, instance, mark)
+                jobs.pop(ident, None)
+                stats["scanned"] += 1
+                persist()
+                log("已恢复 #" + ident)
+            return {}
         ident = restore(base, api, cfg.get("backup"), roots, mapped, instance, mark)
         jobs.pop(ident, None)
         persist()
         log("已恢复 #" + ident)
         return {}
 
+    mappings = review.mappings(cfg.get("mapping"))
     if not dry:
         cleanup(base, int(cfg.get("retention") or 0), instance, roots)
     candidates = []
@@ -634,15 +783,31 @@ def scan(base, cfg, available, roots, server, stop, stats):
     selected_series = set()
     shows = {}
     seasons = OrderedDict()
+    batch_id = str(time.time_ns())
+    paused = state.setdefault("paused", {})
+    checkfile = base / f"checkpoint-{scope}.json"
+    cache = read(checkfile) if checkfile.is_file() else {}
+    entries = cache.setdefault("entries", {})
+    if cache.get("interrupted") and not dry:
+        log("继续上次扫描，重新核对文件变化")
+    cache["interrupted"] = True
+    discovery = {}
+    issues = {}
+    previews = []
+    checked = set()
+    scanned_ids = set()
+    counted = set()
     group = cfg.get("_group")
     wanted = {
         k
         for k, j in jobs.items()
         if (not group or j.get("group") == group)
+        and (not cfg.get("_ids") or k in cfg["_ids"])
+        and (j.get("group") not in paused or j.get("refresh"))
         and (kind == "retry" or j["due"] <= start)
     }
     if kind in ("scheduled", "full", "due") and cfg.get("retry", True):
-        wanted = retry_batch(jobs, start)
+        wanted = retry_batch({k: jobs[k] for k in wanted}, start)
     paths = {Path(v) for v in cfg.get("_paths", [])} if kind == "transfer" else set()
     remaining = paths.copy()
     restricted = kind in ("retry", "due")
@@ -663,8 +828,41 @@ def scan(base, cfg, available, roots, server, stop, stats):
         )
         cutoff = max(cutoff, cursor) if cutoff else cursor
     log(("试跑 " if dry else "开始 ") + kind)
+    inventory = not target and not cutoff and kind in ("manual", "full", "scheduled")
+
+    def snapshot(done=False):
+        if not dry and not restricted and kind != "transfer":
+            cache["interrupted"] = not done
+            if done and inventory:
+                cache["entries"] = {
+                    k: v for k, v in entries.items() if k in scanned_ids
+                }
+            save(checkfile, cache)
+        if inventory and done:
+            state["inventory"] = discovery
+            state["duplicates"] = review.duplicates(discovery)
+            state["checked_at"] = start
+            if not dry and counted:
+                for removed in review.reconcile(jobs, scanned_ids, start, api):
+                    log(f"#{removed} 两轮检查均已移出媒体库，清理失效重试")
+        if previews or issues or inventory:
+            save(
+                base / f"preview-{scope}.json",
+                {
+                    "changes": previews[-150:],
+                    "issues": issues,
+                    "dry": dry,
+                    "time": start,
+                    "inventory": discovery if inventory and done else {},
+                    "duplicates": review.duplicates(discovery)
+                    if inventory and done
+                    else [],
+                },
+            )
+
     for lib, remote, local, root in mapped:
         if stop():
+            snapshot()
             return {}
         if paths and not any(v.is_relative_to(root) for v in remaining):
             continue
@@ -688,6 +886,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
         for batch in batches:
             for x in api(**query, **batch):
                 if stop():
+                    snapshot()
                     return {}
                 ident = x.get("Id", "")
                 if (
@@ -699,7 +898,18 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 if x.get("Type") != query["IncludeItemTypes"]:
                     continue
                 group_id = str(x.get("SeriesId") or ident)
-                if group_id in ignored and not jobs.get(ident, {}).get("refresh"):
+                scanned_ids.add(ident)
+                mapped_video = (
+                    translate(x.get("Path", ""), remote, local, root)
+                    if inventory
+                    else None
+                )
+                if mapped_video and ident not in counted:
+                    counted.add(ident)
+                    review.record_item(discovery, x, ident)
+                if (group_id in ignored or group_id in paused) and not jobs.get(
+                    ident, {}
+                ).get("refresh"):
                     continue
                 if paths:
                     if not remaining:
@@ -747,7 +957,11 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     )
                 ):
                     continue
-                video = translate(x.get("Path", ""), remote, local, root)
+                video = (
+                    mapped_video
+                    if inventory
+                    else translate(x.get("Path", ""), remote, local, root)
+                )
                 if not video:
                     continue
                 if select_season is not None:
@@ -762,11 +976,67 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 if jobs.get(ident, {}).get("refresh"):
                     candidates.append((x, video, None))
                     continue
+                if x["Type"] == "Episode":
+                    x.pop("_episode_hint", None)
+                    x.pop("_verified_series", None)
+                marker = (
+                    review.signature(x, video)
+                    if not restricted and not dry and kind != "transfer"
+                    else None
+                )
+                previous = entries.get(ident, {})
+                if (
+                    not dry
+                    and not restricted
+                    and kind != "transfer"
+                    and previous.get("signature") == marker
+                    and start - previous.get("at", 0) < 86400
+                    and not jobs.get(ident)
+                    and previous.get("map") == mappings.get(group_id)
+                    and previous.get("file")
+                    and previous.get("digest")
+                ):
+                    stats["cached"] = stats.get("cached", 0) + 1
+                    need = fields.intersection(previous["missing"])
+                    if need:
+                        if "hint" in previous:
+                            x["_episode_hint"] = previous["hint"]
+                        candidates.append(
+                            (
+                                x,
+                                video,
+                                (
+                                    video.parent / previous["file"],
+                                    previous["digest"],
+                                    need,
+                                ),
+                            )
+                        )
+                    else:
+                        stats["skipped"] += 1
+                    continue
+                if stats["scanned"] % 300 == 0 and not dry and not restricted:
+                    save(checkfile, cache)
                 try:
                     info = inspect(x, video, cfg.get("create", False))
+                except EpisodeConflict as conflict:
+                    stats["skipped"] += 1
+                    issues[ident] = f"{x.get('SeriesName', '')} #{ident} · {conflict}"
+                    log(f"#{ident} 跳过：{conflict}")
+                    if ident in jobs:
+                        jobs[ident].update(
+                            retry(jobs[ident], start, str(conflict), item=x)
+                        )
+                    continue
                 except ValueError, OSError, KeyError, ET.ParseError, TypeError:
                     info = None
                 if not info:
+                    if x["Type"] == "Episode" and (
+                        not x.get("IndexNumber") or not x.get("ParentIndexNumber")
+                    ):
+                        issues[ident] = (
+                            f"{x.get('SeriesName', '')} #{ident} · 季集编号为空或为零，请手动核对特辑"
+                        )
                     if ident in jobs:
                         jobs[ident].update(
                             retry(jobs[ident], start, "编号或文件异常", item=x)
@@ -774,6 +1044,16 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     stats["skipped"] += 1
                     log(f"#{ident} 跳过：文件、锁定或编号检查未通过")
                     continue
+                entries[ident] = {
+                    "signature": marker,
+                    "missing": sorted(info[2]),
+                    "at": start,
+                    "file": info[0].name,
+                    "digest": digest(info[1]) if info[1] is not None else None,
+                    "map": mappings.get(group_id),
+                }
+                if "_episode_hint" in x:
+                    entries[ident]["hint"] = x["_episode_hint"]
                 info[2].intersection_update(fields)
                 if not info[2]:
                     stats["skipped"] += 1
@@ -839,7 +1119,11 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 info = (f, digest(raw) if raw is not None else None, missing)
             stats["attempts"] += 1
             f, expected, missing = info
-            if f.is_symlink() or f.resolve() != f:
+            if (
+                f not in (video.with_suffix(".nfo"), video.parent / "movie.nfo")
+                or f.is_symlink()
+                or f.resolve() != f
+            ):
                 raise ValueError("路径变化")
             raw = f.read_bytes() if expected is not None else None
             if expected is not None and digest(raw) != expected:
@@ -851,7 +1135,11 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 season = x["ParentIndexNumber"]
                 if not str(sid).isdigit():
                     raise ValueError("剧集编号无效")
-                if not (missing - set(meta.local_values(x, missing))):
+                if (
+                    sid not in mappings
+                    and "_episode_hint" not in x
+                    and not (missing - set(meta.local_values(x, missing)))
+                ):
                     values = meta.local_values(x, missing)
                     labels = dict.fromkeys(values, "Emby")
                 else:
@@ -863,6 +1151,13 @@ def scan(base, cfg, available, roots, server, stop, stats):
                         )[0]
                         if show["Id"] != sid:
                             raise ValueError("剧集不匹配")
+                        if sid in mappings:
+                            original = str((show.get("ProviderIds") or {}).get("Tmdb"))
+                            show = {
+                                **show,
+                                "ProviderIds": {"Tmdb": mappings[sid]},
+                                "_original": original,
+                            }
                         shows[sid] = show
                     if (sid, season) not in seasons:
                         seasons[sid, season] = meta.Season(
@@ -871,9 +1166,34 @@ def scan(base, cfg, available, roots, server, stop, stats):
                         seasons[sid, season].catalog = catalog
                         if len(seasons) > 32:
                             seasons.popitem(last=False)
+                    if sid in mappings:
+                        if "_episode_hint" not in x:
+                            x["_episode_hint"] = str(
+                                (x.get("ProviderIds") or {}).get("Tmdb") or ""
+                            )
+                        log(f"{tag} 使用人工映射 {sid} → TMDB {mappings[sid]}")
+                    if "_episode_hint" in x:
+                        log(tag + " 缺少分集编号，按剧集和季集核对 TMDB")
                     values, labels = seasons[sid, season].resolve(x, missing)
                     reason = seasons[sid, season].reason or reason
-            if len(catalog.events) > errors and reason != "分集编号不符":
+                    rows = seasons[sid, season].rows.get("TMDB API")
+                    if rows and (sid, season) not in checked:
+                        checked.add((sid, season))
+                        review.prioritize(
+                            jobs,
+                            sid,
+                            season,
+                            rows,
+                            state.setdefault("verified", {}),
+                            start,
+                        )
+                    if review.anomalies(reason):
+                        issues[ident] = f"{tag} · {reason}"
+            if (
+                len(catalog.events) > errors
+                and reason not in ("分集编号不符", "剧集编号不符")
+                and "错位" not in reason
+            ):
                 reason = catalog.events[-1]
             if stop():
                 break
@@ -901,6 +1221,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                     video,
                     instance,
                     partial(mark, x),
+                    batch_id,
                 )
             if missing - set(labels):
                 jobs[ident] = retry(job, start, reason, missing - set(labels), x)
@@ -922,6 +1243,7 @@ def scan(base, cfg, available, roots, server, stop, stats):
                 changes.append(
                     f"{meta.LABELS[field]}（{source}）{previous or '空'} → {values.get(field, '新增剧照')}"
                 )
+            previews.append(tag + " · " + "；".join(changes))
             log(tag + (" 试跑 " if dry else " 已提交 ") + "；".join(changes))
         except Exception as exc:  # noqa: BLE001 - 单条来源异常不应打断整库
             stats["failed"] += 1
@@ -977,5 +1299,6 @@ def scan(base, cfg, available, roots, server, stop, stats):
     else:
         if kind in ("scheduled", "full") and not stop() and not target:
             state["last"] = start
+    snapshot(not stop())
     persist()
     return changed

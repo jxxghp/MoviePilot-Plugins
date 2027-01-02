@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.sdk.utilities import convert
 
-from . import movies
+from . import movies, review
 from . import sources as src
 from .catalog import Catalog
 
@@ -60,6 +60,8 @@ def official(item, season, key, language="zh-CN"):
     for row in data.get("episodes", []):
         if row.get("season_number") != season or not row.get("episode_number"):
             continue
+        if str(row.get("show_id")) != ident or row["episode_number"] in result:
+            return {}
         still = row.get("still_path") or ""
         url = (
             "https://image.tmdb.org/t/p/w780" + still
@@ -72,6 +74,7 @@ def official(item, season, key, language="zh-CN"):
             url,
             date(row.get("air_date")),
             str(row.get("id", "")),
+            row.get("runtime") if isinstance(row.get("runtime"), int) else None,
         )
     return result
 
@@ -126,11 +129,55 @@ class Season:
         before = len(self.catalog.events)
         sid = str((self.show.get("ProviderIds") or {}).get("Tmdb", ""))
         cache_key = (
-            (sid, self.season, self.show.get("Name"), self.show.get("ProductionYear"))
+            (
+                "series-runtime-v2",
+                sid,
+                self.season,
+                self.show.get("Name"),
+                self.show.get("ProductionYear"),
+            )
             if sid.isdigit()
             else None
         )
-        values = local_values(item, missing)
+        fallback = "_episode_hint" in item
+        if fallback:
+            item.pop("_verified_series", None)
+            if not self.key or not re.fullmatch("[1-9][0-9]*", sid):
+                self.reason = "缺少剧集编号或 TMDB 密钥，不能核对分集"
+                return {}, {}
+            if "TMDB API" not in self.rows:
+                self.add(
+                    "TMDB API",
+                    self.catalog.get(
+                        "TMDB API",
+                        cache_key,
+                        official,
+                        self.show,
+                        self.season,
+                        self.key,
+                        "zh-CN",
+                    ),
+                )
+            if self.rows["TMDB API"]:
+                self.reason = review.compare(item, self.rows["TMDB API"])
+                if self.reason:
+                    return {}, {}
+            match = self.rows["TMDB API"].get(item["IndexNumber"])
+            if (
+                not match
+                or len(match) < 5
+                or not re.fullmatch("[1-9][0-9]*", str(match[4]))
+            ):
+                self.reason = "TMDB 无对应季集，未写入"
+                return {}, {}
+            if item["_episode_hint"] and item["_episode_hint"] != str(match[4]):
+                self.reason = "分集编号不符"
+                return {}, {}
+            item["_verified_series"] = self.show.get("_original", sid)
+            expected = str(match[4])
+        else:
+            expected = str((item.get("ProviderIds") or {}).get("Tmdb"))
+        values = {} if "_original" in self.show else local_values(item, missing)
         labels = dict.fromkeys(values, "Emby")
         todo = missing - set(values)
         n = item["IndexNumber"]
@@ -199,13 +246,17 @@ class Season:
                             language,
                         ),
                     )
+                if name == "TMDB API" and self.rows[name] and not fallback:
+                    self.reason = review.compare(item, self.rows[name])
+                    if self.reason:
+                        return {}, {}
                 row = self.rows[name].get(n)
-                if row and row[4] != str(item["ProviderIds"]["Tmdb"]):
+                if row and str(row[4]) != expected:
                     # 已知编号冲突时，不能再按集序从网页匹配。
                     self.reason = "分集编号不符"
                     return {}, {}
                 take(name, row)
-        if todo - {"date"}:
+        if not fallback and todo - {"date"}:
             if "TMDB" not in self.rows:
                 album = src.album(self.show, self.season)
                 with ThreadPoolExecutor(max_workers=self.workers) as pool:
@@ -228,7 +279,7 @@ class Season:
                         self.add(name, future.result())
             for name in ("爱奇艺", "TMDB"):
                 take(name, self.rows.get(name, {}).get(n))
-        if todo - {"date"}:
+        if not fallback and todo - {"date"}:
             if self.guide is None:
                 self.guide = (
                     self.catalog.get(
