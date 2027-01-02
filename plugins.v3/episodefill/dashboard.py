@@ -140,6 +140,7 @@ def task(stats):
                         ("scanned", "扫描"),
                         ("matched", "匹配"),
                         ("skipped", "跳过"),
+                        ("cached", "复用检查"),
                         ("failed", "失败"),
                     )
                 ],
@@ -346,7 +347,7 @@ def view(totals, state, zone):
         )
         parts = [
             line(" · ".join(f"{k} {v}" for k, v in (fields + reasons).items())),
-            line("下次复查 " + stamp),
+            line("Emby #" + key + " · 下次复查 " + stamp),
         ]
         detail = defaultdict(list)
         for j in sorted(
@@ -372,7 +373,23 @@ def view(totals, state, zone):
             )
         )
         if key.isdigit():
-            buttons = [button("单独重试", "group/" + key + "/retry")]
+            if key in state.get("paused", {}):
+                parts.append(button("继续重试", "group/" + key + "/unpause"))
+                cards.append(block(f"{name} · 已暂停", parts))
+                continue
+            singles = [
+                button(f"S{j['season']:02}E{j['episode']:02}", "single/" + j["id"])
+                for j in jobs
+                if j["id"].isdigit()
+                and isinstance(j.get("episode"), int)
+                and isinstance(j.get("season"), int)
+            ]
+            if singles:
+                parts.append(panels("按集重试", [actions(*singles)]))
+            buttons = [
+                button("单独重试", "group/" + key + "/retry"),
+                button("暂停重试", "group/" + key + "/pause", "secondary"),
+            ]
             if not any(j.get("refresh") for j in jobs):
                 buttons.append(
                     button("忽略此剧或影片", "group/" + key + "/ignore", "warning")
@@ -394,4 +411,70 @@ def view(totals, state, zone):
             )
         )
     result.append(sources)
+    return result
+
+
+def audit(data, preview, query, field):
+    """将 Emby 在库字段统计和最近一次试跑分开展示。"""
+    inv = data.get("inventory", {})
+    result = []
+    if inv:
+        total = sum(v["total"] for v in inv.values())
+        missing = sum(v["missing"] for v in inv.values())
+        pct = round(100 * (total - missing) / max(1, total), 1)
+        cards = []
+        for key, v in sorted(inv.items(), key=lambda t: -t[1]["missing"]):
+            if query and query.casefold() not in (v["name"] + " " + key).casefold():
+                continue
+            if field in LABELS and not v["fields"].get(field):
+                continue
+            if not v["missing"] and not query:
+                continue
+            cards.append(
+                line(
+                    f"{v['name']} · #{key} · 共 {v['total']} 项 ｜ "
+                    + " · ".join(
+                        f"{label} {v['fields'].get(k, 0)}"
+                        for k, label in LABELS.items()
+                    )
+                )
+            )
+        result.append(
+            block(
+                "Emby 资料完整度",
+                [
+                    line(f"{pct}% · {total - missing} / {total} 项四个字段齐全"),
+                    bar(pct),
+                    line(
+                        "最近一次全库扫描时的在库数据，含标题、简介、图片、日期。以下统计为各字段缺项数。"
+                    ),
+                    panels(
+                        f"作品明细 · {len(cards)}",
+                        cards[:120]
+                        + (
+                            [line("仅显示前 120 组，可在设置里搜索")]
+                            if len(cards) > 120
+                            else []
+                        ),
+                    ),
+                ],
+            )
+        )
+    issues = list(data.get("duplicates", [])) + list(preview.get("issues", {}).values())
+    issues = [line(v) for v in issues if not query or query.casefold() in v.casefold()]
+    result.append(
+        panels(f"匹配异常 · {len(issues)}", issues[:100] or [line("当前没有匹配异常")])
+    )
+    changes = [
+        line(t)
+        for t in reversed(preview.get("changes", []))
+        if not query or query.casefold() in t.casefold()
+    ]
+    if changes:
+        result.append(
+            panels(
+                ("试跑预览" if preview.get("dry") else "最近提交") + " · 修改前后",
+                changes,
+            )
+        )
     return result

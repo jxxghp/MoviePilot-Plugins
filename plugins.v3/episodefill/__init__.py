@@ -23,7 +23,7 @@ class EpisodeFill(_PluginBase):
     plugin_name = "智能元数据补全"
     plugin_desc = "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.6.0"
     plugin_author = "formqi"
     author_url = "https://github.com/formqi/moviepilot-plugins"
     plugin_config_prefix = "episodefill_"
@@ -35,6 +35,9 @@ class EpisodeFill(_PluginBase):
         "dry": True,
         "once": False,
         "target": "",
+        "mapping": "",
+        "query": "",
+        "filter_field": "",
         "season": "",
         "episode": "",
         "cron": "0 3 * * *",
@@ -91,6 +94,7 @@ class EpisodeFill(_PluginBase):
         self.transfers = {}
         self.fallback = False
         self.confirm_restore = None
+        self.confirm_batch = None
         if self.cfg.get("preset") in ("recent", "all"):
             recent = self.cfg["preset"] == "recent"
             self.cfg.update(
@@ -460,6 +464,45 @@ class EpisodeFill(_PluginBase):
         )
         basic.append(
             dashboard.panels(
+                "匹配纠正与详情筛选",
+                [
+                    row(
+                        field(
+                            "VTextarea",
+                            "mapping",
+                            "Emby 剧集编号=TMDB 剧集编号，每行一组",
+                            rows=2,
+                        )
+                    ),
+                    dashboard.line(
+                        "仅影响所选 Emby 的补刮查询，不修改媒体库中的编号。冲突集跳过，请先试跑。"
+                    ),
+                    row(
+                        field(
+                            "VTextField",
+                            "query",
+                            "详情搜索 · 作品、编号或 S02E01",
+                            clearable=True,
+                        ),
+                        field(
+                            "VSelect",
+                            "filter_field",
+                            "筛选缺项",
+                            clearable=True,
+                            items=[
+                                {"title": v, "value": k}
+                                for k, v in {**LABELS, "conflict": "匹配异常"}.items()
+                            ],
+                        ),
+                    ),
+                    dashboard.line(
+                        "保存后重新打开详情页。筛选只影响展示和“重试筛选结果”，不改变定时任务范围。"
+                    ),
+                ],
+            )
+        )
+        basic.append(
+            dashboard.panels(
                 "高级设置 · 字段、入库、重试与备份",
                 [arrivals, retries, selection, limits, retention, restore],
             )
@@ -552,13 +595,19 @@ class EpisodeFill(_PluginBase):
                 jobs = state.get("jobs", {})
                 ignored = state.setdefault("ignored", {})
                 ids = [k for k, j in jobs.items() if j.get("group") == group]
-                if action == "resume" and group in ignored:
+                paused = state.setdefault("paused", {})
+                if action == "pause" and ids:
+                    paused[group] = True
+                elif action == "unpause" and group in paused:
+                    paused.pop(group)
+                elif action == "resume" and group in ignored:
                     ignored.pop(group)
                 elif not ids:
                     raise ValueError
                 elif action == "ignore" and not any(
                     jobs[k].get("refresh") for k in ids
                 ):
+                    paused.pop(group, None)
                     ignored[group] = jobs[ids[0]].get("name") or group
                     for k in ids:
                         jobs.pop(k)
@@ -576,6 +625,8 @@ class EpisodeFill(_PluginBase):
                 success=True,
                 message={
                     "retry": "已提交单独重试",
+                    "pause": "已暂停，保留重试记录",
+                    "unpause": "已继续重试",
                     "ignore": "已忽略，可在详情页恢复",
                     "resume": "已启用，下次全量检查重新评估",
                 }[action],
@@ -615,6 +666,86 @@ class EpisodeFill(_PluginBase):
         ).start()
         return Response(success=True, message="已提交恢复，请查看执行记录")
 
+    def api_single(self, ident: str):
+        """单集或筛选结果按当前队列重新取交集。"""
+        try:
+            _, _, _, q = self.context()
+            data = engine.read(q)
+            jobs = data.get("jobs", {})
+            if ident == "filtered":
+                ids = set(
+                    engine.review.filtered(
+                        jobs, self.cfg.get("query"), self.cfg.get("filter_field")
+                    )
+                )
+            else:
+                ids = {ident} if ident.isdigit() and ident in jobs else set()
+            ids = {i for i in ids if jobs[i].get("group") not in data.get("paused", {})}
+            if not ids:
+                raise ValueError
+            Thread(
+                target=self.execute,
+                args=("retry", self.cancel, {**self.cfg, "_ids": ids}),
+                daemon=True,
+            ).start()
+            return Response(success=True, message=f"已提交 {len(ids)} 项")
+        except (ValueError, OSError):
+            return Response(success=False, message="没有可重试项，请刷新")
+
+    def batch_choices(self):
+        server, roots, _, q = self.context()
+        instance = engine.digest(str(server.get("host", "")).encode())[:24]
+        groups = {}
+        for folder, item in engine.backups(self.get_data_path()):
+            batch = item.get("batch", "")
+            if (
+                batch.isdigit()
+                and item["server"] == instance
+                and any(Path(item["path"]).is_relative_to(r) for r in roots)
+            ):
+                groups.setdefault(batch, []).append(folder.name)
+        return groups, q.name
+
+    def api_batch(self, batch: str, action: str):
+        """批量恢复前核对范围、备份清单和确认时限。"""
+        try:
+            if action == "verify":
+                Thread(
+                    target=self.execute,
+                    args=("verify", self.cancel, self.cfg.copy()),
+                    daemon=True,
+                ).start()
+                return Response(success=True, message="已提交备份检查，请查看日志")
+            groups, scope = self.batch_choices()
+            if self.cfg["dry"] or batch not in groups:
+                raise ValueError
+            choice = (batch, scope, groups[batch])
+            if action == "prepare":
+                self.confirm_batch = (choice, time.monotonic() + 120)
+                return Response(
+                    success=True, message="请重新打开详情页核对批次并确认恢复"
+                )
+            pending, self.confirm_batch = self.confirm_batch, None
+            if (
+                action != "restore"
+                or not pending
+                or pending[1] < time.monotonic()
+                or pending[0] != choice
+            ):
+                raise ValueError
+            Thread(
+                target=self.execute,
+                args=(
+                    "batch",
+                    self.cancel,
+                    {**self.cfg, "_batch": batch, "_tokens": groups[batch]},
+                ),
+                daemon=True,
+            ).start()
+            return Response(success=True, message="已提交批次，全部预检通过后开始恢复")
+        except (ValueError, OSError):
+            return Response(success=False, message="请关闭试跑并重新核对批次")
+
     def get_api(self):
         return [
             {
@@ -627,6 +758,8 @@ class EpisodeFill(_PluginBase):
             }
             for key, fn, name in (
                 ("check", self.api_check, "检查配置"),
+                ("single/{ident}", self.api_single, "重试单集或筛选结果"),
+                ("batch/{batch}/{action}", self.api_batch, "检查备份或按批次恢复"),
                 ("group/{group}/{action}", self.api_group, "单剧管理"),
                 ("prepare/{token}", self.api_prepare, "预选恢复"),
                 ("restore/{token}", self.api_restore, "确认恢复"),
@@ -643,6 +776,64 @@ class EpisodeFill(_PluginBase):
         try:
             _, _, _, q = self.context()
             queue = engine.read(q)
+            preview = engine.read(q.with_name(q.name.replace("queue-", "preview-")))
+            query = self.cfg.get("query") or ""
+            field = self.cfg.get("filter_field") or ""
+            queue["jobs"] = engine.review.filtered(queue.get("jobs", {}), query, field)
+            result.extend(
+                dashboard.audit(
+                    preview if preview.get("inventory") else queue,
+                    preview,
+                    query,
+                    field,
+                )
+            )
+            if query or field:
+                result.append(
+                    dashboard.actions(
+                        dashboard.line(f"筛选结果 · {len(queue['jobs'])} 项"),
+                        dashboard.button("重试筛选结果", "single/filtered"),
+                    )
+                )
+            groups, _ = self.batch_choices()
+            pending = self.confirm_batch
+            items = [dashboard.button("检查备份完整性", "batch/0/verify")]
+            for batch, tokens in list(groups.items())[:15]:
+                stamp = time.strftime(
+                    "%m-%d %H:%M:%S", time.localtime(int(batch) / 1e9)
+                )
+                items.append(
+                    dashboard.button(
+                        f"{stamp} · {len(tokens)} 项", "batch/" + batch + "/prepare"
+                    )
+                )
+                if (
+                    pending
+                    and pending[1] >= time.monotonic()
+                    and pending[0][0] == batch
+                ):
+                    result.append(
+                        dashboard.block(
+                            f"确认恢复 {stamp} · {len(tokens)} 项",
+                            [
+                                dashboard.line(
+                                    "、".join(
+                                        Path(data["path"]).name
+                                        for folder, data in engine.backups(base)
+                                        if folder.name in tokens
+                                    )
+                                ),
+                                dashboard.button(
+                                    "确认整批恢复",
+                                    "batch/" + batch + "/restore",
+                                    "error",
+                                ),
+                            ],
+                        )
+                    )
+            result.append(
+                dashboard.panels("批次与备份检查", [dashboard.actions(*items)])
+            )
         except ValueError, OSError:
             queue = {}
         result.extend(
