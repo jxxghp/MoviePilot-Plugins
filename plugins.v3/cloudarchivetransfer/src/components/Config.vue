@@ -43,7 +43,7 @@ watch(
   { immediate: true, deep: true },
 )
 
-/** 逐行解析 Cron：返回 {expr, label, error} 列表，供表单实时提示。 */
+/** 逐行解析 Cron：返回 {expr, label, error} 列表，供表单实时提示；纯注释行直接忽略。 */
 const scheduleRows = computed(() => {
   return form.value.schedules
     .split('\n')
@@ -57,11 +57,15 @@ const scheduleRows = computed(() => {
         expr = parts[0].trim()
         label = parts.slice(1).join('#').trim()
       }
-      const segments = expr.split(/\s+/).filter(Boolean)
+      return { expr, label }
+    })
+    .filter(row => row.expr)
+    .map(row => {
+      const segments = row.expr.split(/\s+/).filter(Boolean)
       let error = ''
       if (segments.length !== 5) error = '需要 5 段：分 时 日 月 周'
       else if (segments.some(segment => !/^[0-9*/,:-]+$/.test(segment))) error = '只能使用数字与 * , - / 符号'
-      return { expr, label, error }
+      return { ...row, error }
     })
 })
 
@@ -173,7 +177,7 @@ function save() {
           <div class="cat-section__title">调度</div>
           <VTextarea v-model="form.schedules" rows="3" auto-grow density="comfortable"
                      label="触发时间（每行一条 Cron：分 时 日 月 周，可用 # 写说明）"
-                     placeholder="0 3 * * * # 每天凌晨 3 点" />
+                     placeholder="0 3 * * * # 每天凌晨 3 点扫描新增" />
           <div class="cat-schedules">
             <div v-for="(row, index) in scheduleRows" :key="index" class="cat-schedules__row">
               <VIcon :icon="row.error ? 'mdi-alert-circle-outline' : 'mdi-check-circle-outline'"
@@ -184,9 +188,20 @@ function save() {
             </div>
             <div v-if="!scheduleRows.length" class="cat-schedules__empty">还没有配置触发时间</div>
           </div>
-          <p class="cat-hint">
-            周按宿主调度器语义：0=周一、6=周日，也可写 mon/tue/sun。保存后详情页会显示每条表达式接下来的实际触发时间。
-          </p>
+          <ul class="cat-hint cat-hint--list">
+            <li>每行会触发一次完整流程：遍历源目录 → 比对增量基线 → 判断季是否完结 → 秒传搬运。</li>
+            <li>多条 Cron 是并列关系，各自到点各跑一次，互不覆盖；忙时会跳过，不会重复跑同一个任务。</li>
+            <li><code>#</code> 之后是说明文字，可以整行只写注释，不影响解析；纯注释行会被忽略。</li>
+            <li>周按宿主调度器语义：0=周一、6=周日，也可写 mon/tue/sun。</li>
+            <li>秒传失败的复查由下方「秒传复查间隔」控制（默认每 10 分钟），片源整理完成后约 2 分钟还会补扫一次，都不需要在这里另写 Cron。</li>
+            <li>
+              常见写法：
+              <code>0 3 * * *</code> 每天 3:00 ·
+              <code>0 */6 * * *</code> 每 6 小时 ·
+              <code>*/30 * * * *</code> 每 30 分钟 ·
+              <code>0 9 * * mon-fri</code> 工作日 9:00
+            </li>
+          </ul>
         </section>
 
         <section class="cat-section">
@@ -263,6 +278,23 @@ function save() {
     line-height: 1.5;
     opacity: 0.7;
     margin: 6px 0 0;
+  }
+
+  .cat-hint--list {
+    padding-left: 18px;
+    list-style: disc;
+
+    li {
+      margin-bottom: 3px;
+    }
+
+    code {
+      padding: 0 4px;
+      border-radius: 3px;
+      font-size: 0.74rem;
+      background: rgba(var(--v-border-color), 0.35);
+      white-space: nowrap;
+    }
   }
 
   .cat-schedules {
